@@ -17,7 +17,7 @@ use super::history::{self, Attempt};
 use super::profiles::{self, AppProfile};
 use super::settings::DictationSettings;
 use super::{DictationEvent, DictationState, MIN_HOLD_MS};
-use crate::audio::should_end_capture;
+use crate::audio::{should_end_capture, speech_gate};
 use crate::cleanup::mechanical::{MechanicalCleaner, RawCleaner};
 use crate::cleanup::ollama::OllamaCleaner;
 use crate::cleanup::{
@@ -586,28 +586,13 @@ impl DictationService {
                         return;
                     }
                 };
-                let duration_ms = (clip.duration_secs() * 1000.0) as i64;
-                // The 0.3s floor used to drop silently — users with working
-                // live partials but vanishing output had no way to tell that the
-                // dictation was rejected at the end. Surface it as an Error so
-                // they understand why no text appeared (the live preview words
-                // came from the streaming engine feeding, not from a finalized
-                // transcript), and record the attempt in history so they can
-                // see the row.
-                if clip.duration_secs() < 0.3 {
-                    let secs = clip.duration_secs();
-                    warn!(
-                        duration_secs = secs,
-                        held_ms = held_for_ms,
-                        "dictation: clip dropped — less than 0.3s after worker.stop"
-                    );
-                    let placeholder = format!("(very short — {:.2}s of audio)", secs);
-                    attempt.clean_text = placeholder;
-                    attempt.duration_ms = duration_ms;
-                    report_failed_attempt(&app, &pool, &mut attempt, "Nothing recognized — hold the key while speaking".into());
+                attempt.duration_ms = (clip.duration_secs() * 1000.0) as i64;
+                // Both the whisper and the streaming pipeline start below, so
+                // this is the one place to stop a clip before ASR.
+                if let Some(message) = reject_before_asr(&clip, held_for_ms, &mut attempt) {
+                    report_failed_attempt(&app, &pool, &mut attempt, message);
                     return;
                 }
-                attempt.duration_ms = duration_ms;
                 let pipeline_result = match stream {
                     Some(engine) => service.run_streaming_pipeline(&app, &pool, clip, &engine, &mut attempt, &target_for_history),
                     None => service.run_pipeline(&app, &pool, clip, &mut attempt, &target_for_history),
@@ -1335,12 +1320,62 @@ fn delivery_verdict_hint(verdict: Option<&str>) -> &'static str {
     }
 }
 
+/// The HUD message and history error for a near-silent clip.
+const NO_SPEECH_MESSAGE: &str = "No speech detected";
+
+/// Why a stopped clip must not reach ASR, if it must not; records the
+/// attempt's placeholder text for history.
+fn reject_before_asr(clip: &AudioClip, held_ms: u128, attempt: &mut Attempt) -> Option<String> {
+    let secs = clip.duration_secs();
+    // The 0.3s floor used to drop silently — users with working
+    // live partials but vanishing output had no way to tell that the
+    // dictation was rejected at the end. Surface it as an Error so
+    // they understand why no text appeared (the live preview words
+    // came from the streaming engine feeding, not from a finalized
+    // transcript), and record the attempt in history so they can
+    // see the row.
+    if secs < 0.3 {
+        warn!(
+            duration_secs = secs,
+            held_ms, "dictation: clip dropped — less than 0.3s after worker.stop"
+        );
+        attempt.clean_text = format!("(very short — {:.2}s of audio)", secs);
+        return Some("Nothing recognized — hold the key while speaking".into());
+    }
+    // whisper hallucinates text ("Thank you.") from silence; never paste that.
+    if speech_gate::is_near_silent(clip) {
+        warn!(
+            duration_secs = secs,
+            held_ms, "dictation: no speech in the clip; skipping ASR"
+        );
+        attempt.clean_text = "(no speech detected)".into();
+        return Some(NO_SPEECH_MESSAGE.into());
+    }
+    None
+}
+
 fn report_failed_attempt(
     app: &AppHandle,
     pool: &SqlitePool,
     attempt: &mut Attempt,
     message: String,
 ) {
+    let message = record_failure(attempt, message);
+    let text = attempt
+        .translated_text
+        .as_ref()
+        .unwrap_or(&attempt.clean_text)
+        .clone();
+    let message = match save_attempt(app, pool, attempt) {
+        Ok(true) => format!("{message}. Saved in dictation history."),
+        Ok(false) => format!("{message}. Saved in local recovery; history will retry."),
+        Err(error) => format!("{message}. {error}. Copy the text below before closing."),
+    };
+    emit_state(app, DictationState::Error, Some(message), Some(text));
+}
+
+/// Records a failure on the attempt and returns the message the HUD starts with.
+fn record_failure(attempt: &mut Attempt, message: String) -> String {
     let message = match attempt.delivery_status.as_str() {
         "confirmed" => format!("Text was inserted. {message}. Do not paste it again"),
         "unconfirmed" => format!(
@@ -1353,17 +1388,7 @@ fn report_failed_attempt(
         }
     };
     attempt.error = Some(message.clone());
-    let text = attempt
-        .translated_text
-        .as_ref()
-        .unwrap_or(&attempt.clean_text)
-        .clone();
-    let message = match save_attempt(app, pool, attempt) {
-        Ok(true) => format!("{message}. Saved in dictation history."),
-        Ok(false) => format!("{message}. Saved in local recovery; history will retry."),
-        Err(error) => format!("{message}. {error}. Copy the text below before closing."),
-    };
-    emit_state(app, DictationState::Error, Some(message), Some(text));
+    message
 }
 
 fn should_replace_suspicious_transcript(primary: &str, alternate: &str) -> bool {
@@ -1968,6 +1993,54 @@ mod tests {
         let clip = clip_of_secs(10);
         let window = preview_window(clip.clone());
         assert_eq!(window.samples, clip.samples);
+    }
+
+    fn noise_clip(secs: f64, rms: f32) -> AudioClip {
+        let len = (secs * AudioClip::SAMPLE_RATE as f64) as usize;
+        // A square wave has RMS equal to its amplitude.
+        AudioClip {
+            samples: (0..len)
+                .map(|i| if i % 2 == 0 { rms } else { -rms })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_silent_clip_is_reported_as_no_speech_without_asr() {
+        let mut attempt = Attempt::new(Some("com.example.editor".into()));
+        let clip = noise_clip(2.0, 0.0003); // about -70 dBFS
+        let message = reject_before_asr(&clip, 2000, &mut attempt).expect("silence is gated");
+        let shown = record_failure(&mut attempt, message);
+        assert!(shown.starts_with("No speech detected"), "{shown}");
+        assert_eq!(attempt.delivery_status, "failed");
+        assert_eq!(attempt.delivery_verdict.as_deref(), Some("failed"));
+        assert!(attempt
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("No speech detected")));
+        assert_eq!(attempt.clean_text, "(no speech detected)");
+        assert_eq!(attempt.raw_text, "");
+    }
+
+    #[test]
+    fn a_very_short_clip_keeps_its_own_message() {
+        let mut attempt = Attempt::new(None);
+        let message = reject_before_asr(&noise_clip(0.2, 0.0), 200, &mut attempt);
+        assert_eq!(
+            message.as_deref(),
+            Some("Nothing recognized — hold the key while speaking")
+        );
+        assert_eq!(attempt.clean_text, "(very short — 0.20s of audio)");
+    }
+
+    #[test]
+    fn a_clip_with_speech_goes_to_asr() {
+        let mut attempt = Attempt::new(None);
+        assert_eq!(
+            reject_before_asr(&noise_clip(1.0, 0.01), 1000, &mut attempt),
+            None
+        );
+        assert_eq!(attempt.clean_text, "");
     }
 
     #[test]

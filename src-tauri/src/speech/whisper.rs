@@ -281,9 +281,11 @@ mod tests {
         );
     }
 
-    /// Real-model check: previews must be strictly faster than finals.
-    /// Run with ARYA_WHISPER_MODEL (ggml model) and ARYA_SPEECH_FIXTURE
-    /// (~22 s 16 kHz mono WAV of speech) set, plus `-- --ignored --nocapture`.
+    /// Real-model check: previews must be strictly faster than finals, and a
+    /// quiet (-45 dBFS) recording must pass the energy gate and transcribe.
+    /// Run with ARYA_WHISPER_MODEL (ggml model), ARYA_SPEECH_FIXTURE (~22 s
+    /// 16 kHz mono WAV of speech) and ARYA_QUIET_FIXTURE (the same at -45
+    /// dBFS RMS) set, plus `-- --ignored --nocapture`.
     #[test]
     #[ignore = "needs a downloaded model and speech fixtures"]
     fn greedy_previews_are_faster_than_beam_finals_on_a_real_model() {
@@ -292,6 +294,7 @@ mod tests {
         };
         let engine = WhisperEngine::load(&path("ARYA_WHISPER_MODEL")).unwrap();
         let speech = crate::speech::wav::load_16k_mono(&path("ARYA_SPEECH_FIXTURE")).unwrap();
+        let quiet = crate::speech::wav::load_16k_mono(&path("ARYA_QUIET_FIXTURE")).unwrap();
         let options = TranscribeOptions::default();
         let cancel = || Arc::new(AtomicBool::new(false));
         let preview = || {
@@ -332,5 +335,10 @@ mod tests {
             greedy_ms < beam_ms,
             "greedy {greedy_ms} ms vs beam {beam_ms} ms"
         );
+
+        assert!(!crate::audio::speech_gate::is_near_silent(&quiet));
+        let quiet_text = final_pass(&quiet).text;
+        println!("-45 dBFS final: {quiet_text}");
+        assert!(!quiet_text.is_empty());
     }
 }
