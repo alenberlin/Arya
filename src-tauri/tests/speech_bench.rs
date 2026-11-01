@@ -56,17 +56,45 @@ async fn transcribes_reference_within_accuracy_and_speed_budget() {
     let transcript = engine.transcribe(&clip, &options).expect("transcribes");
     let infer_secs = infer_start.elapsed().as_secs_f64();
 
-    // The engine reuses one decode state across calls (whisper.cpp clears its
-    // result buffers each `full`). A second transcription of the same clip must
-    // reset cleanly and reproduce the first result — greedy decoding is
-    // deterministic — proving reuse is correct, not just non-crashing.
+    // The resident model engine must isolate each request's decoder/RNG state.
+    // Repeating the same input must produce the same beam-search result,
+    // independent of earlier successful or cancelled transcriptions.
     let repeat = engine
         .transcribe(&clip, &options)
-        .expect("second transcribe on the reused state");
+        .expect("second transcribe on the resident model");
     assert_eq!(
         repeat.text, transcript.text,
         "reused decode state must reproduce identical output across calls"
     );
+
+    // Exercise the real native abort callback, then reuse the same decode state.
+    // A long fixture prevents a normal decode from completing before cancellation.
+    let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let long_clip = arya_lib::speech::AudioClip {
+        samples: clip.samples.repeat(20),
+    };
+    let cancelled_at = Instant::now();
+    std::thread::scope(|scope| {
+        let signal = cancellation.clone();
+        scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            signal.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(
+            engine
+                .transcribe_cancellable(&long_clip, &options, cancellation)
+                .is_err(),
+            "cancel must interrupt native inference"
+        );
+    });
+    assert!(
+        cancelled_at.elapsed() < std::time::Duration::from_secs(10),
+        "native cancellation exceeded its acceptance bound"
+    );
+    let after_cancel = engine
+        .transcribe(&clip, &options)
+        .expect("resident model transcribes correctly after cancellation");
+    assert_eq!(after_cancel.text, transcript.text);
 
     let rtf = infer_secs / audio_secs;
     let wer = word_error_rate(JFK_REFERENCE, &transcript.text);

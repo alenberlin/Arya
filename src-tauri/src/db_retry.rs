@@ -1,22 +1,6 @@
-//! Resilient write helpers: retry transient SQLite errors with exponential
-//! backoff, and persist uncommitted writes to a local WAL-replay file so a
-//! crash mid-flush can be picked up on next session start.
-//!
-//! The single-writer shell used to surface `SQLITE_BUSY` straight to the UI
-//! during recording peaks (mic WAV finalize + system-audio stop racing RAG
-//! reindex). Wrapping write paths here turns a transient lock into a small
-//! wait, and an outright "I can't write this" into a durable spool that
-//! replays next launch.
-//!
-//! `spool_for_replay`, `spool_path`, and `drain_replay` form the WAL-replay
-//! surface: the per-session spool that survives a crash. The shell currently
-//! funnels through `with_retry` only; the spool half is wired but not yet
-//! called from a writer, so clippy rightly flags them as unused. They're
-//! kept public (and the dead_code allow is module-scoped) so the contract
-//! stays stable when the next writer is added.
-#![allow(dead_code)]
+//! Bounded retries and crash-durable atomic file operations for user data.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use sqlx::SqlitePool;
@@ -25,7 +9,7 @@ use tracing::warn;
 
 use crate::error::{AryaError, AryaResult};
 
-/// Default max attempts (1 + 2 retries) before falling back to the WAL file.
+/// Default maximum attempts, including the initial write.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 /// Base delay; doubled each retry with light jitter.
 pub const BASE_BACKOFF: Duration = Duration::from_millis(80);
@@ -64,7 +48,7 @@ where
         let next = op(pool.clone());
         match next.await {
             Ok(value) => return Ok(value),
-            Err(err) if attempt < DEFAULT_MAX_ATTEMPTS && is_transient(&err) => {
+            Err(err) if attempt + 1 < DEFAULT_MAX_ATTEMPTS && is_transient(&err) => {
                 attempt += 1;
                 warn!(
                     attempt,
@@ -84,70 +68,83 @@ where
     }
 }
 
-/// Append a serialized write intent to the on-disk replay file. Used as a
-/// last-resort fallback when the retry budget is exhausted; the next session
-/// start drains the file before opening the UI.
-///
-/// The intent format is intentionally minimal: a length-prefixed newline-
-/// terminated UTF-8 record. Anything that can be parsed is replayed in order.
-pub async fn spool_for_replay(data_dir: &Path, intent: &str) -> AryaResult<()> {
-    let path = spool_path(data_dir);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(AryaError::from_display)?;
+/// Creates private recovery directories and persists every newly created directory link.
+pub(crate) fn prepare_durable_parent(parent: &Path) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cursor = parent;
+    while !cursor.exists() {
+        missing.push(cursor.to_owned());
+        cursor = cursor
+            .parent()
+            .ok_or_else(|| std::io::Error::other("directory has no ancestor"))?;
     }
-    use tokio::io::AsyncWriteExt;
-    let mut f = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .await
-        .map_err(AryaError::from_display)?;
-    f.write_all(format!("{}\n", intent.len()).as_bytes())
-        .await
-        .map_err(AryaError::from_display)?;
-    f.write_all(intent.as_bytes())
-        .await
-        .map_err(AryaError::from_display)?;
-    f.write_all(b"\n").await.map_err(AryaError::from_display)?;
-    f.flush().await.map_err(AryaError::from_display)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(parent)?;
+    // Syncing a new directory's contents does not persist its link in its parent.
+    // Commit every newly created ancestor before acknowledging a recovery file.
+    for directory in missing.iter().rev() {
+        if let Some(ancestor) = directory.parent() {
+            std::fs::File::open(ancestor)?.sync_all()?;
+        }
+    }
     Ok(())
 }
 
-pub fn spool_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("db-write-replay.log")
+/// Atomically replaces a file and synchronizes both its data and directory entry.
+/// Writers of the same logical record must serialize their calls.
+pub async fn atomic_write(path: &Path, data: &[u8]) -> AryaResult<()> {
+    let path = path.to_owned();
+    let data = data.to_vec();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("file has no parent"))?;
+        prepare_durable_parent(parent)?;
+        let temp = parent.join(format!(".pending-{}", uuid::Uuid::new_v4()));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let result = (|| {
+            let mut file = options.open(&temp)?;
+            file.write_all(&data)?;
+            file.sync_all()?;
+            std::fs::rename(&temp, &path)?;
+            std::fs::File::open(parent)?.sync_all()
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
+    })
+    .await
+    .map_err(AryaError::from_display)?
+    .map_err(AryaError::from_display)
 }
 
-/// Read and clear the replay log, returning each intent in order. Caller is
-/// responsible for interpreting intents (currently a small closed enum).
-pub async fn drain_replay(data_dir: &Path) -> AryaResult<Vec<String>> {
-    let path = spool_path(data_dir);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(AryaError::from_display)?;
-    // Best-effort truncation; crash before truncation is fine — replay is
-    // idempotent because the table writes are themselves idempotent (INSERT
-    // OR REPLACE / upserts).
-    let _ = tokio::fs::remove_file(&path).await;
-    // The on-disk format is `len\nbody\n`. Skip malformed records silently so
-    // one bad line can't block the rest from replaying.
-    let mut out = Vec::new();
-    let mut lines = raw.lines();
-    while let Some(len_line) = lines.next() {
-        let Ok(len) = len_line.parse::<usize>() else {
-            continue;
-        };
-        if let Some(body) = lines.next() {
-            if body.len() == len {
-                out.push(body.to_string());
-            }
+/// Removes an acknowledged journal record and synchronizes the removal.
+pub async fn remove_durable(path: &Path) -> AryaResult<()> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        std::fs::remove_file(&path)?;
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
         }
-    }
-    Ok(out)
+        Ok(())
+    })
+    .await
+    .map_err(AryaError::from_display)?
+    .map_err(AryaError::from_display)
 }
 
 #[cfg(test)]
@@ -168,15 +165,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_round_trips() {
-        let dir = std::env::temp_dir().join(format!("arya-replay-{}", uuid::Uuid::new_v4()));
-        spool_for_replay(&dir, "hello").await.unwrap();
-        spool_for_replay(&dir, "world").await.unwrap();
-        let drained = drain_replay(&dir).await.unwrap();
-        assert_eq!(drained, vec!["hello", "world"]);
-        // Re-draining is a no-op once the file is removed.
-        let drained2 = drain_replay(&dir).await.unwrap();
-        assert!(drained2.is_empty());
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+    async fn atomic_replace_preserves_multiline_unicode() {
+        let dir = std::env::temp_dir().join(format!("arya-atomic-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("pending/nested/record.json");
+        atomic_write(&path, b"old").await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        atomic_write(&path, "new\n你好".as_bytes()).await.unwrap();
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "new\n你好");
+        remove_durable(&path).await.unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,8 +1,9 @@
 # Arya — quick start guide
 
-Arya is a private AI workspace for your Mac. Everything is stored locally, and
-speech (transcription, dictation, diarization) runs on-device. Cloud AI models
-are optional; local models (via Ollama) are free and work offline.
+Arya is a local-first AI workspace for your Mac. Workspace data and recovery
+drafts are stored locally. Speech recognition runs on-device after model download.
+Other model features use the configured Ollama endpoint or selected cloud provider;
+a remote endpoint receives the relevant prompts, text and context.
 
 The left sidebar has six pillars plus your account. Here's what each does.
 
@@ -13,12 +14,14 @@ The left sidebar has six pillars plus your account. Here's what each does.
 Your capture-and-notes workspace.
 
 - **Record** — starts a microphone recording. When you stop, Arya transcribes
-  the audio on-device, orders it into conversation turns, and writes a
-  structured markdown note. First use asks for **Microphone** permission.
+  the audio on-device and stores a transcript for that recording. A configured
+  model can generate a structured summary. Existing authored content is preserved;
+  review saved recording results and create a separate summary note when needed.
+  First use asks for **Microphone** permission.
 - **Meeting** — records the microphone *plus* system audio (the other side of
-  a call), so it captures the whole conversation without a bot joining. Needs
-  the **Screen & System Audio Recording** permission. If that's not granted it
-  quietly falls back to microphone-only.
+  a call), without a bot joining. Needs the **Screen & System Audio Recording**
+  permission. Check the recording status for capture errors or missing audio;
+  permission and device failures can leave a recording incomplete.
 - **Automatic meeting detection** — when Zoom, Teams, Meet, or a browser starts
   using your mic, a banner offers to record. A calendar event that overlaps
   auto-titles the note and lists attendees (needs **Calendar** access).
@@ -33,7 +36,9 @@ Your capture-and-notes workspace.
 - **Folders** — group notes. Use "All notes" or a folder to filter; "+ Folder"
   to make one.
 - **Recovery** — if the app is killed mid-recording, a banner offers to
-  **Recover** the audio into a note (nothing is lost) or **Discard** it.
+  **Recover** valid saved audio or **Discard** it. Recovery includes recordings
+  interrupted during finalization. Bytes never written, incomplete final frames,
+  disk failures and hardware capture gaps cannot be reconstructed.
 - **Retry** — if a note fails to process, open it and press Retry; it re-runs
   from the saved audio.
 
@@ -43,21 +48,24 @@ Your capture-and-notes workspace.
 
 A conversational AI that can also *do* things on your Mac.
 
-- **New session** — pick a model from the dropdown. Local models (Ollama) are
-  labeled "local, free" and run offline; cloud models appear if the backend is
-  configured with keys.
-- **Chat** — type and send. Responses stream in, with the model's reasoning
-  shown in an expandable block.
+- **New session** — pick a model from the dropdown. Ollama models use your
+  configured endpoint; they run locally only when that endpoint is on your Mac.
+  Cloud models appear when their provider is configured.
+- **Chat** — type and send. Completed text segments appear after privacy
+  filtering. Raw provider reasoning and raw tool payloads are not retained in
+  the conversation log.
 - **Tools** — the agent can read and write files in its own workspace, run
   shell commands, generate images, and **search your workspace** (your notes,
   transcripts, and dictations). Tool activity shows inline.
 - **Approvals** — risky actions (running a command, writing outside the safe
   area) pause and ask you: **Allow once**, **Allow for session**, or **Deny**.
-  Nothing risky happens without your say-so.
+  Review the requested operation before granting access.
 - **Sandbox** — by default the agent runs in a kernel-enforced write-jail: it
-  can only write inside its workspace, never the rest of your disk.
+  restricts built-in tool writes to its workspace. External MCP servers have
+  their own capabilities and may affect external systems.
 - **Steer / Stop** — while it's working you can type a nudge and press Steer to
-  redirect it, or Stop to halt.
+  redirect it, or Stop to cancel. Built-in subprocess groups are terminated;
+  an external MCP action may continue after cancellation, which Arya reports.
 - **Branch** — "Branch here" on any message forks the conversation from that
   point so you can explore an alternative.
 - **/image** — type `/image a red bicycle` in the composer to generate an
@@ -75,8 +83,9 @@ Semantic search over everything you've captured.
 - **Search** — type a natural-language question ("when's the budget meeting?",
   "what did we decide about the launch?"). It finds passages by *meaning*, not
   just keywords, and ranks them with the source they came from.
-- Fully on-device (uses your local embedding model). The agent uses this same
-  index through its search_workspace tool to ground its answers in your data.
+- The index stays on your Mac. Embedding requests send text to the configured
+  Ollama endpoint, which may be remote. The agent uses this index through its
+  search_workspace tool.
 
 ---
 
@@ -91,7 +100,7 @@ Have the agent run something on a repeating schedule.
 - **History** shows each run and its result. **Pause/Resume** to toggle it,
   **Delete** to remove it.
 - Example: "Every morning, summarize yesterday's meeting notes" (on a local
-  model, this costs nothing).
+  model, this does not incur a cloud provider charge).
 
 ---
 
@@ -113,51 +122,97 @@ extra tools — a filesystem browser, a web API, a database, etc.
 
 ## Dictation — talk, and it types for you
 
-System-wide voice-to-text that works in any app.
+System-wide voice-to-text for compatible text fields.
 
-- **How** — hold the hotkey (default **Ctrl + Alt + D**) anywhere, speak, and
-  release. Arya transcribes on-device, cleans it up, and pastes the text into
-  whatever app you're in. Needs the **Accessibility** permission to paste.
-- **Modes** — *push-to-talk* (hold the key) or *toggle* (press once to start,
-  again to stop).
-- **Styles** — Standard, Casual lowercase, or Formal (expands contractions).
-  Cleanup preserves your words — it fixes filler, punctuation, and casing but
-  never rewrites or summarizes.
-- **Email-aware** — when you dictate into Mail/Outlook/etc., it lays the text
-  out as an email.
-- **Dictionary** — add "heard as → replace with" entries so names and jargon
-  come out spelled correctly.
-- **History** — every dictation is saved (and searchable); delete any entry.
-- **Voice profiles** — enroll a voice (speak for ~6 seconds) so meeting
-  transcripts label that person by name.
-- **Offline** — with a local cleanup model configured it works with no
-  network at all.
+- **Preparation** — download the selected speech model in **Account → Models**
+  before dictating. A missing model is reported before capture begins. Downloads
+  show progress and can be cancelled and retried.
+- **How** — hold **Right Shift**, speak, then release. A quick double-tap starts
+  hands-free capture; press again or use Stop to finish. Custom shortcuts and
+  push-to-talk/toggle modes are configurable. Keep the original field focused.
+- **Permissions** — microphone access captures audio. **Input Monitoring** is
+  needed for Right Shift; **Accessibility** is needed for external insertion.
+  A grant does not establish that every target app supports reliable readback.
+- **Polish** — Raw keeps recognized wording, Clean applies mechanical rules,
+  and Polished uses your configured model and may rewrite text. Translation
+  follows its selected local/remote/cloud provider.
+- **Dictionary** — add “heard as → replace with” entries for names and jargon.
+- **History and recovery** — recognized text is checkpointed before optional
+  processing and paste. Delivery is labelled confirmed, unconfirmed, or failed.
+  If a database write fails, Arya uses a local recovery file and retries when
+  history is loaded or the app restarts. If both stores fail, the HUD keeps the
+  transcript visible: copy it before dismissing or quitting. No storage system
+  can promise recovery after an unsaved process/hardware failure.
+- **Unconfirmed insertion** — first inspect the original field. Copy from the
+  HUD/history and paste manually only if needed; retrying blindly can duplicate
+  text already accepted by an app that offers no reliable acknowledgement.
+  When the transcript is safely saved in history, this notice closes after
+  eight seconds. Delivery failures, capture-limit warnings and storage problems
+  remain visible until dismissed.
+- **Capture limit** — dictation stops explicitly at five minutes or its raw
+  memory bound (whichever comes first). It preserves the beginning and reports
+  the limit. Start another dictation to continue; recordings use the separate
+  meeting workflow.
+- **Older history** — use Load older to page beyond the most recent 200 rows.
+  History refresh is independent of model/dictionary/settings availability.
+- **Voice profiles** — enroll speakers for meeting transcript labels.
+- **Offline** — installed speech models and mechanical cleanup work offline.
+  Ollama must be running on this Mac with installed models for local model
+  processing; a remote endpoint, cloud translation, or network tools need a connection.
 
 ---
 
 ## Account & appearance
 
-- **Account** (sidebar footer) — your plan and credit balance. Local models and
-  on-device speech never use credits. Cloud usage would meter credits once the
-  backend and billing are configured; in local mode you're always signed in.
+- **Account** — manage speech models, Ollama connectivity and optional cloud
+  provider keys. Cloud requests are billed by the selected provider; Arya does
+  not provide a separate credit balance.
 - **Theme** (sidebar footer) — System, Light, or Dark. "System" follows macOS.
 
 ---
 
 ## Permissions Arya may ask for
 
-All optional; each pillar degrades gracefully without its grant.
+Grant only the permissions for features you use. A missing permission can prevent capture or external insertion; inspect the reported status instead of assuming success.
 
 | Permission | Enables | When asked |
 |---|---|---|
 | Microphone | Recording & dictation | First recording/dictation |
+| Input Monitoring | Right Shift dictation trigger | System Settings → Privacy & Security → Input Monitoring |
 | Accessibility | Dictation pasting into apps | Dictation settings → Open System Settings |
 | Screen & System Audio Recording | Meeting mode (system audio) | First meeting recording |
 | Calendar | Meeting titles & attendees | Calendar prompt |
 
 ## What's local vs. cloud
 
-- **Always local & free:** recording, transcription, diarization, dictation,
-  workspace search, and any agent/notes work done with an Ollama model.
-- **Cloud (optional):** frontier chat/agent models and image generation, routed
-  through the open-source proxy that holds the keys — none ship in the app.
+- **On this Mac:** audio capture, speech recognition, document extraction, stored
+  notes/history and the search index. Local text and recovery files rely on your
+  macOS account/storage protections; they are not an application-encrypted vault.
+- **Ollama:** prompts, document chunks for embeddings, summaries and chat context
+  go to the configured URL. The default loopback URL stays on this Mac; a remote
+  host receives that data. The Account screen shows the endpoint.
+- **Cloud:** when selected, prompts and relevant context go directly to the
+  selected provider using your key. Keys are stored through macOS Keychain.
+- **Agent/MCP tools:** may access files or networks according to their approval
+  and sandbox rules. A local model does not make a network tool offline.
+
+## Durable editing and recording results
+
+Notes and mind maps keep unsaved drafts per document and serialize their writes.
+A revision conflict preserves your draft for review/recovery instead of overwriting
+newer content. Malformed saved mind maps are shown as errors and are not autosaved
+as blank maps.
+
+Each recording session has its own transcript and generated result. Existing
+authored notes and edits made during processing are preserved. Review a generated
+result and create a separate summary note when automatic insertion would overwrite
+content. Interrupted recordings are reconciled using the actual audio artifacts,
+including sessions whose WAV files were finalized before their database update.
+
+## Imports and document limits
+
+Notion imports report failures per page and distinguish already imported pages;
+cancellation stops between atomic pages, so the export can be retried. Symlinked
+paths are skipped. Document parsing runs in a bounded worker with explicit file,
+expanded-content, text, page and cell limits. A rejected/failed document remains
+visible with an error; it is not counted as a successful empty import.

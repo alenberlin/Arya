@@ -17,6 +17,7 @@ pub struct OllamaEmbedder {
     base_url: String,
     model: String,
     client: reqwest::blocking::Client,
+    timeout: std::time::Duration,
 }
 
 impl OllamaEmbedder {
@@ -25,7 +26,14 @@ impl OllamaEmbedder {
             base_url: base_url.into(),
             model: EMBED_MODEL.to_string(),
             client: crate::http::blocking_client(),
+            timeout: std::time::Duration::from_secs(120),
         }
+    }
+
+    /// Override the request deadline for bounded callers and controlled tests.
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     pub fn is_available(&self) -> bool {
@@ -46,7 +54,7 @@ impl Embedder for OllamaEmbedder {
         let response = self
             .client
             .post(format!("{}/api/embed", self.base_url))
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(self.timeout)
             .json(&json!({ "model": self.model, "input": texts }))
             .send()
             .map_err(crate::error::AryaError::from_display)?
@@ -61,13 +69,15 @@ impl Embedder for OllamaEmbedder {
             .map_err(crate::error::AryaError::from_display)?;
         // Guard against a swapped/misconfigured embedding model quietly returning
         // wrong-width vectors, which would corrupt cosine similarity in the index.
-        if let Some(row) = parsed.embeddings.first() {
-            if row.len() != EMBED_DIM {
-                return Err(crate::error::AryaError::message(format!(
-                    "embedding model returned {} dims, expected {EMBED_DIM}",
-                    row.len()
-                )));
-            }
+        if parsed.embeddings.len() != texts.len()
+            || parsed
+                .embeddings
+                .iter()
+                .any(|row| row.len() != EMBED_DIM || row.iter().any(|v| !v.is_finite()))
+        {
+            return Err(
+                "embedding response has invalid row count, dimensions, or non-finite values".into(),
+            );
         }
         Ok(parsed.embeddings)
     }

@@ -94,6 +94,16 @@ impl SystemCapture {
     /// Drains new status events since the last poll.
     pub fn poll_events(&mut self) -> Vec<HelperEvent> {
         let mut events = Vec::new();
+        if self.ready {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.ready = false;
+                events.push(HelperEvent::Error {
+                    message: format!(
+                        "System audio helper exited ({status}). Captured bytes remain recoverable."
+                    ),
+                });
+            }
+        }
         let Ok(file) = std::fs::File::open(&self.status_path) else {
             return events;
         };
@@ -107,6 +117,9 @@ impl SystemCapture {
         let mut line = String::new();
         while let Ok(n) = reader.read_line(&mut line) {
             if n == 0 {
+                break;
+            }
+            if !line.ends_with('\n') {
                 break;
             }
             self.status_offset += n as u64;
@@ -193,6 +206,15 @@ impl Drop for SystemCapture {
         // Never leave an orphan capturing audio.
         if matches!(self.child.try_wait(), Ok(None)) {
             self.signal(libc::SIGTERM);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+            }
+            let _ = self.child.wait();
         }
     }
 }

@@ -13,6 +13,7 @@
 pub mod chat;
 pub mod commands;
 pub mod extract;
+pub mod extract_worker;
 pub mod ingest;
 pub mod ocr;
 pub mod retrieve;

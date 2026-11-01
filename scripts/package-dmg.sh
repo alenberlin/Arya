@@ -1,92 +1,86 @@
 #!/usr/bin/env bash
-#
-# Builds a distributable Arya.app + DMG for macOS (Apple Silicon).
-#
-# Two things Tauri's default `tauri build` gets wrong for this app, both fixed here:
-#
-#   1. sherpa-rs (speaker diarization) links libonnxruntime + libsherpa-onnx-c-api
-#      dynamically via @rpath, but Tauri doesn't copy them into the bundle — so the
-#      installed app crashes at launch with "Library not loaded: @rpath/libonnxruntime…".
-#      We copy every @rpath dylib into Contents/Frameworks and add the matching rpath.
-#
-#   2. Without a paid Apple Developer ID, Tauri only linker-ad-hoc-signs and drops the
-#      configured entitlements. We ad-hoc re-sign with the real bundle identifier and
-#      entitlements so macOS attributes TCC permissions (Input Monitoring, Accessibility,
-#      Microphone) to the app and remembers the grants.
-#
-# The result is ad-hoc signed (not notarized): first launch needs a one-time
-# right-click → Open, and there are no auto-updates. Both require a Developer ID.
-#
-# Usage: scripts/package-dmg.sh
+# Build a fresh self-contained macOS app, smoke-test it, then create a DMG.
+# Defaults to local ad-hoc signing. Distribution signing/notarization requires
+# separately authorized credentials; this script never discovers or imports keys.
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-
-APP_ID="dev.arya.app"
-ENT="$ROOT/src-tauri/entitlements.plist"
-REL="$ROOT/src-tauri/target/release"
-APP="$REL/bundle/macos/Arya.app"
-DMG_DIR="$REL/bundle/dmg"
-
-echo "==> Building release (tauri build --no-bundle)…"
-# Tauri's bundled DMG creator (bundle_dmg.sh) intermittently crashes on this
-# host with an uninformative 'failed to run bundle_dmg.sh' even though the
-# .app and the rw scratch DMG are produced fine. Skip the auto-bundler and
-# drive hdiutil ourselves below — same UDZO output, none of the flake.
-pnpm tauri build --no-bundle
-
-echo "==> Bundling @rpath dylibs into the app…"
-mkdir -p "$APP/Contents/Frameworks"
-for dep in $(otool -L "$REL/arya" | awk '/@rpath\/.*\.dylib/ {print $1}' | sed 's|@rpath/||' | sort -u); do
-  if [ -f "$REL/$dep" ]; then
-    cp -f "$REL/$dep" "$APP/Contents/Frameworks/"
-    echo "    + $dep"
-  fi
-done
-# Point the executable at the bundled Frameworks (harmless if already present).
-install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/MacOS/arya" 2>/dev/null || true
-
-# Fail loudly before signing if anything is off — a DMG built from an app with
-# missing dylibs or no LC_RPATH launches with 'Library not loaded' and no
-# useful diagnostic.
-miss=()
-[ -d "$APP/Contents/Frameworks" ] || miss+=("Frameworks/ directory missing")
-for dep in $(otool -L "$REL/arya" | awk '/@rpath\/.*\.dylib/ {print $1}' | sed 's|@rpath/||' | sort -u); do
-  if [ ! -f "$APP/Contents/Frameworks/$dep" ]; then
-    miss+=("Frameworks/$dep missing")
-  fi
-done
-otool -l "$APP/Contents/MacOS/arya" | grep -q 'path @executable_path/../Frameworks' || miss+=("LC_RPATH @executable_path/../Frameworks missing")
-if [ ${#miss[@]} -gt 0 ]; then
-  echo "==> Bundle is incomplete; aborting before signing:"
-  printf '    - %s\n' "${miss[@]}"
-  exit 1
+node scripts/validate-release.mjs
+CHANNEL="${1:-stable}"
+case "$CHANNEL" in stable|rc) ;; *) echo "Usage: $0 [stable|rc]" >&2; exit 2;; esac
+[ "$(uname -s)" = Darwin ] || { echo "macOS is required" >&2; exit 2; }
+mkdir -p "$ROOT/src-tauri/target"
+# Every package gets a fresh target: old .app contents can never be reused.
+PACKAGE_TARGET="$(mktemp -d "$ROOT/src-tauri/target/package.XXXXXX")"
+export CARGO_TARGET_DIR="$PACKAGE_TARGET"
+if [ "$(xcrun --sdk macosx --show-sdk-version)" = "27.0" ]; then
+  PACKAGE_SDK="$(find /Library/Developer/CommandLineTools/SDKs -maxdepth 1 -name 'MacOSX2*.sdk' ! -name 'MacOSX27*.sdk' | sort -V | tail -1)"
+  [ -z "$PACKAGE_SDK" ] || export SDKROOT="$PACKAGE_SDK"
 fi
-
-# Prefer the stable self-signed identity (scripts/create-signing-cert.sh) so TCC
-# grants survive rebuilds; fall back to ad-hoc if it isn't installed.
-SIGN_CN="Arya Local Signing"
-if security find-certificate -c "$SIGN_CN" >/dev/null 2>&1; then
-  SIGN_ID="$SIGN_CN"
-  echo "==> Signing ($APP_ID) with stable identity '$SIGN_CN' — TCC grants persist across rebuilds…"
-else
-  SIGN_ID="-"
-  echo "==> Ad-hoc signing ($APP_ID) — run scripts/create-signing-cert.sh to stop TCC re-grants each build…"
+pnpm --filter arya-sidecar build
+if [ "$CHANNEL" = rc ]; then node scripts/prepare-runtime.mjs --rc; else node scripts/prepare-runtime.mjs; fi
+pnpm tauri build --bundles app --config "$ROOT/.buildtmp/package.conf.json"
+if [ "$CHANNEL" = rc ]; then APP_NAME="Arya RC"; else APP_NAME="Arya"; fi
+APP="$PACKAGE_TARGET/release/bundle/macos/$APP_NAME.app"
+node scripts/build-sbom.mjs "$APP/Contents/Resources/sbom.cdx.json"
+# Prefer a stable signing identity so macOS Accessibility and Input Monitoring
+# grants survive rebuilds. scripts/create-signing-cert.sh creates the local
+# certificate; an ad-hoc signature anchors the designated requirement to the
+# binary's cdhash, which changes on every build and silently revokes the
+# grants. Distribution always uses a Developer ID identity.
+#
+# Only a *trusted* identity is eligible. macOS matches a privacy grant against
+# the app's validated code requirement, so an untrusted certificate produces an
+# app that can never insert text while System Settings still lists it as
+# granted. `find-identity -v` prints only the identities that validate.
+valid_identities() {
+  /usr/bin/security find-identity -p codesigning -v 2>/dev/null \
+    | sed -n 's/.*"\(.*\)"/\1/p'
+}
+if [ -z "${ARYA_SIGNING_IDENTITY:-}" ] && [ "${ARYA_DISTRIBUTION:-0}" != 1 ]; then
+  while IFS= read -r identity; do
+    case "$identity" in
+      "Arya Local Signing") export ARYA_SIGNING_IDENTITY="$identity"; break ;;
+    esac
+  done < <(valid_identities)
+  if [ -z "${ARYA_SIGNING_IDENTITY:-}" ]; then
+    while IFS= read -r identity; do
+      case "$identity" in
+        "Apple Development:"*) export ARYA_SIGNING_IDENTITY="$identity"; break ;;
+      esac
+    done < <(valid_identities)
+  fi
 fi
-xattr -cr "$APP"
-codesign --force --deep --sign "$SIGN_ID" --identifier "$APP_ID" --entitlements "$ENT" "$APP"
-codesign --verify --deep --strict "$APP"
-
-echo "==> Repackaging DMG…"
-VER="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")"
-DMG="$DMG_DIR/Arya_${VER}_aarch64.dmg"
-STAGE="$(mktemp -d)/dmg"; mkdir -p "$STAGE"
-ditto "$APP" "$STAGE/Arya.app"
+python3 scripts/finalize-macos-bundle.py "$APP" "$PACKAGE_TARGET/release" "$ROOT/src-tauri/entitlements.plist"
+node scripts/smoke-bundle.mjs "$APP"
+if [ "${ARYA_DISTRIBUTION:-0}" = 1 ]; then
+  bash scripts/notarize-artifact.sh "$APP"
+fi
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+DMG_DIR="$PACKAGE_TARGET/release/bundle/dmg"
+mkdir -p "$DMG_DIR"
+STAGE="$(mktemp -d "$PACKAGE_TARGET/dmg-stage.XXXXXX")"
+ditto "$APP" "$STAGE/$APP_NAME.app"
 ln -s /Applications "$STAGE/Applications"
-rm -f "$DMG"
-hdiutil create -volname "Arya $VER" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
-rm -rf "$(dirname "$STAGE")"
-
-echo "==> Done. Installable DMG at:"
-echo "    $DMG"
+DMG="$DMG_DIR/${APP_NAME}_${VERSION}_$(uname -m).dmg"
+hdiutil create -volname "$APP_NAME $VERSION" -srcfolder "$STAGE" -format UDZO "$DMG" >/dev/null
+if [ "${ARYA_DISTRIBUTION:-0}" = 1 ]; then
+  codesign --force --sign "$ARYA_SIGNING_IDENTITY" --keychain "$ARYA_SIGNING_KEYCHAIN" --timestamp "$DMG"
+  bash scripts/notarize-artifact.sh "$DMG"
+fi
+(cd "$DMG_DIR" && shasum -a 256 "$(basename "$DMG")") > "$DMG.sha256"
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  printf 'dmg=%s\nchecksum=%s\nversion=%s\n' "$DMG" "$DMG.sha256" "$VERSION" >> "$GITHUB_OUTPUT"
+fi
+printf 'Verified app: %s\nDMG: %s\n' "$APP" "$DMG"
+case "${ARYA_SIGNING_IDENTITY:--}" in
+  -)
+    printf '%s\n' 'Note: This app is ad-hoc signed. Rebuilding can invalidate macOS Accessibility and Input Monitoring grants. Regrant access to this exact app in System Settings before testing global hotkeys, then keep the bundle unchanged.'
+    ;;
+  "Arya Local Signing")
+    printf '%s\n' 'Note: Signed with the local certificate. Accessibility and Input Monitoring grants survive rebuilds; grant access once after the first local-signed build.'
+    ;;
+  "Apple Development:"*)
+    printf '%s\n' 'Note: Signed with the Apple Development certificate. macOS trusts it, so Accessibility and Input Monitoring grants are honoured and survive rebuilds; grant access once for this build.'
+    ;;
+esac

@@ -3,7 +3,22 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { LanguageModel } from "ai";
 
-const OLLAMA_URL = process.env.ARYA_OLLAMA_URL ?? "http://127.0.0.1:11434";
+let OLLAMA_URL = process.env.ARYA_OLLAMA_URL ?? "http://127.0.0.1:11434";
+
+/** Applies the desktop's canonical provider configuration to future requests. */
+export function configureProviders(config: { ollamaUrl: string }): void {
+  const url = new URL(config.ollamaUrl);
+  if (
+    !["http:", "https:"].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error("Invalid Ollama endpoint");
+  }
+  OLLAMA_URL = url.toString().replace(/\/+$/, "");
+}
 
 /**
  * Resolves "provider:model" to a language model.

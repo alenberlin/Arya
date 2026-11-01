@@ -4,7 +4,7 @@
 //! profile that denies all file writes except the agent workspace and temp
 //! dirs - a kernel boundary, not a policy suggestion.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -99,6 +99,7 @@ pub struct Sidecar {
     /// Set when a request times out; `is_alive` treats a hung sidecar as dead
     /// so the next `get_or_spawn` respawns it instead of failing forever.
     hung: AtomicBool,
+    command_groups: Arc<Mutex<HashSet<i32>>>,
 }
 
 impl Sidecar {
@@ -130,6 +131,7 @@ impl Sidecar {
             .arg(script)
             .current_dir(workspace)
             .env("ARYA_MODE", mode.as_str())
+            .env("ARYA_OLLAMA_URL", crate::provider::ollama_url())
             .env("TMPDIR", &tmp_dir)
             .env("TMP", &tmp_dir)
             .env("TEMP", &tmp_dir)
@@ -173,6 +175,8 @@ impl Sidecar {
         let stderr = child.stderr.take().ok_or("sidecar stderr unavailable")?;
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let command_groups = Arc::new(Mutex::new(HashSet::new()));
+        let groups_reader = Arc::clone(&command_groups);
         let pending_reader = Arc::clone(&pending);
         let stdin_reader = Arc::clone(&stdin);
 
@@ -226,7 +230,28 @@ impl Sidecar {
                         }
                     } else if method == Some("event") {
                         if let Some(params) = message.get("params") {
-                            on_event(params.clone());
+                            if params.pointer("/event/kind").and_then(Value::as_str)
+                                == Some("command-process")
+                            {
+                                if let Some(pid) = params
+                                    .pointer("/event/pid")
+                                    .and_then(Value::as_i64)
+                                    .and_then(|p| i32::try_from(p).ok())
+                                    .filter(|p| *p > 1)
+                                {
+                                    let mut groups =
+                                        groups_reader.lock().expect("command groups lock");
+                                    if params.pointer("/event/active").and_then(Value::as_bool)
+                                        == Some(true)
+                                    {
+                                        groups.insert(pid);
+                                    } else {
+                                        groups.remove(&pid);
+                                    }
+                                }
+                            } else {
+                                on_event(params.clone());
+                            }
                         }
                     }
                 }
@@ -237,7 +262,7 @@ impl Sidecar {
             .name(format!("arya-sidecar-{}-err", mode.as_str()))
             .spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    info!(mode = %mode.as_str(), "{}", line);
+                    info!(mode = %mode.as_str(), bytes = line.len(), "sidecar diagnostic omitted for privacy");
                 }
             })
             .map_err(crate::error::AryaError::from_display)?;
@@ -248,6 +273,7 @@ impl Sidecar {
             next_id: AtomicU64::new(1),
             pending,
             hung: AtomicBool::new(false),
+            command_groups,
         })
     }
 
@@ -292,6 +318,14 @@ impl Sidecar {
 
 impl Drop for Sidecar {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Ok(mut groups) = self.command_groups.lock() {
+            for pid in groups.drain() {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
         if let Ok(mut child) = self.child.lock() {
             #[cfg(unix)]
             {
@@ -311,53 +345,202 @@ impl Drop for Sidecar {
     }
 }
 
-/// Locates a node binary: env override, bundled runtime (M14), or PATH.
-fn which_node() -> crate::error::AryaResult<PathBuf> {
-    if let Ok(path) = std::env::var("ARYA_NODE_PATH") {
-        return Ok(PathBuf::from(path));
+/// Resolve a shipped resource from the executable's .app location, independent
+/// of the working directory, developer checkout, and environment overrides.
+fn bundle_resource(executable: &Path, relative: &str) -> Option<PathBuf> {
+    let macos = executable.parent()?;
+    if macos.file_name()? != "MacOS" {
+        return None;
     }
-    for candidate in [
-        "/opt/homebrew/bin/node",
-        "/usr/local/bin/node",
-        "/usr/bin/node",
-    ] {
-        if Path::new(candidate).exists() {
-            return Ok(PathBuf::from(candidate));
-        }
+    let contents = macos.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
     }
-    which_in_path("node").ok_or_else(|| crate::error::AryaError::message("node runtime not found"))
+    let resource = contents.join("Resources").join(relative);
+    resource.is_file().then_some(resource)
 }
 
+/// Release builds require the shipped runtime. Host overrides are development-only.
+fn which_node() -> crate::error::AryaResult<PathBuf> {
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(path) = bundle_resource(&executable, "runtime/node") {
+            return Ok(path);
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(path) = std::env::var("ARYA_NODE_PATH") {
+            if Path::new(&path).is_file() {
+                return Ok(PathBuf::from(path));
+            }
+        }
+        for candidate in [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+            "/usr/bin/node",
+        ] {
+            if Path::new(candidate).is_file() {
+                return Ok(PathBuf::from(candidate));
+            }
+        }
+        if let Some(path) = which_in_path("node") {
+            return Ok(path);
+        }
+    }
+    Err(crate::error::AryaError::message(
+        "The app bundle is missing its Node runtime. Rebuild with scripts/package-dmg.sh.",
+    ))
+}
+
+#[cfg(debug_assertions)]
 fn which_in_path(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
             .map(|dir| dir.join(name))
-            .find(|p| p.exists())
+            .find(|p| p.is_file())
     })
 }
 
-/// Dev/bundled location of the sidecar script.
+/// Resolve the packaged sidecar first; developer paths are never used in release.
 pub fn sidecar_script() -> crate::error::AryaResult<PathBuf> {
-    if let Ok(path) = std::env::var("ARYA_SIDECAR_PATH") {
-        return Ok(PathBuf::from(path));
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(path) = bundle_resource(&executable, "agent/index.mjs") {
+            return Ok(path);
+        }
     }
-    // Dev tree: <repo>/sidecar/dist/index.mjs relative to the crate.
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(|root| root.join("sidecar/dist/index.mjs"));
-    if let Some(dev) = dev {
-        if dev.exists() {
-            return Ok(dev);
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(path) = std::env::var("ARYA_SIDECAR_PATH") {
+            if Path::new(&path).is_file() {
+                return Ok(PathBuf::from(path));
+            }
+        }
+        let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(|root| root.join("sidecar/dist/index.mjs"));
+        if let Some(dev) = dev {
+            if dev.is_file() {
+                return Ok(dev);
+            }
         }
     }
     Err(crate::error::AryaError::message(
-        "sidecar script not found; run `pnpm --filter arya-sidecar build`",
+        "The app bundle is missing its agent script. Rebuild with scripts/package-dmg.sh.",
     ))
+}
+
+/// Isolated packaged-artifact probe, run before Tauri initializes any user data.
+/// Verifies dyld load and a bundled-runtime JSON-RPC exchange with an empty env.
+pub fn run_bundle_smoke_if_requested() -> bool {
+    if !std::env::args().any(|arg| arg == "--arya-bundle-smoke") {
+        return false;
+    }
+    match bundle_smoke() {
+        Ok(()) => println!("arya-bundle-smoke: ok"),
+        Err(error) => {
+            eprintln!("arya-bundle-smoke: {error}");
+            std::process::exit(1);
+        }
+    }
+    true
+}
+
+fn bundle_smoke() -> Result<(), String> {
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let node = bundle_resource(&executable, "runtime/node").ok_or("bundled runtime missing")?;
+    let script = bundle_resource(&executable, "agent/index.mjs").ok_or("bundled agent missing")?;
+    let mut child = Command::new(node)
+        .arg(script)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("ARYA_MODE", "sandboxed")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("runtime launch failed: {e}"))?;
+    let result = (|| {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().ok_or("runtime stdin missing")?;
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"runtime.ping\"}\n")
+            .map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())?;
+        let stdout = child.stdout.take().ok_or("runtime stdout missing")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines().take(16) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let response = rx
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .map_err(|_| "runtime ping timed out or closed before acknowledgement".to_string())?
+                .map_err(|e| e.to_string())?;
+            if validate_bundle_reply(&response, child.id())? {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+fn validate_bundle_reply(response: &str, pid: u32) -> Result<bool, String> {
+    let reply: serde_json::Value = serde_json::from_str(response).map_err(|e| e.to_string())?;
+    if reply["id"] != 1 {
+        return Ok(false);
+    }
+    if reply["jsonrpc"] != "2.0" || reply["result"]["pid"].as_u64() != Some(u64::from(pid)) {
+        return Err("runtime returned an invalid ping acknowledgement".to_string());
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_probe_ignores_ready_and_requires_correlated_runtime_reply() {
+        assert!(!validate_bundle_reply(
+            r#"{"jsonrpc":"2.0","method":"ready","params":{"pid":42}}"#,
+            42
+        )
+        .unwrap());
+        assert!(
+            validate_bundle_reply(r#"{"jsonrpc":"2.0","id":1,"result":{"pid":42}}"#, 42).unwrap()
+        );
+        assert!(
+            validate_bundle_reply(r#"{"jsonrpc":"2.0","id":1,"result":{"pid":41}}"#, 42).is_err()
+        );
+        assert!(validate_bundle_reply(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"message":"failed"}}"#,
+            42
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn packaged_resources_never_resolve_from_an_unbundled_binary() {
+        assert!(bundle_resource(Path::new("/tmp/arya"), "agent/index.mjs").is_none());
+        let dir = std::env::temp_dir().join(format!("arya-bundle-test-{}", uuid::Uuid::new_v4()));
+        let contents = dir.join("Arya.app/Contents");
+        std::fs::create_dir_all(contents.join("Resources/agent")).unwrap();
+        std::fs::write(contents.join("Resources/agent/index.mjs"), "test").unwrap();
+        assert_eq!(
+            bundle_resource(&contents.join("MacOS/arya"), "agent/index.mjs"),
+            Some(contents.join("Resources/agent/index.mjs"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn legacy_unrestricted_mode_degrades_to_sandboxed() {

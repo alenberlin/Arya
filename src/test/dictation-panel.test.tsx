@@ -1,8 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DictationPanel } from "../dictation/DictationPanel";
-import type { DictationSettings } from "../lib/dictation";
+import type { DictationSettings, DictationStatus } from "../lib/dictation";
 
 // `listen` is called by the panel to refresh the history on `dictation:state`,
 // but the test environment has no Tauri runtime — mock it as a no-op so the
@@ -16,6 +16,7 @@ const state = {
   // DictationSettings fails the build here instead of testing against undefined.
   settings: {
     shortcut: "ctrl+alt+d",
+    loadWarning: null as string | null,
     mode: "push-to-talk",
     style: "standard",
     polish: "clean",
@@ -31,38 +32,60 @@ const state = {
     translateModel: null,
     lowPower: false,
   } satisfies DictationSettings,
+  recoveryWarning: null as string | null,
   saved: [] as unknown[],
+  recovery: [] as boolean[],
+  failProfiles: false,
+  failSettings: false,
+  history: null as null | ((offset: number) => Promise<unknown[]>),
+  status: {
+    accessibilityTrusted: false,
+    inputMonitoringGranted: true,
+    inputMonitoringState: "authorized",
+    signatureTrusted: true,
+    trigger: { tapCreated: true, eventsSeen: 3, lastEventAgeMs: 120 },
+    recording: false,
+    inputDevices: ["MacBook Pro Microphone"],
+  } as DictationStatus,
 };
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
     switch (cmd) {
       case "get_dictation_settings":
+        if (state.failSettings) throw new Error("settings unavailable");
         return state.settings;
       case "set_dictation_settings":
         state.saved.push(args?.settings);
+        state.recovery.push(args?.replaceCorrupt === true);
+        if (args?.replaceCorrupt) state.settings.loadWarning = null;
         return undefined;
       case "dictation_status":
-        return {
-          accessibilityTrusted: false,
-          recording: false,
-          inputDevices: ["MacBook Pro Microphone"],
-        };
+        return state.status;
       case "list_dictation_history":
-        return [
-          {
-            id: "h1",
-            rawText: "um hello there",
-            cleanText: "Hello there.",
-            appBundleId: "com.apple.TextEdit",
-            durationMs: 1800,
-            asrMs: 120,
-            createdAt: "2026-07-03T00:00:00Z",
-          },
-        ];
+        if (state.history)
+          return {
+            items: await state.history(Number(args?.offset ?? 0)),
+            recoveryWarning: state.recoveryWarning,
+          };
+        return {
+          items: [
+            {
+              id: "h1",
+              rawText: "um hello there",
+              cleanText: "Hello there.",
+              appBundleId: "com.apple.TextEdit",
+              durationMs: 1800,
+              asrMs: 120,
+              createdAt: "2026-07-03T00:00:00Z",
+            },
+          ],
+          recoveryWarning: state.recoveryWarning,
+        };
       case "list_dictionary_entries":
         return [{ id: "d1", pattern: "k8s", replacement: "Kubernetes" }];
       case "list_speaker_profiles":
+        if (state.failProfiles) throw new Error("profiles unavailable");
         return [{ id: "p1", name: "Alen", createdAt: "2026-07-03T00:00:00Z" }];
       case "list_all_dictation_translations":
         return [];
@@ -75,6 +98,29 @@ vi.mock("@tauri-apps/api/core", () => ({
 describe("dictation panel", () => {
   beforeEach(() => {
     state.saved = [];
+    state.recovery = [];
+    state.settings.loadWarning = null;
+    state.failProfiles = false;
+    state.failSettings = false;
+    state.history = null;
+    state.recoveryWarning = null;
+    state.status = {
+      accessibilityTrusted: false,
+      inputMonitoringGranted: true,
+      inputMonitoringState: "authorized",
+      signatureTrusted: true,
+      trigger: { tapCreated: true, eventsSeen: 3, lastEventAgeMs: 120 },
+      recording: false,
+      inputDevices: ["MacBook Pro Microphone"],
+    };
+  });
+
+  it("keeps saved history visible alongside a recovery warning", async () => {
+    state.recoveryWarning =
+      "One recovery file could not be restored; saved history is still available.";
+    render(<DictationPanel />);
+    expect(await screen.findByText("Hello there.")).toBeVisible();
+    expect(await screen.findByText(state.recoveryWarning)).toBeVisible();
   });
 
   it("renders settings, history, dictionary, and the accessibility warning", async () => {
@@ -83,6 +129,95 @@ describe("dictation panel", () => {
     expect(screen.getByText("Hello there.")).toBeInTheDocument();
     expect(screen.getByText(/k8s → Kubernetes/)).toBeInTheDocument();
     expect(screen.getByText(/Accessibility permission is required/)).toBeInTheDocument();
+  });
+
+  it("says so when the build's signature is untrusted", async () => {
+    // A build macOS does not trust can never hold a privacy grant, so sending
+    // the user to System Settings again would be a dead end.
+    state.status.signatureTrusted = false;
+    render(<DictationPanel />);
+    expect(
+      await screen.findByText(/signed with a certificate macOS does not trust/),
+    ).toBeInTheDocument();
+  });
+
+  it("tells the user to remove and re-add the app when accessibility is missing", async () => {
+    render(<DictationPanel />);
+    expect(await screen.findByText(/remove Arya and add it again/)).toBeInTheDocument();
+  });
+
+  it("distinguishes a denied input-monitoring grant from an undetermined one", async () => {
+    state.settings.shortcut = "right shift";
+    state.status.inputMonitoringGranted = false;
+    state.status.inputMonitoringState = "denied";
+    const { unmount } = render(<DictationPanel />);
+    expect(await screen.findByText(/Input Monitoring is not granted/)).toBeInTheDocument();
+    unmount();
+
+    state.status.inputMonitoringState = "not-determined";
+    render(<DictationPanel />);
+    expect(await screen.findByText(/Input Monitoring permission is required/)).toBeInTheDocument();
+  });
+
+  it("reports whether the Right-Shift trigger is installed", async () => {
+    state.settings.shortcut = "right shift";
+    state.status.inputMonitoringGranted = false;
+    state.status.inputMonitoringState = "not-determined";
+    state.status.trigger = { tapCreated: false, eventsSeen: 0, lastEventAgeMs: null };
+    render(<DictationPanel />);
+    expect(await screen.findByText(/The trigger is not installed yet/)).toBeInTheDocument();
+  });
+
+  it("keeps successful history visible when an auxiliary request fails", async () => {
+    state.failProfiles = true;
+    render(<DictationPanel />);
+    expect(await screen.findByText("Hello there.")).toBeInTheDocument();
+    expect(await screen.findByText(/profiles unavailable/)).toBeInTheDocument();
+  });
+
+  it("shows history even when settings cannot load", async () => {
+    state.failSettings = true;
+    render(<DictationPanel />);
+    expect(await screen.findByText("Hello there.")).toBeInTheDocument();
+    expect(await screen.findByText(/Settings unavailable/)).toBeInTheDocument();
+  });
+
+  it("rejects an old history response after a newer refresh completes", async () => {
+    let finishOld!: (rows: unknown[]) => void;
+    const old = new Promise<unknown[]>((resolve) => {
+      finishOld = resolve;
+    });
+    state.history = vi
+      .fn()
+      .mockReturnValueOnce(old)
+      .mockResolvedValue([{ id: "new", cleanText: "Newest", durationMs: 100, asrMs: 0 }]);
+    render(<DictationPanel />);
+    await screen.findByLabelText("dictation hotkey");
+    fireEvent.focus(window);
+    await screen.findByText("Newest");
+    await act(async () =>
+      finishOld([{ id: "old", cleanText: "Stale", durationMs: 100, asrMs: 0 }]),
+    );
+    expect(screen.queryByText("Stale")).not.toBeInTheDocument();
+  });
+
+  it("loads older history beyond the first 200 rows", async () => {
+    state.history = vi.fn(async (offset) =>
+      Array.from({ length: offset === 0 ? 200 : 1 }, (_, i) => ({
+        id: `${offset + i}`,
+        cleanText: `History ${offset + i}`,
+        durationMs: 100,
+        asrMs: 0,
+      })),
+    );
+    render(<DictationPanel />);
+    await screen.findByText("History 199");
+    fireEvent.click(screen.getByText("Load older dictations", { selector: "button" }));
+    expect(await screen.findByText("History 200")).toBeInTheDocument();
+    expect(state.history).toHaveBeenLastCalledWith(200);
+    expect(
+      screen.queryByText("Load older dictations", { selector: "button" }),
+    ).not.toBeInTheDocument();
   });
 
   it("persists a mode change", async () => {
@@ -110,5 +245,20 @@ describe("dictation panel", () => {
       expect(state.saved).toHaveLength(1);
       expect((state.saved[0] as { speechModel: string }).speechModel).toBe("whisper-base.en");
     });
+  });
+  it("requires an explicit recovery action to replace corrupt settings", async () => {
+    state.settings.loadWarning = "Original settings are unreadable and preserved.";
+    render(<DictationPanel />);
+    expect(
+      await screen.findByText("Original settings are unreadable and preserved."),
+    ).toBeInTheDocument();
+    expect(state.saved).toHaveLength(0);
+    await userEvent.click(screen.getByRole("button", { name: "Restore default settings" }));
+    await waitFor(() => expect(state.recovery).toEqual([true]));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Restore default settings" }),
+      ).not.toBeInTheDocument(),
+    );
   });
 });

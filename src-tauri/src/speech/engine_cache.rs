@@ -20,6 +20,14 @@ struct CacheEntry {
 
 static CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
 
+/// Returns an already loaded engine without disk I/O or model construction.
+pub fn get_cached(model_path: &Path) -> Option<Arc<WhisperEngine>> {
+    let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
+    let entry = cache.get_mut(model_path)?;
+    entry.last_used = Instant::now();
+    Some(entry.engine.clone())
+}
+
 pub fn get_or_load(model_path: &Path) -> Result<Arc<WhisperEngine>, SpeechError> {
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {

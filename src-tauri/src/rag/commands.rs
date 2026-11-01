@@ -1,10 +1,7 @@
 //! RAG commands: reindex the workspace, semantic search, and the status the
 //! settings UI shows.
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-};
+use std::collections::HashMap;
 
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, State};
@@ -12,24 +9,13 @@ use tauri::{AppHandle, Emitter, State};
 use super::embed::{Embedder, OllamaEmbedder};
 use super::{blob_to_f32, chunk_text, cosine, f32_to_blob, SearchHit};
 
-/// In-memory cache of parsed chunk embeddings so search doesn't re-load and
-/// re-deserialize every blob from SQLite on each query. Invalidated on
-/// reindex. Bounded by the workspace's chunk count.
+/// Request-owned parsed chunk snapshot. No global data can survive deletion.
 struct CachedChunk {
     source_kind: String,
     source_id: String,
     title: String,
     content: String,
     embedding: Vec<f32>,
-}
-
-fn cache() -> &'static Mutex<Option<Vec<CachedChunk>>> {
-    static CACHE: OnceLock<Mutex<Option<Vec<CachedChunk>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
-}
-
-fn invalidate_cache() {
-    *cache().lock().expect("rag cache lock") = None;
 }
 
 #[derive(Debug, serde::Serialize, specta::Type)]
@@ -58,7 +44,7 @@ pub async fn rag_status(pool: State<'_, SqlitePool>) -> crate::error::AryaResult
 }
 
 /// Removes the semantic-index rows for one deleted node (kind ∈ `note` |
-/// `dictation` | `session`) and invalidates the in-memory search cache so the
+/// `dictation` | `session`) so the
 /// next query reflects the deletion. Every delete path must call this so a
 /// deleted note/dictation/chat is truly gone, not still searchable.
 pub async fn delete_for_node(
@@ -72,7 +58,6 @@ pub async fn delete_for_node(
         .execute(pool)
         .await
         .map_err(crate::error::AryaError::from_display)?;
-    invalidate_cache();
     Ok(())
 }
 
@@ -83,7 +68,6 @@ pub async fn delete_for_kind(pool: &SqlitePool, kind: &str) -> crate::error::Ary
         .execute(pool)
         .await
         .map_err(crate::error::AryaError::from_display)?;
-    invalidate_cache();
     Ok(())
 }
 
@@ -117,7 +101,6 @@ fn reindex_blocking(app: &AppHandle, pool: &SqlitePool) -> crate::error::AryaRes
         return Err("local embedding model (Ollama) is not running".into());
     }
 
-    invalidate_cache();
     let documents = tauri::async_runtime::block_on(collect_documents(pool))?;
     let _ = app.emit(
         "rag:progress",
@@ -126,8 +109,6 @@ fn reindex_blocking(app: &AppHandle, pool: &SqlitePool) -> crate::error::AryaRes
 
     let total = replace_index(pool, &documents, &embedder)?;
 
-    // Drop the stale cache; the next search repopulates from the new rows.
-    invalidate_cache();
     let _ = app.emit(
         "rag:progress",
         serde_json::json!({ "stage": "done", "total": total }),
@@ -176,9 +157,8 @@ fn replace_index(
         }
     }
 
-    let total = staged.len() as i64;
     let model = embedder.model().to_string();
-    tauri::async_runtime::block_on(async {
+    let total = tauri::async_runtime::block_on(async {
         let mut tx = pool
             .begin()
             .await
@@ -187,7 +167,24 @@ fn replace_index(
             .execute(&mut *tx)
             .await
             .map_err(crate::error::AryaError::from_display)?;
+        // The DELETE acquires SQLite's writer lock. Re-read sources under that
+        // same transaction so deletion/editing cannot race validation and insert.
+        let current: HashMap<_, _> = collect_documents_on(&mut tx)
+            .await?
+            .into_iter()
+            .map(|doc| ((doc.kind.clone(), doc.id.clone()), doc))
+            .collect();
+        let valid: std::collections::HashSet<_> = documents
+            .iter()
+            .filter(|old| current.get(&(old.kind.clone(), old.id.clone())) == Some(*old))
+            .map(|d| (d.kind.as_str(), d.id.as_str()))
+            .collect();
+        let mut total = 0_i64;
         for row in &staged {
+            if !valid.contains(&(row.kind.as_str(), row.id.as_str())) {
+                continue;
+            }
+            total += 1;
             sqlx::query(
                 "INSERT INTO rag_chunks
                      (id, source_kind, source_id, title, content, embedding, model, updated_at)
@@ -206,7 +203,8 @@ fn replace_index(
         }
         tx.commit()
             .await
-            .map_err(crate::error::AryaError::from_display)
+            .map_err(crate::error::AryaError::from_display)?;
+        Ok::<_, crate::error::AryaError>(total)
     })?;
     Ok(total)
 }
@@ -238,10 +236,8 @@ pub fn search_blocking(
         .next()
         .ok_or("no embedding for query")?;
 
-    // Populate the embedding cache once (per reindex), then score in memory.
-    ensure_cache_loaded(pool)?;
-    let guard = cache().lock().expect("rag cache lock");
-    let chunks = guard.as_ref().expect("cache loaded");
+    // Each request owns its snapshot; deletion cannot republish a global cache.
+    let chunks = load_chunks(pool)?;
 
     let mut scored: Vec<SearchHit> = chunks
         .iter()
@@ -262,14 +258,14 @@ pub fn search_blocking(
     Ok(scored)
 }
 
-/// Loads chunk embeddings into the in-memory cache if not already present.
-fn ensure_cache_loaded(pool: &SqlitePool) -> crate::error::AryaResult<()> {
-    if cache().lock().expect("rag cache lock").is_some() {
-        return Ok(());
-    }
+/// Load a request-owned snapshot of committed index rows.
+fn load_chunks(pool: &SqlitePool) -> crate::error::AryaResult<Vec<CachedChunk>> {
     let rows = tauri::async_runtime::block_on(async {
         sqlx::query_as::<_, (String, String, String, String, Vec<u8>)>(
-            "SELECT source_kind, source_id, title, content, embedding FROM rag_chunks",
+            "SELECT source_kind, source_id, title, content, embedding FROM rag_chunks c WHERE
+                (source_kind IN ('note','transcript') AND EXISTS(SELECT 1 FROM notes n WHERE n.id=c.source_id)) OR
+                (source_kind='dictation' AND EXISTS(SELECT 1 FROM dictation_history d WHERE d.id=c.source_id)) OR
+                (source_kind='session' AND EXISTS(SELECT 1 FROM agent_sessions s WHERE s.id=c.source_id))",
         )
         .fetch_all(pool)
         .await
@@ -287,10 +283,10 @@ fn ensure_cache_loaded(pool: &SqlitePool) -> crate::error::AryaResult<()> {
             },
         )
         .collect();
-    *cache().lock().expect("rag cache lock") = Some(chunks);
-    Ok(())
+    Ok(chunks)
 }
 
+#[derive(PartialEq, Eq)]
 struct Document {
     kind: String,
     id: String,
@@ -299,13 +295,23 @@ struct Document {
 }
 
 async fn collect_documents(pool: &SqlitePool) -> crate::error::AryaResult<Vec<Document>> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(crate::error::AryaError::from_display)?;
+    collect_documents_on(&mut conn).await
+}
+
+async fn collect_documents_on(
+    conn: &mut sqlx::SqliteConnection,
+) -> crate::error::AryaResult<Vec<Document>> {
     let mut docs = Vec::new();
 
     // Notes: title + body + manual notes.
     let notes = sqlx::query_as::<_, (String, String, String, String)>(
         "SELECT id, title, body_md, manual_notes FROM notes WHERE processing_status != 'recording'",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(crate::error::AryaError::from_display)?;
     for (id, title, body, manual) in notes {
@@ -324,7 +330,7 @@ async fn collect_documents(pool: &SqlitePool) -> crate::error::AryaResult<Vec<Do
     let dictations = sqlx::query_as::<_, (String, String)>(
         "SELECT id, clean_text FROM dictation_history WHERE length(clean_text) > 3",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(crate::error::AryaError::from_display)?;
     for (id, text) in dictations {
@@ -338,7 +344,7 @@ async fn collect_documents(pool: &SqlitePool) -> crate::error::AryaResult<Vec<Do
 
     // Agent sessions: concatenate message text.
     let sessions = sqlx::query_as::<_, (String, String)>("SELECT id, title FROM agent_sessions")
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(crate::error::AryaError::from_display)?;
     for (id, title) in sessions {
@@ -346,7 +352,7 @@ async fn collect_documents(pool: &SqlitePool) -> crate::error::AryaResult<Vec<Do
             "SELECT content_json FROM agent_messages WHERE session_id = ?1 ORDER BY created_at",
         )
         .bind(&id)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(crate::error::AryaError::from_display)?;
         let content: String = texts
@@ -376,7 +382,7 @@ async fn collect_documents(pool: &SqlitePool) -> crate::error::AryaResult<Vec<Do
          WHERE length(t.text) > 3
          ORDER BY t.note_id, t.turn_index",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(crate::error::AryaError::from_display)?;
     for (note_id, title, text) in turns {
@@ -402,6 +408,70 @@ mod tests {
     use super::*;
     use crate::db::test_pool;
 
+    #[test]
+    fn review_orphan_chunks_are_not_searchable() {
+        let pool = tauri::async_runtime::block_on(test_pool());
+        tauri::async_runtime::block_on(async {
+            sqlx::query("INSERT INTO rag_chunks(id,source_kind,source_id,title,content,embedding,model,updated_at) VALUES('orphan','note','deleted','Old','private deleted text',X'0000803f','test','now')").execute(&pool).await.unwrap();
+        });
+        assert!(load_chunks(&pool).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn review_source_deletion_atomically_removes_derived_text() {
+        let pool = test_pool().await;
+        sqlx::query(
+            "INSERT INTO notes(id,title,body_md,created_at) VALUES('n','N','private','now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO dictation_history(id,raw_text,clean_text,duration_ms,asr_ms,created_at) VALUES('d','private','private',1,1,'now')").execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO agent_sessions VALUES('s','S','ollama:test','sandboxed','now','now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (kind, id) in [
+            ("note", "n"),
+            ("transcript", "n"),
+            ("dictation", "d"),
+            ("session", "s"),
+        ] {
+            sqlx::query("INSERT INTO rag_chunks(id,source_kind,source_id,title,content,embedding,model,updated_at) VALUES(?1,?1,?2,'N','private',X'0000803f','test','now')").bind(kind).bind(id).execute(&pool).await.unwrap();
+        }
+        sqlx::query("CREATE TRIGGER prevent_index_delete BEFORE DELETE ON rag_chunks BEGIN SELECT RAISE(ABORT,'test cleanup failure'); END").execute(&pool).await.unwrap();
+        assert!(sqlx::query("DELETE FROM notes WHERE id='n'")
+            .execute(&pool)
+            .await
+            .is_err());
+        let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM notes WHERE id='n'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            retained, 1,
+            "source deletion rolls back if its derived text cannot be removed"
+        );
+        sqlx::query("DROP TRIGGER prevent_index_delete")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for query in [
+            "DELETE FROM notes WHERE id='n'",
+            "DELETE FROM dictation_history WHERE id='d'",
+            "DELETE FROM agent_sessions WHERE id='s'",
+        ] {
+            sqlx::query(query).execute(&pool).await.unwrap();
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rag_chunks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
     struct FailingEmbedder;
 
     impl Embedder for FailingEmbedder {
@@ -412,6 +482,50 @@ mod tests {
         fn model(&self) -> &str {
             "test-failing"
         }
+    }
+
+    struct DeletingEmbedder {
+        pool: SqlitePool,
+        note_id: String,
+    }
+    impl Embedder for DeletingEmbedder {
+        fn embed(&self, texts: &[String]) -> crate::error::AryaResult<Vec<Vec<f32>>> {
+            tauri::async_runtime::block_on(async {
+                sqlx::query("DELETE FROM notes WHERE id = ?1")
+                    .bind(&self.note_id)
+                    .execute(&self.pool)
+                    .await
+                    .unwrap();
+            });
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+        fn model(&self) -> &str {
+            "test"
+        }
+    }
+
+    #[test]
+    fn deletion_during_embedding_cannot_resurrect_source() {
+        let pool = tauri::async_runtime::block_on(test_pool());
+        let note =
+            tauri::async_runtime::block_on(crate::notes::insert_note(&pool, "Private source"))
+                .unwrap();
+        let docs = tauri::async_runtime::block_on(collect_documents(&pool)).unwrap();
+        let count = replace_index(
+            &pool,
+            &docs,
+            &DeletingEmbedder {
+                pool: pool.clone(),
+                note_id: note.id,
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 0);
+        let rows: i64 = tauri::async_runtime::block_on(
+            sqlx::query_scalar("SELECT COUNT(*) FROM rag_chunks").fetch_one(&pool),
+        )
+        .unwrap();
+        assert_eq!(rows, 0, "deleted content must never be republished");
     }
 
     #[test]

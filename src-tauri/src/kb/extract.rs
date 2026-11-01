@@ -8,8 +8,53 @@
 
 use std::io::{Cursor, Read};
 
+/// Hard decoding budgets; failures retain the original document for retry.
+pub const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_PAGES: usize = 1000;
+const MAX_EXPANDED_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CELLS: usize = 200_000;
+
+/// Validate a decoder result before it is chunked, embedded, or returned over IPC.
+pub fn validate_extracted(extracted: &Extracted) -> crate::error::AryaResult<()> {
+    if extracted.pages.len() > MAX_PAGES || extracted.page_count > MAX_PAGES as i64 {
+        return Err("document exceeds the 1000-page limit".into());
+    }
+    if extracted
+        .pages
+        .iter()
+        .try_fold(0_usize, |n, p| n.checked_add(p.text.len()))
+        .is_none_or(|n| n > MAX_TEXT_BYTES)
+    {
+        return Err("extracted text exceeds the 8 MiB limit".into());
+    }
+    Ok(())
+}
+
+/// Reject compressed containers before any member is inflated.
+fn validate_archive(bytes: &[u8]) -> crate::error::AryaResult<()> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(crate::error::AryaError::from_display)?;
+    if archive.len() > 4096 {
+        return Err("archive exceeds the 4096-entry limit".into());
+    }
+    let mut expanded = 0_u64;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(crate::error::AryaError::from_display)?;
+        expanded = expanded
+            .checked_add(entry.size())
+            .ok_or("archive size overflow")?;
+        if expanded > MAX_EXPANDED_BYTES {
+            return Err("archive expands beyond the 32 MiB limit".into());
+        }
+    }
+    Ok(())
+}
+
 /// One unit of extracted text with its source page when known (PDF); `None` for
 /// formats without page structure.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Page {
     pub page: Option<i64>,
     pub text: String,
@@ -17,6 +62,7 @@ pub struct Page {
 
 /// The result of extracting a document: its pages plus how the text was
 /// recovered (surfaced to the user as a badge) and the page count.
+#[derive(Debug, serde::Serialize)]
 pub struct Extracted {
     pub pages: Vec<Page>,
     pub extractor: &'static str,
@@ -72,7 +118,11 @@ pub fn is_text_ext(ext: &str) -> bool {
 
 /// Extract text from `bytes` according to `ext` (lowercase, no leading dot).
 pub fn extract(ext: &str, bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
-    match ext {
+    crate::filestage::validate_size(bytes.len() as u64)?;
+    if matches!(ext, "docx" | "xlsx" | "xlsm") {
+        validate_archive(bytes)?;
+    }
+    let result = match ext {
         "pdf" => extract_pdf(bytes),
         "docx" => extract_docx(bytes),
         "xlsx" | "xlsm" | "xls" => extract_spreadsheet(bytes),
@@ -83,7 +133,9 @@ pub fn extract(ext: &str, bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
         other => Err(crate::error::AryaError::message(format!(
             "unsupported file type: .{other}"
         ))),
-    }
+    }?;
+    validate_extracted(&result)?;
+    Ok(result)
 }
 
 /// Per-page PDF text via `pdf-extract` (pure Rust, no external binary). A page
@@ -117,41 +169,113 @@ fn extract_docx(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
     archive
         .by_name("word/document.xml")
         .map_err(|e| format!("missing word/document.xml: {e}"))?
+        .take(MAX_EXPANDED_BYTES + 1)
         .read_to_string(&mut xml)
         .map_err(crate::error::AryaError::from_display)?;
-    Ok(single(docx_xml_to_text(&xml)))
+    if xml.len() as u64 > MAX_EXPANDED_BYTES {
+        return Err("DOCX XML exceeds the decompression limit".into());
+    }
+    Ok(single(docx_xml_to_text(&xml)?))
 }
 
-fn docx_xml_to_text(xml: &str) -> String {
+fn docx_xml_to_text(xml: &str) -> crate::error::AryaResult<String> {
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
 
     let mut reader = Reader::from_str(xml);
+    reader.config_mut().check_comments = true;
     let mut out = String::new();
     let mut in_text = false;
+    let mut depth = 0_usize;
+    let mut saw_root = false;
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) if e.name().as_ref() == b"w:t" => in_text = true,
-            Ok(Event::End(e)) => match e.name().as_ref() {
-                b"w:t" => in_text = false,
-                b"w:p" => out.push('\n'),
-                _ => {}
-            },
-            Ok(Event::Empty(e)) => match e.name().as_ref() {
-                b"w:br" | b"w:cr" => out.push('\n'),
-                b"w:tab" => out.push('\t'),
-                _ => {}
-            },
-            // xml10_content decodes the bytes and unescapes XML entities
-            // (quick-xml 0.41 renamed the old `unescape`).
-            Ok(Event::Text(t)) if in_text => {
-                out.push_str(&t.xml10_content().unwrap_or_default());
+        match reader
+            .read_event()
+            .map_err(crate::error::AryaError::from_display)?
+        {
+            Event::Start(e) => {
+                if depth == 0 && saw_root {
+                    return Err("DOCX XML has multiple roots".into());
+                }
+                saw_root = true;
+                depth += 1;
+                if e.name().as_ref() == b"w:t" {
+                    in_text = true;
+                }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Event::End(e) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or("DOCX XML has an unmatched end tag")?;
+                match e.name().as_ref() {
+                    b"w:t" => in_text = false,
+                    b"w:p" => out.push('\n'),
+                    _ => {}
+                }
+            }
+            Event::Empty(e) => {
+                if depth == 0 {
+                    if saw_root {
+                        return Err("DOCX XML has multiple roots".into());
+                    }
+                    saw_root = true;
+                }
+                match e.name().as_ref() {
+                    b"w:br" | b"w:cr" => out.push('\n'),
+                    b"w:tab" => out.push('\t'),
+                    _ => {}
+                }
+            }
+            Event::Text(text) => {
+                let decoded = text
+                    .xml10_content()
+                    .map_err(crate::error::AryaError::from_display)?;
+                if depth == 0 && !decoded.trim().is_empty() {
+                    return Err("DOCX XML contains text outside its root".into());
+                }
+                if in_text {
+                    out.push_str(&decoded);
+                }
+            }
+            Event::CData(text) if in_text => {
+                out.push_str(
+                    &text
+                        .xml10_content()
+                        .map_err(crate::error::AryaError::from_display)?,
+                );
+            }
+            Event::GeneralRef(reference) => {
+                let decoded = if let Some(character) = reference
+                    .resolve_char_ref()
+                    .map_err(crate::error::AryaError::from_display)?
+                {
+                    character.to_string()
+                } else {
+                    let name = reference
+                        .decode()
+                        .map_err(crate::error::AryaError::from_display)?;
+                    quick_xml::escape::resolve_xml_entity(&name)
+                        .ok_or("DOCX XML contains an unknown entity")?
+                        .to_string()
+                };
+                if in_text {
+                    out.push_str(&decoded);
+                }
+            }
+            Event::DocType(_) => return Err("DOCX XML document types are not supported".into()),
+            Event::Eof => {
+                if depth != 0 || !saw_root {
+                    return Err("DOCX XML is incomplete".into());
+                }
+                break;
+            }
             _ => {}
         }
+        if out.len() > MAX_TEXT_BYTES {
+            return Err("extracted text exceeds the 8 MiB limit".into());
+        }
     }
-    out
+    Ok(out)
 }
 
 /// Spreadsheet text via `calamine`: every sheet's cells joined row by row, so a
@@ -163,10 +287,19 @@ fn extract_spreadsheet(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
     let mut wb = calamine::open_workbook_auto_from_rs(Cursor::new(bytes))
         .map_err(|e| format!("could not read spreadsheet: {e}"))?;
     let mut text = String::new();
+    if wb.sheet_names().len() > 100 {
+        return Err("spreadsheet exceeds the 100-sheet limit".into());
+    }
+    let mut cells_read = 0_usize;
     for name in wb.sheet_names() {
-        let Ok(range) = wb.worksheet_range(&name) else {
-            continue;
-        };
+        let range = wb
+            .worksheet_range(&name)
+            .map_err(crate::error::AryaError::from_display)?;
+        cells_read =
+            cells_read.saturating_add(range.get_size().0.saturating_mul(range.get_size().1));
+        if cells_read > MAX_CELLS {
+            return Err("spreadsheet exceeds the 200000-cell limit".into());
+        }
         if range.is_empty() {
             continue;
         }
@@ -179,6 +312,9 @@ fn extract_spreadsheet(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
             }
         }
         text.push('\n');
+        if text.len() > MAX_TEXT_BYTES {
+            return Err("spreadsheet text exceeds the 8 MiB limit".into());
+        }
     }
     Ok(single(text))
 }
@@ -276,6 +412,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_compression_bombs_before_inflating_members() {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        archive
+            .start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        let chunk = [b' '; 8192];
+        for _ in 0..(MAX_EXPANDED_BYTES / chunk.len() as u64 + 1) {
+            archive.write_all(&chunk).unwrap();
+        }
+        let bytes = archive.finish().unwrap().into_inner();
+        assert!(bytes.len() < 100_000);
+        assert!(extract("docx", &bytes)
+            .unwrap_err()
+            .to_string()
+            .contains("32 MiB"));
+    }
+
+    #[test]
+    fn extraction_budgets_reject_excess_pages_and_text() {
+        let mut doc = single("text".into());
+        doc.page_count = MAX_PAGES as i64 + 1;
+        assert!(validate_extracted(&doc).is_err());
+        doc.page_count = 1;
+        doc.pages[0].text = "x".repeat(MAX_TEXT_BYTES + 1);
+        assert!(validate_extracted(&doc).is_err());
+        assert!(extract("pdf", b"not a PDF").is_err());
+    }
+
+    #[test]
     fn dispatches_plain_text_formats() {
         let e = extract("md", b"# Title\nbody text").unwrap();
         assert_eq!(e.extractor, "text");
@@ -301,13 +471,43 @@ mod tests {
         assert!(out.contains("1 | 2"));
     }
 
+    fn docx_fixture(xml: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        archive
+            .start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        archive.write_all(xml.as_bytes()).unwrap();
+        archive.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn review_docx_entities_and_malformed_xml() {
+        let bytes = docx_fixture("<w:document><w:p><w:r><w:t>Tom &amp; Jerry &#x1F600; &lt;3</w:t></w:r></w:p></w:document>");
+        let extracted = extract("docx", &bytes).unwrap();
+        assert!(extracted.pages[0].text.contains("Tom & Jerry 😀 <3"));
+        for xml in [
+            "<w:document><w:t>partial</wrong>",
+            "<w:document><w:t>truncated",
+            "<w:document><w:t>&unknown;</w:t></w:document>",
+        ] {
+            assert!(
+                extract("docx", &docx_fixture(xml)).is_err(),
+                "invalid XML must not publish partial text"
+            );
+        }
+    }
+
     #[test]
     fn docx_xml_keeps_run_text_and_paragraph_breaks() {
         let xml = r#"<w:document><w:body>
             <w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t xml:space="preserve"> world</w:t></w:r></w:p>
             <w:p><w:r><w:t>Second line</w:t></w:r></w:p>
         </w:body></w:document>"#;
-        let text = docx_xml_to_text(xml);
+        let text = docx_xml_to_text(xml).unwrap();
         assert!(text.contains("Hello world"), "runs joined: {text:?}");
         assert!(text.contains("Second line"));
         assert!(text.contains('\n'), "paragraphs become newlines");

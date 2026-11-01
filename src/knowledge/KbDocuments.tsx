@@ -9,6 +9,7 @@ import {
   kbAccepts,
   kbAddDocuments,
   kbAddDroppedDocument,
+  kbCancelDocument,
   kbDeleteDocument,
   kbListDocuments,
   kbReindexDocument,
@@ -47,12 +48,17 @@ export function KbDocuments({
   const collectionRef = useRef(collectionId);
   collectionRef.current = collectionId;
 
+  const loadGeneration = useRef(0);
   const load = useCallback(async () => {
+    const generation = ++loadGeneration.current;
     try {
-      setDocuments(await kbListDocuments(collectionId));
+      const rows = await kbListDocuments(collectionId);
+      if (collectionRef.current !== collectionId || generation !== loadGeneration.current) return;
+      setDocuments(rows);
       setError(null);
     } catch (e) {
-      setError(String(e));
+      if (collectionRef.current === collectionId && generation === loadGeneration.current)
+        setError(String(e));
     }
   }, [collectionId]);
 
@@ -151,6 +157,15 @@ export function KbDocuments({
     }
   };
 
+  const cancel = async (id: string) => {
+    try {
+      await kbCancelDocument(id);
+      await load();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const reindex = async (id: string) => {
     try {
       await kbReindexDocument(id);
@@ -172,13 +187,13 @@ export function KbDocuments({
           <PlusIcon /> Add documents
         </button>
         <span className="muted kb-docs-hint">
-          or drop files here — PDF, Word, Excel, CSV, images…
+          or drop files here — PDF, Word, Excel, CSV, images (up to 64 MiB each)
         </span>
       </div>
 
       {embedderAvailable === false ? (
         <p className="kb-docs-warn">
-          The on-device embedding model (Ollama) isn't running, so new documents can't be indexed
+          The configured embedding model (Ollama) isn't running, so new documents can't be indexed
           yet. Start Ollama, then use Reindex.
         </p>
       ) : null}
@@ -193,7 +208,7 @@ export function KbDocuments({
           <FileIcon className="kb-docs-empty-icon" />
           <p className="muted">
             No documents yet. Add PDFs, Word/Excel files, CSVs, or images and Arya will read them
-            on-device.
+            through your configured Ollama endpoint.
           </p>
         </div>
       ) : (
@@ -208,12 +223,22 @@ export function KbDocuments({
                 <div className="kb-doc-meta">
                   <DocStatus doc={doc} />
                 </div>
-                {doc.status === "failed" && doc.error ? (
+                {(doc.status === "failed" || doc.status === "cancelled") && doc.error ? (
                   <div className="kb-doc-error">{doc.error}</div>
                 ) : null}
               </div>
               <div className="kb-doc-actions">
-                {doc.status === "failed" ? (
+                {doc.status === "pending" || doc.status === "processing" ? (
+                  <button
+                    type="button"
+                    className="btn-sm btn-ghost"
+                    onClick={() => void cancel(doc.id)}
+                    aria-label={`Cancel indexing ${doc.filename}`}
+                  >
+                    Cancel
+                  </button>
+                ) : null}
+                {doc.status === "failed" || doc.status === "cancelled" ? (
                   <button
                     type="button"
                     className="btn-sm btn-ghost"
@@ -254,6 +279,8 @@ function DocStatus({ doc }: { doc: KbDocument }) {
       </>
     );
   }
+  if (doc.status === "cancelled")
+    return <span className="badge badge-warning">Cancelled · file retained</span>;
   if (doc.status === "failed") {
     return <span className="badge badge-danger">Failed</span>;
   }

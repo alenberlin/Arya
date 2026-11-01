@@ -102,8 +102,17 @@ pub fn load_engine(app_data_dir: &Path) -> crate::error::AryaResult<OcrEngine> {
 
 /// OCR raw image bytes (any format the `image` crate decodes) into text.
 pub fn ocr_image_bytes(engine: &OcrEngine, bytes: &[u8]) -> crate::error::AryaResult<String> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("could not decode image: {e}"))?
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(crate::error::AryaError::from_display)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|e| format!("could not decode image within image limits: {e}"))?
         .into_rgb8();
     let dimensions = img.dimensions();
     let source = ImageSource::from_bytes(img.as_raw(), dimensions)
@@ -175,7 +184,12 @@ fn extract_pdf_jpeg_images(pdf_bytes: &[u8]) -> crate::error::AryaResult<Vec<(i6
     let doc =
         lopdf::Document::load_mem(pdf_bytes).map_err(|e| format!("could not parse PDF: {e}"))?;
     let mut out = Vec::new();
-    for (page_num, page_id) in doc.get_pages() {
+    let pdf_pages = doc.get_pages();
+    if pdf_pages.len() > super::extract::MAX_PAGES {
+        return Err("PDF exceeds the 1000-page limit".into());
+    }
+    let mut image_bytes = 0_usize;
+    for (page_num, page_id) in pdf_pages {
         let Ok(images) = doc.get_page_images(page_id) else {
             continue;
         };
@@ -186,6 +200,10 @@ fn extract_pdf_jpeg_images(pdf_bytes: &[u8]) -> crate::error::AryaResult<Vec<(i6
                 .map(|f| f.iter().any(|name| name == "DCTDecode"))
                 .unwrap_or(false);
             if is_jpeg {
+                image_bytes = image_bytes.saturating_add(img.content.len());
+                if image_bytes > 64 * 1024 * 1024 {
+                    return Err("PDF images exceed the 64 MiB budget".into());
+                }
                 out.push((page_num as i64, img.content.to_vec()));
             }
         }

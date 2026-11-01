@@ -3,6 +3,7 @@
 //! cpal streams are not Send on macOS, so a worker thread owns the
 //! `CaptureHandle` and the rest of the app talks to it over channels.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +31,8 @@ pub struct CaptureWorker {
     sender: mpsc::Sender<Command>,
     /// Shared live level (0..1) for HUD meters.
     level: Arc<Mutex<f32>>,
+    limited: Arc<AtomicBool>,
+    capture_gap: Arc<AtomicBool>,
 }
 
 impl CaptureWorker {
@@ -37,6 +40,10 @@ impl CaptureWorker {
         let (sender, receiver) = mpsc::channel::<Command>();
         let level = Arc::new(Mutex::new(0.0f32));
         let level_out = Arc::clone(&level);
+        let limited = Arc::new(AtomicBool::new(false));
+        let limited_out = limited.clone();
+        let capture_gap = Arc::new(AtomicBool::new(false));
+        let gap_out = capture_gap.clone();
         std::thread::Builder::new()
             .name("arya-capture".into())
             .spawn(move || {
@@ -53,6 +60,8 @@ impl CaptureWorker {
                                 let _ = reply.send(Err("already recording".into()));
                                 continue;
                             }
+                            limited_out.store(false, Ordering::SeqCst);
+                            gap_out.store(false, Ordering::SeqCst);
                             match start_capture(device.as_deref()) {
                                 Ok(handle) => {
                                     active = Some(handle);
@@ -66,9 +75,11 @@ impl CaptureWorker {
                         }
                         Ok(Command::Stop { reply }) => match active.take() {
                             Some(handle) => {
-                                let _ = reply.send(
-                                    handle.stop().map_err(crate::error::AryaError::from_display),
-                                );
+                                let gap = handle.capture_gap_flag();
+                                let result =
+                                    handle.stop().map_err(crate::error::AryaError::from_display);
+                                gap_out.store(gap.load(Ordering::Relaxed), Ordering::SeqCst);
+                                let _ = reply.send(result);
                             }
                             None => {
                                 let _ = reply.send(Err("not recording".into()));
@@ -89,7 +100,11 @@ impl CaptureWorker {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    if let Some(handle) = &active {
+                    if let Some(handle) = &mut active {
+                        if handle.stop_at_limit() {
+                            limited_out.store(true, Ordering::SeqCst);
+                        }
+                        gap_out.store(handle.has_capture_gap(), Ordering::SeqCst);
                         *level_out.lock().expect("level lock") = handle.level();
                     } else {
                         *level_out.lock().expect("level lock") = 0.0;
@@ -97,7 +112,12 @@ impl CaptureWorker {
                 }
             })
             .expect("spawn capture worker");
-        Self { sender, level }
+        Self {
+            sender,
+            level,
+            limited,
+            capture_gap,
+        }
     }
 
     pub fn start(&self, device: Option<String>) -> crate::error::AryaResult<()> {
@@ -127,6 +147,16 @@ impl CaptureWorker {
 
     pub fn abort(&self) {
         let _ = self.sender.send(Command::Abort);
+    }
+
+    /// Whether capture reached its explicit duration/memory limit.
+    pub fn limit_reached(&self) -> bool {
+        self.limited.load(Ordering::SeqCst)
+    }
+
+    /// Whether the current capture contains a gap or device failure.
+    pub fn has_capture_gap(&self) -> bool {
+        self.capture_gap.load(Ordering::SeqCst)
     }
 
     pub fn level(&self) -> f32 {

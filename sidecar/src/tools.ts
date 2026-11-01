@@ -1,18 +1,19 @@
-import { execFile } from "node:child_process";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { promisify } from "node:util";
 import { tool } from "ai";
 import { z } from "zod";
 import type { ApprovalBroker } from "./approvals.js";
+import { runCommand, type ToolExecution } from "./execution.js";
 import { safeMcpEnv } from "./mcp.js";
 import { classifyReadable, resolveInWorkspace } from "./paths.js";
+import type { EventPrivacy } from "./privacy.js";
 import type { AgentEvent } from "./protocol.js";
-
-const execFileAsync = promisify(execFile);
 
 export interface ToolContext {
   workspace: string;
+  signal?: AbortSignal;
+  privacy?: EventPrivacy;
+  execution?: ToolExecution;
   mode: "sandboxed";
   broker: ApprovalBroker;
   emit: (event: AgentEvent) => void;
@@ -31,14 +32,15 @@ async function gate(
   description: string,
   args: unknown,
 ): Promise<boolean> {
+  ctx.signal?.throwIfAborted();
   if (ctx.broker.isPreApproved(toolName)) return true;
   const callId = ctx.nextCallId();
   ctx.emit({
     kind: "tool-approval-required",
     callId,
     name: toolName,
-    args,
-    description,
+    args: sanitizeArgsForDisplay(args),
+    description: ctx.privacy?.text(description) ?? description,
   });
   return ctx.broker.wait(callId, toolName);
 }
@@ -92,7 +94,7 @@ export function sanitizeArgsForDisplay(args: unknown): unknown {
 }
 
 export function buildTools(ctx: ToolContext) {
-  return {
+  const tools = {
     read_file: tool({
       description:
         "Read a text file. Paths are workspace-relative; reading a path outside " +
@@ -125,7 +127,8 @@ export function buildTools(ctx: ToolContext) {
       execute: async ({ path, content }) => {
         const target = resolveInWorkspace(ctx.workspace, path);
         await mkdir(dirname(target), { recursive: true });
-        await writeFile(target, content, "utf8");
+        ctx.signal?.throwIfAborted();
+        await writeFile(target, content, { encoding: "utf8", signal: ctx.signal });
         return `wrote ${content.length} chars to ${path}`;
       },
     }),
@@ -191,20 +194,42 @@ export function buildTools(ctx: ToolContext) {
         );
         if (!approved) return "denied by user";
         try {
-          const { stdout, stderr } = await execFileAsync(program, argv, {
-            cwd: ctx.workspace,
-            timeout: 120_000,
-            maxBuffer: 4 * 1024 * 1024,
-            // Scrub the environment: the sidecar carries the user's provider keys.
-            // An approved program must never inherit those — same guard MCP
-            // server spawns already use.
-            env: safeMcpEnv(),
-          });
-          return clip(`${stdout}${stderr ? `\nstderr:\n${stderr}` : ""}` || "(no output)");
+          return clip(
+            await runCommand(
+              program,
+              argv,
+              ctx.workspace,
+              safeMcpEnv(),
+              ctx.signal,
+              (pid, active) => ctx.emit({ kind: "command-process", pid, active }),
+            ),
+          );
         } catch (error) {
-          return clip(`command failed: ${String(error)}`);
+          if (ctx.signal?.aborted) return "command cancelled";
+          throw error;
         }
       },
     }),
   };
+  for (const entry of Object.values(tools)) {
+    const execute = entry.execute;
+    if (!execute) continue;
+    // All tools share the turn lifetime, including filesystem and reverse-RPC work.
+    entry.execute = ((input: never, options: never) => {
+      ctx.signal?.throwIfAborted();
+      ctx.privacy?.observe(input);
+      const operation = async () => {
+        try {
+          const result = await execute(input, options);
+          ctx.privacy?.observe(result);
+          return result;
+        } catch {
+          ctx.signal?.throwIfAborted();
+          throw new Error("Tool execution failed; check the requested operation and permissions");
+        }
+      };
+      return ctx.execution ? ctx.execution.run(operation) : operation();
+    }) as unknown as typeof execute;
+  }
+  return tools;
 }

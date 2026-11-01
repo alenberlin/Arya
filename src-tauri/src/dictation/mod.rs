@@ -3,10 +3,12 @@
 //!
 //! Pipeline: capture (worker thread, cpal) -> on-device ASR (whisper) ->
 //! cleanup (Ollama if available, mechanical rules otherwise) -> paste.
-//! Everything is offline-capable; no network is required anywhere.
+//! Recognition runs locally after model download. Optional cleanup and translation
+//! use the configured provider endpoint.
 
 pub mod capture_worker;
 pub mod commands;
+pub mod history;
 pub mod hotkey;
 pub mod keytap;
 pub mod panel;
@@ -21,8 +23,6 @@ use serde::Serialize;
 #[serde(rename_all = "kebab-case")]
 pub enum DictationState {
     Idle,
-    /// First-use model download in progress.
-    PreparingModel,
     Recording,
     Processing,
     Pasting,

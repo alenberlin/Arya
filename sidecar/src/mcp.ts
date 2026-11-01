@@ -2,6 +2,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { jsonSchema, type Tool, tool } from "ai";
 import type { ApprovalBroker } from "./approvals.js";
+import type { ToolExecution } from "./execution.js";
+import type { EventPrivacy } from "./privacy.js";
 import type { AgentEvent } from "./protocol.js";
 import { sanitizeArgsForDisplay } from "./tools.js";
 
@@ -128,34 +130,53 @@ export class McpManager {
     broker: ApprovalBroker,
     emit: (event: AgentEvent) => void,
     nextCallId: () => string,
+    execution?: ToolExecution,
+    privacy?: EventPrivacy,
   ): Promise<Record<string, Tool>> {
     const result: Record<string, Tool> = {};
     for (const server of this.servers.values()) {
-      const { tools } = await server.client.listTools();
+      const { tools } = await server.client.listTools({}, { signal: execution?.signal });
       for (const definition of tools) {
         const toolName = `mcp__${server.name}__${definition.name}`;
         result[toolName] = tool({
           description: definition.description ?? `MCP tool ${definition.name}`,
           inputSchema: jsonSchema(definition.inputSchema as Record<string, unknown>),
           execute: async (args: unknown) => {
-            if (!broker.isPreApproved(toolName)) {
-              const callId = nextCallId();
-              const safeArgs = sanitizeArgsForDisplay(args);
-              emit({
-                kind: "tool-approval-required",
-                callId,
-                name: toolName,
-                args: safeArgs,
-                description: `MCP ${server.name}: ${definition.name}(${JSON.stringify(safeArgs)})`,
-              });
-              const approved = await broker.wait(callId, toolName);
-              if (!approved) return "denied by user";
+            execution?.signal.throwIfAborted();
+            privacy?.observe(args);
+            const perform = async () => {
+              if (!broker.isPreApproved(toolName)) {
+                const callId = nextCallId();
+                const safeArgs = sanitizeArgsForDisplay(args);
+                emit({
+                  kind: "tool-approval-required",
+                  callId,
+                  name: toolName,
+                  args: safeArgs,
+                  description: `MCP ${server.name}: ${definition.name}(${JSON.stringify(safeArgs)})`,
+                });
+                const approved = await broker.wait(callId, toolName);
+                if (!approved) return "denied by user";
+              }
+              execution?.signal.throwIfAborted();
+              if (execution) execution.externalStarted = true;
+              const response = await server.client.callTool(
+                {
+                  name: definition.name,
+                  arguments: args as Record<string, unknown>,
+                },
+                undefined,
+                { signal: execution?.signal },
+              );
+              privacy?.observe(response);
+              return summarizeMcpResult(response);
+            };
+            try {
+              return await (execution ? execution.run(perform) : perform());
+            } catch {
+              execution?.signal.throwIfAborted();
+              throw new Error("External tool failed; check its configuration and permissions");
             }
-            const response = await server.client.callTool({
-              name: definition.name,
-              arguments: args as Record<string, unknown>,
-            });
-            return summarizeMcpResult(response);
           },
         });
       }

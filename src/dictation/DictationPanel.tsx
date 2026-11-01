@@ -24,6 +24,7 @@ import {
   listOllamaModels,
   listSpeakerProfiles,
   openAccessibilitySettings,
+  openInputMonitoringSettings,
   type SpeakerProfile,
   setDictationSettings,
   translateDictation,
@@ -35,10 +36,16 @@ import { RecentDictations } from "./RecentDictations";
 
 /** Dictation settings (hotkey, style, mic, voice profiles, dictionary) beside a
  * recent-dictations column. */
-export function DictationPanel() {
+export function DictationPanel({ active = true }: { active?: boolean } = {}) {
   const [settings, setSettings] = useState<DictationSettings | null>(null);
   const [status, setStatus] = useState<DictationStatus | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  const historyGeneration = useRef(0);
+  const refreshGeneration = useRef(0);
+  const historyOffset = useRef(0);
   const [translations, setTranslations] = useState<Record<string, DictationTranslation[]>>({});
   const [dictionary, setDictionary] = useState<DictionaryItem[]>([]);
   const [profiles, setProfiles] = useState<SpeakerProfile[]>([]);
@@ -114,32 +121,61 @@ export function DictationPanel() {
       });
   };
 
-  const refresh = useCallback(async () => {
+  const refreshHistory = useCallback(async (append = false) => {
+    const generation = ++historyGeneration.current;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    const offset = append ? historyOffset.current : 0;
     try {
-      const [s, st, h, d, sp, tr] = await Promise.all([
-        getDictationSettings(),
-        getDictationStatus(),
-        listDictationHistory(),
-        listDictionaryEntries(),
-        listSpeakerProfiles(),
-        listAllDictationTranslations(),
-      ]);
-      setSettings(s);
-      setStatus(st);
-      setHistory(h);
-      setDictionary(d);
-      setProfiles(sp);
-      const byDictation: Record<string, DictationTranslation[]> = {};
-      for (const t of tr) {
-        const list = byDictation[t.dictationId];
-        if (list) list.push(t);
-        else byDictation[t.dictationId] = [t];
-      }
-      setTranslations(byDictation);
+      const result = await listDictationHistory(200, offset);
+      const page = result.items;
+      if (generation !== historyGeneration.current) return;
+      setHistoryError(result.recoveryWarning);
+      setHistory((previous) => {
+        const rows = append ? [...previous, ...page] : page;
+        return [...new Map(rows.map((row) => [row.id, row])).values()];
+      });
+      historyOffset.current = offset + page.length;
+      setHasMoreHistory(page.length === 200);
     } catch (e) {
-      setError(String(e));
+      if (generation === historyGeneration.current) setHistoryError(String(e));
+    } finally {
+      if (generation === historyGeneration.current) setHistoryLoading(false);
     }
   }, []);
+
+  const wasActive = useRef(active);
+  useEffect(() => {
+    if (active && !wasActive.current) void refreshHistory();
+    wasActive.current = active;
+  }, [active, refreshHistory]);
+
+  const refresh = useCallback(async () => {
+    const generation = ++refreshGeneration.current;
+    void refreshHistory();
+    const apply = <T,>(request: Promise<T>, setter: (value: T) => void) =>
+      request
+        .then((value) => {
+          if (generation === refreshGeneration.current) setter(value);
+        })
+        .catch((e) => {
+          if (generation === refreshGeneration.current) setError(String(e));
+        });
+    await Promise.all([
+      apply(getDictationSettings(), setSettings),
+      apply(getDictationStatus(), setStatus),
+      apply(listDictionaryEntries(), setDictionary),
+      apply(listSpeakerProfiles(), setProfiles),
+      apply(listAllDictationTranslations(), (rows) => {
+        const byDictation: Record<string, DictationTranslation[]> = {};
+        for (const t of rows) {
+          byDictation[t.dictationId] ??= [];
+          byDictation[t.dictationId].push(t);
+        }
+        setTranslations(byDictation);
+      }),
+    ]);
+  }, [refreshHistory]);
 
   /** Translate a saved dictation into `lang` and show it below the original. */
   const translateTo = (id: string, lang: string) => {
@@ -160,6 +196,32 @@ export function DictationPanel() {
     void refresh();
   }, [refresh]);
 
+  // Permission state changes while the user is in System Settings, so the
+  // status is polled instead of read once. macOS decides when a grant starts
+  // matching a build, and the panel has to notice that — otherwise a stale
+  // banner keeps telling a user whose permission is working that it is not.
+  useEffect(() => {
+    if (!active) return;
+    let disposed = false;
+    const poll = () => {
+      void getDictationStatus()
+        .then((value) => {
+          if (!disposed) setStatus(value);
+        })
+        .catch(() => {
+          // A transient failure to read the status is not worth surfacing;
+          // the next poll retries.
+        });
+    };
+    const timer = window.setInterval(poll, 2000);
+    window.addEventListener("focus", poll);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", poll);
+    };
+  }, [active]);
+
   // A dictation can complete while this panel is hidden (on Notes / Knowledge
   // tabs), so the user comes back to a stale history list and thinks their words
   // were never saved. The HUD already emits a `dictation:state` when each
@@ -169,6 +231,7 @@ export function DictationPanel() {
   // refresh so the panel stays in sync with what the Rust side actually saved.
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let disposed = false;
     void listen<{ state: string; message: string | null; text: string | null }>(
       "dictation:state",
       (event) => {
@@ -177,10 +240,19 @@ export function DictationPanel() {
         }
       },
     ).then((fn) => {
-      unlisten = () => fn();
+      if (disposed) fn();
+      else unlisten = () => fn();
     });
-    return () => unlisten?.();
-  }, [refresh]);
+    const onFocus = () => void refreshHistory();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.removeEventListener("focus", onFocus);
+      historyGeneration.current += 1;
+      refreshGeneration.current += 1;
+    };
+  }, [refresh, refreshHistory]);
 
   // Best-effort: populate the translation-model picker from Ollama.
   useEffect(() => {
@@ -204,14 +276,39 @@ export function DictationPanel() {
     }
   };
 
+  const historyPanel = (
+    <RecentDictations
+      loading={historyLoading}
+      error={historyError}
+      hasMore={hasMoreHistory}
+      onLoadMore={() => void refreshHistory(true)}
+      onRefresh={() => void refreshHistory()}
+      history={history}
+      translations={translations}
+      notice={notice}
+      copiedId={copiedId}
+      onClearAll={() => setClearOpen(true)}
+      onOpenMenu={openMenu}
+      onCopy={copyText}
+    />
+  );
+
   if (!settings) {
     return (
       <div className="screen">
         <div className="panel panel-grow">
           <div className="panel-body">
-            <p style={{ padding: 20 }}>Loading dictation settings…</p>
+            <p style={{ padding: 20 }}>
+              {error ? `Settings unavailable: ${error}` : "Loading dictation settings…"}
+            </p>
+            {error ? (
+              <button type="button" onClick={() => void refresh()}>
+                Retry settings
+              </button>
+            ) : null}
           </div>
         </div>
+        {historyPanel}
       </div>
     );
   }
@@ -223,8 +320,9 @@ export function DictationPanel() {
         <div className="panel-body" style={{ padding: "26px 30px" }}>
           <h1>Dictation</h1>
           <p className="muted" style={{ margin: "4px 0 24px" }}>
-            Hold a hotkey, speak, release — cleaned-up text pastes into any app. Speech never leaves
-            your Mac.
+            Hold a hotkey, speak, release. Speech recognition runs on this Mac; cleanup and
+            translation follow your configured provider. Saved text stays available if insertion is
+            not confirmed.
           </p>
 
           {error ? (
@@ -232,9 +330,44 @@ export function DictationPanel() {
               {error}
             </p>
           ) : null}
+          {settings.loadWarning ? (
+            <div className="banner banner-warning" role="alert" style={{ marginBottom: 14 }}>
+              <span>{settings.loadWarning}</span>
+              <button
+                type="button"
+                className="btn-sm"
+                onClick={() => {
+                  void setDictationSettings(settings, true)
+                    .then(() => getDictationSettings())
+                    .then((restored) => {
+                      setSettings(restored);
+                      setError(null);
+                      setSaved(true);
+                    })
+                    .catch((e) => setError(String(e)));
+                }}
+              >
+                Restore default settings
+              </button>
+            </div>
+          ) : null}
+          {status && !status.signatureTrusted ? (
+            <div className="banner banner-warning" role="alert" style={{ marginBottom: 14 }}>
+              <span>
+                This build is signed with a certificate macOS does not trust, so it can never be
+                granted Accessibility or Input Monitoring. Re-sign it with a trusted identity (see
+                scripts/create-signing-cert.sh).
+              </span>
+            </div>
+          ) : null}
+
           {status && !status.accessibilityTrusted ? (
             <div className="banner banner-warning" role="alert" style={{ marginBottom: 14 }}>
-              <span>Accessibility permission is required to insert text.</span>
+              <span>
+                Accessibility permission is required to insert text. If you already granted it,
+                remove Arya and add it again — macOS matches a grant to the exact build that was
+                signed.
+              </span>
               <button
                 type="button"
                 className="btn-sm"
@@ -245,6 +378,30 @@ export function DictationPanel() {
             </div>
           ) : null}
 
+          {status?.inputMonitoringGranted === false &&
+          settings.shortcut.toLowerCase().replaceAll(" ", "") === "rightshift" ? (
+            <div className="banner banner-warning" role="alert">
+              <span>
+                {status.inputMonitoringState === "denied"
+                  ? "Input Monitoring is not granted, so Arya cannot read Right Shift."
+                  : "Input Monitoring permission is required for Right Shift."}
+                {status.trigger?.tapCreated
+                  ? " The trigger is installed and waiting."
+                  : " The trigger is not installed yet."}
+              </span>
+              <button
+                type="button"
+                className="btn-sm"
+                onClick={() =>
+                  void openInputMonitoringSettings().catch((error: unknown) =>
+                    setError(String(error)),
+                  )
+                }
+              >
+                Open Input Monitoring
+              </button>
+            </div>
+          ) : null}
           <div className="stack" style={{ maxWidth: 560, gap: 14 }}>
             <div className="card-sunken">
               <div className="spread hstack">
@@ -417,7 +574,7 @@ export function DictationPanel() {
                         })
                       }
                     >
-                      <option value="local">Local (private)</option>
+                      <option value="local">Configured Ollama endpoint</option>
                       <option value="cloud">Cloud</option>
                     </select>
                   </div>
@@ -622,15 +779,7 @@ export function DictationPanel() {
       </div>
 
       {/* RECENT DICTATIONS PANEL */}
-      <RecentDictations
-        history={history}
-        translations={translations}
-        notice={notice}
-        copiedId={copiedId}
-        onClearAll={() => setClearOpen(true)}
-        onOpenMenu={openMenu}
-        onCopy={copyText}
-      />
+      {historyPanel}
 
       {menuFor ? (
         <div

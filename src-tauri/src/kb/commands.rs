@@ -111,24 +111,39 @@ async fn delete_collection_inner(
     pool: &SqlitePool,
     id: &str,
 ) -> crate::error::AryaResult<Vec<String>> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(crate::error::AryaError::from_display)?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM kb_collections WHERE id = ?1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(crate::error::AryaError::from_display)?;
+    if !exists {
+        return Err("collection not found".into());
+    }
     let paths: Vec<String> = sqlx::query_scalar(
         "SELECT stored_path FROM kb_documents WHERE collection_id = ?1 AND stored_path <> ''",
     )
     .bind(id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(crate::error::AryaError::from_display)?;
     sqlx::query("DELETE FROM kb_chunks_fts WHERE collection_id = ?1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(crate::error::AryaError::from_display)?;
     sqlx::query("DELETE FROM kb_collections WHERE id = ?1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(crate::error::AryaError::from_display)?;
-    super::retrieve::invalidate_chunk_cache(pool);
+    tx.commit()
+        .await
+        .map_err(crate::error::AryaError::from_display)?;
     Ok(paths)
 }
 
@@ -139,12 +154,22 @@ pub async fn kb_delete_collection(
     pool: State<'_, SqlitePool>,
     id: String,
 ) -> crate::error::AryaResult<()> {
-    let paths = delete_collection_inner(&pool, &id).await?;
-    for p in paths {
-        let _ = std::fs::remove_file(&p);
-    }
-    if let Ok(root) = kb_root(&app) {
-        let _ = std::fs::remove_dir_all(root.join(&id));
+    delete_collection_at(&pool, &kb_root(&app)?, &id).await
+}
+
+async fn delete_collection_at(
+    pool: &SqlitePool,
+    root: &std::path::Path,
+    id: &str,
+) -> crate::error::AryaResult<()> {
+    let dir = crate::filestage::entity_dir(root, id)?;
+    delete_collection_inner(pool, id).await?;
+    // Only the validated entity directory is removed. Never trust stored paths
+    // to nominate arbitrary files outside it.
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(crate::error::AryaError::from_display(e)),
     }
     Ok(())
 }
@@ -216,6 +241,9 @@ async fn add_documents(
     collection_id: String,
     sources: Vec<(String, FileSource)>,
 ) -> crate::error::AryaResult<Vec<KbDocument>> {
+    if sources.len() > 100 {
+        return Err("add at most 100 documents per request".into());
+    }
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM kb_collections WHERE id = ?1")
         .bind(&collection_id)
         .fetch_optional(&pool)
@@ -224,7 +252,7 @@ async fn add_documents(
     if exists.is_none() {
         return Err("collection not found".into());
     }
-    let dir = kb_root(&app)?.join(&collection_id);
+    let dir = crate::filestage::entity_dir(&kb_root(&app)?, &collection_id)?;
 
     let mut created = Vec::new();
     for (name, source) in sources {
@@ -236,7 +264,7 @@ async fn add_documents(
         let id = uuid::Uuid::new_v4().to_string();
         let (stored_path, byte_size) = stage(dir.clone(), &id, &name, source).await?;
 
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO kb_documents (id, collection_id, filename, ext, byte_size, status, stored_path) \
              VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
         )
@@ -248,7 +276,11 @@ async fn add_documents(
         .bind(&stored_path)
         .execute(&pool)
         .await
-        .map_err(crate::error::AryaError::from_display)?;
+        .map_err(crate::error::AryaError::from_display);
+        if let Err(error) = inserted {
+            let _ = std::fs::remove_file(&stored_path);
+            return Err(error);
+        }
 
         let doc = sqlx::query_as::<_, KbDocument>(&format!("{DOCUMENT_SELECT} WHERE id = ?1"))
             .bind(&id)
@@ -256,21 +288,12 @@ async fn add_documents(
             .await
             .map_err(crate::error::AryaError::from_display)?;
         created.push(doc);
+        let app = app.clone();
+        let pool = pool.clone();
+        tauri::async_runtime::spawn(async move {
+            super::ingest::run_queued(app, pool, id).await;
+        });
     }
-
-    // Ingest sequentially on a background task so multiple large files don't
-    // hammer the embedder concurrently. The command returns without waiting.
-    let ids: Vec<String> = created.iter().map(|d| d.id.clone()).collect();
-    tauri::async_runtime::spawn(async move {
-        for id in ids {
-            let app = app.clone();
-            let pool = pool.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                let _ = super::ingest::ingest_blocking(&app, &pool, &id);
-            })
-            .await;
-        }
-    });
 
     Ok(created)
 }
@@ -310,6 +333,7 @@ pub async fn kb_add_dropped_document(
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("dropped file arrived without its contents".into());
     };
+    crate::filestage::validate_size(bytes.len() as u64)?;
     if bytes.is_empty() {
         return Err("dropped file is empty".into());
     }
@@ -330,24 +354,29 @@ pub async fn kb_delete_document(
     pool: State<'_, SqlitePool>,
     id: String,
 ) -> crate::error::AryaResult<()> {
+    delete_document_inner(&pool, &id).await
+}
+
+async fn delete_document_inner(pool: &SqlitePool, id: &str) -> crate::error::AryaResult<()> {
+    let mut tx = pool.begin().await?;
     let path: Option<String> =
         sqlx::query_scalar("SELECT stored_path FROM kb_documents WHERE id = ?1")
-            .bind(&id)
-            .fetch_optional(&*pool)
+            .bind(id)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(crate::error::AryaError::from_display)?;
     // kb_chunks cascade on the document row; the FTS mirror has no FK.
     sqlx::query("DELETE FROM kb_chunks_fts WHERE document_id = ?1")
-        .bind(&id)
-        .execute(&*pool)
+        .bind(id)
+        .execute(&mut *tx)
         .await
         .map_err(crate::error::AryaError::from_display)?;
     sqlx::query("DELETE FROM kb_documents WHERE id = ?1")
-        .bind(&id)
-        .execute(&*pool)
+        .bind(id)
+        .execute(&mut *tx)
         .await
         .map_err(crate::error::AryaError::from_display)?;
-    super::retrieve::invalidate_chunk_cache(&pool);
+    tx.commit().await?;
     if let Some(p) = path {
         if !p.is_empty() {
             let _ = std::fs::remove_file(&p);
@@ -371,6 +400,18 @@ pub async fn kb_search(
     super::retrieve::search(&pool, &collection_id, &query, limit).await
 }
 
+/// Cancel pending/running ingestion. The original staged file is retained for retry.
+#[specta::specta]
+#[tauri::command]
+pub async fn kb_cancel_document(
+    pool: State<'_, SqlitePool>,
+    id: String,
+) -> crate::error::AryaResult<()> {
+    sqlx::query("UPDATE kb_documents SET status = 'cancelled', error = 'Cancelled; original file retained', ingest_generation = ingest_generation + 1 WHERE id = ?1 AND status IN ('pending', 'processing')")
+        .bind(&id).execute(&*pool).await?;
+    Ok(())
+}
+
 /// Re-run extraction + embedding for one document (e.g. after starting Ollama).
 #[specta::specta]
 #[tauri::command]
@@ -379,17 +420,14 @@ pub async fn kb_reindex_document(
     pool: State<'_, SqlitePool>,
     id: String,
 ) -> crate::error::AryaResult<()> {
-    sqlx::query("UPDATE kb_documents SET status = 'pending', error = NULL WHERE id = ?1")
+    sqlx::query("UPDATE kb_documents SET status = 'pending', error = NULL, ingest_generation = ingest_generation + 1 WHERE id = ?1")
         .bind(&id)
         .execute(&*pool)
         .await
         .map_err(crate::error::AryaError::from_display)?;
     let pool = pool.inner().clone();
     tauri::async_runtime::spawn(async move {
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            let _ = super::ingest::ingest_blocking(&app, &pool, &id);
-        })
-        .await;
+        super::ingest::run_queued(app, pool, id).await;
     });
     Ok(())
 }
@@ -409,6 +447,62 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn review_document_delete_rolls_back_fts_when_row_delete_fails() {
+        let pool = test_pool().await;
+        sqlx::query("INSERT INTO kb_collections(id,name) VALUES('c','C')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO kb_documents(id,collection_id,filename,ext) VALUES('d','c','doc.txt','txt')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO kb_chunks_fts(chunk_id,document_id,collection_id,content) VALUES('chunk','d','c','retained until delete succeeds')").execute(&pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER prevent_document_delete BEFORE DELETE ON kb_documents BEGIN SELECT RAISE(FAIL,'test failure'); END").execute(&pool).await.unwrap();
+        assert!(delete_document_inner(&pool, "d").await.is_err());
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM kb_chunks_fts WHERE document_id='d'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            count, 1,
+            "failed delete must not partially remove the searchable index"
+        );
+    }
+
+    #[tokio::test]
+    async fn deletion_rejects_invalid_unknown_and_symlinked_entities_without_touching_files() {
+        let pool = test_pool().await;
+        let root = std::env::temp_dir().join(format!("arya-kb-delete-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let sentinel = root.join("keep.txt");
+        std::fs::write(&sentinel, "keep").unwrap();
+        for id in [
+            "",
+            "..",
+            "../outside",
+            "/tmp",
+            "%2e%2e",
+            &uuid::Uuid::new_v4().to_string(),
+        ] {
+            assert!(delete_collection_at(&pool, &root, id).await.is_err());
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+        }
+        let id = insert_collection(&pool, "C").await;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, root.join(&id)).unwrap();
+            assert!(delete_collection_at(&pool, &root, &id).await.is_err());
+            assert!(fetch_collection(&pool, &id).await.is_ok());
+            std::fs::remove_file(root.join(&id)).unwrap();
+        }
+        std::fs::create_dir(root.join(&id)).unwrap();
+        std::fs::write(root.join(&id).join("owned.txt"), "owned").unwrap();
+        delete_collection_at(&pool, &root, &id).await.unwrap();
+        assert!(!root.join(&id).exists());
+        assert!(sentinel.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

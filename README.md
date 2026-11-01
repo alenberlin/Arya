@@ -1,6 +1,6 @@
 # Arya
 
-**A private AI workspace for the Mac.** Arya combines an AI chat assistant, a
+**A local-first AI workspace for the Mac.** Arya combines an AI chat assistant, a
 system-wide voice dictation tool, a bot-free meeting notetaker, and a private
 document knowledge base into one native desktop app — with a local AI agent that
 can work across all of it.
@@ -8,12 +8,14 @@ can work across all of it.
 **Website:** [alen-ai.com/arya](https://alen-ai.com/arya/)
 
 ![Arya's Notes workspace — record a meeting and get a structured note with an
-expandable transcript, organized into folders, entirely on-device](docs/screenshots/notes.png)
+expandable transcript, organized into folders](docs/screenshots/notes.png)
 
-Most AI apps send everything you do to the cloud. Arya is built the other way
-around: your notes, recordings, and files stay on your Mac, and speech
-(transcription and dictation) happens on-device. Cloud AI is optional — free
-local models cover most of it.
+Arya stores notes, recordings, files and recovery drafts on your Mac. Speech
+recognition runs on-device after model download. Model-generated cleanup,
+translation, summaries, embeddings and chat follow your configured Ollama
+endpoint or selected cloud provider. Ollama defaults to loopback; configuring a
+remote server sends the relevant text to that server. Agent and MCP tools may
+access external services with your approval.
 
 > Status: early (v0.1.x), macOS only. This is a working desktop app under
 > active development, released as open source.
@@ -22,11 +24,11 @@ local models cover most of it.
 
 - **Notes** — record a meeting (mic and/or system audio) with no bot joining,
   and get a clean, structured note with a timestamped, speaker-labeled
-  transcript. Crash-safe recording with interrupted-session recovery.
+  transcript. Saved audio supports interrupted-session recovery.
 - **Brain-dump → notes** — paste, dictate, or drop a jumble of unrelated ideas
   and Arya splits it into clean, single-topic notes, which you review before any
   are saved.
-- **Dictation** — hands-free voice typing into any app, with on-device
+- **Dictation** — hands-free voice typing into compatible focused fields, with on-device
   streaming transcription and an optional AI "polish" pass (Raw / Clean /
   Polished), surfaced through a floating command pill.
 - **Agent** — an AI chat that can also act: read files, run tools, and search
@@ -36,8 +38,8 @@ local models cover most of it.
   transcripts, dictations), backed by a local index.
 - **Knowledge Base** — upload your own documents (PDF, Word, Excel, CSV, and
   images via on-device OCR) into collections and chat with them, grounded in
-  citations. Text extraction, embeddings, and hybrid retrieval all run locally —
-  nothing leaves your Mac.
+  citations. Text extraction and the index are local; embedding and answer
+  requests use the configured Ollama endpoint. Weak evidence produces an abstention.
 - **Galaxy & Mind Map** — see your notes, dictations, mind maps, and agent chats
   as a connected knowledge graph, or arrange them on a spatial canvas.
 - **Routines** — scheduled agent tasks that run on an interval.
@@ -48,12 +50,13 @@ local models cover most of it.
 ## Screenshots
 
 **Agent** — a local model doing real work in a sandbox, with tool calls shown
-inline and nothing leaving your Mac:
+inline; model and tool destinations depend on your configuration:
 
 ![Arya's Agent running a local model to write a file, sandboxed](docs/screenshots/agent.png)
 
-**Dictation** — hold a hotkey, speak, release; cleaned-up text pastes into any
-app, and speech never leaves your Mac:
+**Dictation** — hold Right Shift, speak, release. Arya saves recognized text
+before optional processing and delivery. If insertion is uncertain, the HUD and
+history provide recovery text instead of assuming the target accepted it:
 
 ![Arya's Dictation settings](docs/screenshots/dictation.png)
 
@@ -65,7 +68,7 @@ app, and speech never leaves your Mac:
 | Frontend       | `src/`       | React 18 + TypeScript + Vite                       |
 | Agent sidecar  | `sidecar/`   | TypeScript on the AI SDK (spawned per write-mode)  |
 
-On-device speech uses whisper; local LLMs run through Ollama. Cloud models are
+On-device speech uses Whisper; LLM requests use the configured Ollama endpoint. Cloud models are
 optional and use your own API key, called directly from your Mac — there is no
 server in between.
 

@@ -68,3 +68,64 @@ describe("insertIntoFocusedFormField", () => {
     expect(insertIntoFocusedFormField("body text")).toBe(false);
   });
 });
+
+// The production event router must use the capture-time destination, not whatever
+// happens to have focus after speech recognition completes.
+describe("captured in-app dictation targets", () => {
+  beforeEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  it("does not type into a newly focused field", async () => {
+    const { DictationTargetRouter } = await import("../lib/dictationInsert");
+    const router = new DictationTargetRouter();
+    const first = document.createElement("textarea");
+    const second = document.createElement("textarea");
+    document.body.append(first, second);
+    first.focus();
+    router.capture("attempt-a");
+    second.focus();
+    expect((await router.deliver("attempt-a", "Private words")).outcome).toBe("failed");
+    expect(first.value).toBe("");
+    expect(second.value).toBe("");
+  });
+
+  it("rejects changed content or selection, and never repeats a delivered attempt", async () => {
+    const { DictationTargetRouter } = await import("../lib/dictationInsert");
+    const router = new DictationTargetRouter();
+    const input = document.createElement("textarea");
+    document.body.append(input);
+    input.value = "before";
+    input.focus();
+    input.setSelectionRange(0, 0);
+    router.capture("selection");
+    input.setSelectionRange(6, 6);
+    expect((await router.deliver("selection", "words")).outcome).toBe("failed");
+    router.capture("once");
+    const first = router.deliver("once", " café 👋");
+    const duplicate = router.deliver("once", " café 👋");
+    expect((await first).outcome).toBe("confirmed");
+    expect(await duplicate).toEqual(await first);
+    expect(input.value).toBe("before café 👋");
+  });
+
+  it("fails closed when capture was absent or a captured editor unmounted", async () => {
+    const { DictationTargetRouter, registerDictationEditor } = await import(
+      "../lib/dictationInsert"
+    );
+    const router = new DictationTargetRouter();
+    expect((await router.deliver("missing", "text")).outcome).toBe("failed");
+    const editable = document.createElement("div");
+    editable.tabIndex = 0;
+    document.body.append(editable);
+    editable.focus();
+    const insert = vi.fn(() => ({ outcome: "confirmed" as const, message: null }));
+    const unregister = registerDictationEditor((active) =>
+      active === editable ? { isCurrent: () => true, insert } : null,
+    );
+    router.capture("editor");
+    unregister();
+    expect((await router.deliver("editor", "text")).outcome).toBe("failed");
+    expect(insert).not.toHaveBeenCalled();
+  });
+});

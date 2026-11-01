@@ -9,7 +9,7 @@ pub mod system_capture;
 pub mod turns;
 pub mod wav_file;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
@@ -40,7 +40,9 @@ pub struct CaptureHandle {
     rx: Receiver<Vec<f32>>,
     free_tx: SyncSender<Vec<f32>>,
     buffer: Mutex<Vec<f32>>,
+    normalized: Mutex<Option<resample::ProgressiveNormalizer>>,
     level_milli: Arc<AtomicU32>,
+    capture_gap: Arc<AtomicBool>,
     sample_rate: u32,
     channels: u16,
 }
@@ -64,13 +66,34 @@ impl CaptureHandle {
     fn drain(&self) {
         let mut guard = self.buffer.lock().expect("capture buffer lock");
         while let Ok(chunk) = self.rx.try_recv() {
-            guard.extend_from_slice(&chunk);
+            append_bounded(
+                &mut guard,
+                &chunk,
+                capture_capacity(self.sample_rate, self.channels),
+            );
             recycle_sample_block(&self.free_tx, chunk);
         }
-        if guard.len() > MAX_CAPTURE_SAMPLES {
-            let excess = guard.len() - MAX_CAPTURE_SAMPLES;
-            guard.drain(0..excess);
+    }
+
+    /// Freezes the stream at the explicit bound without discarding its beginning.
+    pub fn stop_at_limit(&mut self) -> bool {
+        self.drain();
+        let reached = self.buffer.lock().expect("capture buffer lock").len()
+            >= capture_capacity(self.sample_rate, self.channels);
+        if reached || self.has_capture_gap() {
+            self.stream.take();
         }
+        reached
+    }
+
+    /// Retains the loss indicator so the owner can inspect it after stopping the stream.
+    pub(crate) fn capture_gap_flag(&self) -> Arc<AtomicBool> {
+        self.capture_gap.clone()
+    }
+
+    /// Whether the device or bounded callback queue lost part of this capture.
+    pub fn has_capture_gap(&self) -> bool {
+        self.capture_gap.load(Ordering::Relaxed)
     }
 
     /// Stops the stream and returns everything captured, normalized to
@@ -80,26 +103,30 @@ impl CaptureHandle {
         // final blocks before taking the buffer.
         self.stream.take();
         self.drain();
-        let raw = std::mem::take(&mut *self.buffer.lock().expect("capture buffer lock"));
-        let mono = resample::downmix_interleaved(&raw, self.channels);
-        let samples = resample::resample_to_16k(&mono, self.sample_rate)
-            .map_err(|e| CaptureError::Resample(e.to_string()))?;
-        Ok(AudioClip { samples })
+        self.normalize(true)
     }
 
-    /// A copy of everything captured so far, normalized to mono 16 kHz,
-    /// without stopping the stream — for live/partial transcription.
+    /// Returns stable normalized audio without reprocessing earlier frames.
     pub fn snapshot(&self) -> Result<AudioClip, CaptureError> {
         self.drain();
-        // Downmix straight from the locked buffer — a full defensive clone on
-        // every live-preview tick was pure waste. (Resampling still re-runs over
-        // the whole buffer; an incremental resampler is a larger follow-up.)
-        let mono = {
-            let guard = self.buffer.lock().expect("capture buffer lock");
-            resample::downmix_interleaved(&guard, self.channels)
-        };
-        let samples = resample::resample_to_16k(&mono, self.sample_rate)
-            .map_err(|e| CaptureError::Resample(e.to_string()))?;
+        self.normalize(false)
+    }
+
+    fn normalize(&self, finish: bool) -> Result<AudioClip, CaptureError> {
+        let raw = self.buffer.lock().expect("capture buffer lock");
+        let mut normalized = self.normalized.lock().expect("normalizer lock");
+        if normalized.is_none() {
+            *normalized = Some(
+                resample::ProgressiveNormalizer::new(self.sample_rate, self.channels)
+                    .map_err(CaptureError::Resample)?,
+            );
+        }
+        let samples = normalized
+            .as_mut()
+            .unwrap()
+            .update(&raw, finish)
+            .map_err(CaptureError::Resample)?
+            .to_vec();
         Ok(AudioClip { samples })
     }
 
@@ -143,36 +170,46 @@ pub fn start_capture(device_name: Option<&str>) -> Result<CaptureHandle, Capture
     ));
     let level_milli = Arc::new(AtomicU32::new(0));
 
-    let (stream, rx, free_tx) = match sample_format {
+    let (stream, rx, free_tx, capture_gap) = match sample_format {
         cpal::SampleFormat::F32 => {
             let (callback, rx, free_tx) =
                 sample_block_channel(sample_rate, channels, Arc::clone(&level_milli));
+            let capture_gap = callback.capture_gap_flag();
+            let stream_gap = capture_gap.clone();
             let stream = device
                 .build_input_stream(
                     stream_config,
                     move |data: &[f32], _| {
                         callback.send_f32(data);
                     },
-                    |e| warn!(error = %e, "capture stream error"),
+                    move |e| {
+                        stream_gap.store(true, Ordering::Relaxed);
+                        warn!(error = %e, "capture stream error");
+                    },
                     None,
                 )
                 .map_err(|e| CaptureError::Device(e.to_string()))?;
-            (stream, rx, free_tx)
+            (stream, rx, free_tx, capture_gap)
         }
         cpal::SampleFormat::I16 => {
             let (callback, rx, free_tx) =
                 sample_block_channel(sample_rate, channels, Arc::clone(&level_milli));
+            let capture_gap = callback.capture_gap_flag();
+            let stream_gap = capture_gap.clone();
             let stream = device
                 .build_input_stream(
                     stream_config,
                     move |data: &[i16], _| {
                         callback.send_i16(data);
                     },
-                    |e| warn!(error = %e, "capture stream error"),
+                    move |e| {
+                        stream_gap.store(true, Ordering::Relaxed);
+                        warn!(error = %e, "capture stream error");
+                    },
                     None,
                 )
                 .map_err(|e| CaptureError::Device(e.to_string()))?;
-            (stream, rx, free_tx)
+            (stream, rx, free_tx, capture_gap)
         }
         other => return Err(CaptureError::UnsupportedFormat(format!("{other:?}"))),
     };
@@ -185,19 +222,37 @@ pub fn start_capture(device_name: Option<&str>) -> Result<CaptureHandle, Capture
         rx,
         free_tx,
         buffer,
+        normalized: Mutex::new(None),
+        capture_gap,
         level_milli,
         sample_rate,
         channels,
     })
 }
 
-/// Upper bound on buffered raw samples (~5 min at 48 kHz stereo). An abnormally
-/// long capture drops its oldest audio rather than growing without limit.
-const MAX_CAPTURE_SAMPLES: usize = 48_000 * 2 * 300;
+/// Dictation stops explicitly at five minutes or the raw-memory budget, whichever comes first.
+const MAX_CAPTURE_SAMPLES: usize = 32 * 1024 * 1024;
+const MAX_CAPTURE_SECONDS: usize = 300;
+
+fn capture_capacity(sample_rate: u32, channels: u16) -> usize {
+    let channels = usize::from(channels).max(1);
+    (sample_rate as usize)
+        .saturating_mul(channels)
+        .saturating_mul(MAX_CAPTURE_SECONDS)
+        .min(MAX_CAPTURE_SAMPLES)
+        / channels
+        * channels
+}
+
+fn append_bounded(buffer: &mut Vec<f32>, chunk: &[f32], capacity: usize) {
+    let available = capacity.saturating_sub(buffer.len());
+    buffer.extend_from_slice(&chunk[..available.min(chunk.len())]);
+}
 
 const CALLBACK_BLOCK_POOL_LEN: usize = 64;
 
 pub(crate) struct CallbackSampleSender {
+    capture_gap: Arc<AtomicBool>,
     ready_tx: SyncSender<Vec<f32>>,
     free_rx: Receiver<Vec<f32>>,
     free_tx: SyncSender<Vec<f32>>,
@@ -233,6 +288,7 @@ fn sample_block_channel_with_capacity(
     }
     (
         CallbackSampleSender {
+            capture_gap: Arc::new(AtomicBool::new(false)),
             ready_tx,
             free_rx,
             free_tx: free_tx.clone(),
@@ -244,6 +300,10 @@ fn sample_block_channel_with_capacity(
 }
 
 impl CallbackSampleSender {
+    /// Shared loss indicator, set without allocating or waiting in the audio callback.
+    pub(crate) fn capture_gap_flag(&self) -> Arc<AtomicBool> {
+        self.capture_gap.clone()
+    }
     pub(crate) fn send_f32(&self, data: &[f32]) {
         self.store_level(sample_rms(data));
         self.with_block(data.len(), |block| block.extend_from_slice(data));
@@ -258,9 +318,11 @@ impl CallbackSampleSender {
 
     fn with_block(&self, len: usize, fill: impl FnOnce(&mut Vec<f32>)) {
         let Ok(mut block) = self.free_rx.try_recv() else {
+            self.capture_gap.store(true, Ordering::Relaxed);
             return;
         };
         if block.capacity() < len {
+            self.capture_gap.store(true, Ordering::Relaxed);
             let _ = self.free_tx.try_send(block);
             return;
         }
@@ -269,6 +331,7 @@ impl CallbackSampleSender {
         match self.ready_tx.try_send(block) {
             Ok(()) => {}
             Err(TrySendError::Full(block)) | Err(TrySendError::Disconnected(block)) => {
+                self.capture_gap.store(true, Ordering::Relaxed);
                 let _ = self.free_tx.try_send(block);
             }
         }
@@ -331,6 +394,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capture_limit_preserves_prefix_and_stops_growth() {
+        let mut buffer = vec![1.0, 2.0, 3.0];
+        append_bounded(&mut buffer, &[4.0, 5.0, 6.0], 5);
+        append_bounded(&mut buffer, &[7.0], 5);
+        assert_eq!(buffer, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    }
+
+    #[test]
     fn callback_sample_queue_recycles_blocks() {
         let level = Arc::new(AtomicU32::new(0));
         let (sender, rx, free_tx) = sample_block_channel_with_capacity(8, 1, Arc::clone(&level));
@@ -353,9 +424,19 @@ mod tests {
 
         sender.send_f32(&[1.0, 1.0, 1.0]);
         assert!(rx.try_recv().is_err());
+        assert!(sender.capture_gap_flag().load(Ordering::Relaxed));
 
         sender.send_f32(&[0.5]);
         assert_eq!(rx.try_recv().unwrap(), vec![0.5]);
+    }
+
+    #[test]
+    fn exhausted_callback_pool_reports_loss_without_overwriting_queued_audio() {
+        let (sender, rx, _) = sample_block_channel_with_capacity(8, 1, Arc::new(AtomicU32::new(0)));
+        sender.send_f32(&[0.25]);
+        sender.send_f32(&[0.75]);
+        assert!(sender.capture_gap_flag().load(Ordering::Relaxed));
+        assert_eq!(rx.try_recv().unwrap(), vec![0.25]);
     }
 
     #[test]
@@ -367,6 +448,8 @@ mod tests {
             rx,
             free_tx,
             buffer: Mutex::new(Vec::new()),
+            normalized: Mutex::new(None),
+            capture_gap: sender.capture_gap_flag(),
             level_milli: level,
             sample_rate: AudioClip::SAMPLE_RATE,
             channels: 1,

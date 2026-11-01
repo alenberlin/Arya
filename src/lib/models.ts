@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { commands, run } from "./ipc";
 //! Client wrappers for model setup: cloud API keys, Ollama status, and speech
 //! (Whisper) model downloads. Keys never round-trip to the UI — only "set /
@@ -56,6 +57,11 @@ export function speechModelsStatus(): Promise<SpeechModelStatus[]> {
 
 export function downloadSpeechModel(id: string): Promise<void> {
   return run<void>(commands.downloadSpeechModel(id));
+}
+
+/** Cancel an active download without leaving a partial installed model. */
+export function cancelSpeechDownload(id: string): Promise<void> {
+  return invoke("cancel_speech_download", { id });
 }
 
 export function deleteSpeechModel(id: string): Promise<void> {

@@ -20,6 +20,8 @@ export interface NoteSummary {
 }
 
 export interface NoteDetail {
+  /** Monotonic storage revision used for compare-and-swap saves. */
+  revision: number;
   id: string;
   title: string;
   bodyMd: string;
@@ -34,6 +36,7 @@ export interface NoteDetail {
 }
 
 export interface TranscriptTurn {
+  sessionId?: string | null;
   turnIndex: number;
   source: string;
   startMs: number;
@@ -49,6 +52,7 @@ export interface Folder {
 }
 
 export interface RecorderStatus {
+  warning: string | null;
   state: "idle" | "recording" | "paused";
   elapsedMs: number;
   level: number;
@@ -77,8 +81,10 @@ export const getNoteTurns = (id: string) => invoke<TranscriptTurn[]>("get_note_t
 export const updateNote = (
   id: string,
   fields: { title?: string; bodyMd?: string; manualNotes?: string; documentJson?: string },
+  expectedRevision?: number,
 ) =>
-  invoke<void>("update_note", {
+  invoke<number>("update_note", {
+    expectedRevision: expectedRevision ?? null,
     id,
     title: fields.title ?? null,
     bodyMd: fields.bodyMd ?? null,
@@ -108,6 +114,7 @@ export const attachFile = (noteId: string, sourcePath: string) =>
  * are not.
  */
 export async function attachDroppedFile(noteId: string, file: File): Promise<Attachment> {
+  if (file.size > 64 * 1024 * 1024) throw new Error("File exceeds the 64 MiB limit");
   const bytes = await file.arrayBuffer();
   return invoke<Attachment>("attach_dropped_file", bytes, {
     headers: {
@@ -126,7 +133,13 @@ export interface ImportReport {
   pagesCreated: number;
   linksResolved: number;
   skipped: number;
+  alreadyImported: number;
+  cancelled: boolean;
+  errors: string[];
 }
+/** Cancel between pages; committed pages remain available and retries resume. */
+export const cancelNotionImport = () => invoke<void>("cancel_notion_import");
+
 /** Import an unzipped Notion "Markdown & CSV" export folder as a page tree. */
 export const importNotion = (dirPath: string) => invoke<ImportReport>("import_notion", { dirPath });
 
@@ -173,7 +186,7 @@ export const startRecording = (noteId?: string, sourceMode?: SourceMode) =>
 export const pauseRecording = () => run<void>(commands.pauseRecording());
 export const resumeRecording = () => run<void>(commands.resumeRecording());
 export const finishRecording = () => run<string>(commands.finishRecording());
-export const recordingStatus = () => commands.recordingStatus();
+export const recordingStatus = () => invoke<RecorderStatus>("recording_status");
 export const retryProcessing = (noteId: string) => invoke<void>("retry_processing", { noteId });
 export const scanRecoverableRecordings = () =>
   invoke<RecoverableRecording[]>("scan_recoverable_recordings");
@@ -181,3 +194,19 @@ export const recoverRecording = (sessionId: string) =>
   invoke<string>("recover_recording", { sessionId });
 export const discardRecording = (sessionId: string) =>
   invoke<void>("discard_recording", { sessionId });
+
+/** A generated summary retained independently of the editable note. */
+export interface RecordingResult {
+  sessionId: string;
+  title: string;
+  bodyMd: string;
+  applied: boolean;
+  summaryNoteId: string | null;
+  createdAt: string;
+}
+/** Load durable summaries for all recording sessions attached to a note. */
+export const listRecordingResults = (noteId: string) =>
+  invoke<RecordingResult[]>("list_recording_results", { noteId });
+/** Create (or reopen) a separate note for a preserved generated summary. */
+export const createRecordingSummaryNote = (sessionId: string) =>
+  invoke<string>("create_recording_summary_note", { sessionId });

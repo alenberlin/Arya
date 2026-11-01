@@ -79,21 +79,28 @@ export function extractInlineCommand(blockContent: unknown): InlineCommand | nul
   return { mention: { kind, id, label }, instruction: trimmed };
 }
 
-/**
- * Parse stored BlockNote JSON into initial editor content, or `undefined` for an
- * empty editor. Invalid or empty JSON returns `undefined` (never throws), so a
- * corrupt or missing document degrades to empty and the legacy-markdown path can
- * fill it. Pure and view-free (`PartialBlock` is a type-only import, erased at
- * runtime), so it carries no BlockNote runtime dependency and is unit-testable.
- */
+/** Parse canonical blocks; only absent legacy content may fall back to Markdown. */
 export function parseInitialContent(documentJson: string): PartialBlock[] | undefined {
-  // Defensive: persisted data (or a stale caller) could hand us a non-string or
-  // corrupt JSON; never let that crash the editor — degrade to empty instead.
-  if (typeof documentJson !== "string" || !documentJson.trim()) return undefined;
+  if (typeof documentJson !== "string")
+    throw new Error("Invalid canonical note data; the original is preserved.");
+  if (!documentJson.trim()) return undefined;
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(documentJson);
-    return Array.isArray(parsed) && parsed.length > 0 ? (parsed as PartialBlock[]) : undefined;
+    parsed = JSON.parse(documentJson);
   } catch {
-    return undefined;
+    throw new Error("Unreadable canonical note data; the original is preserved.");
   }
+  const validBlocks = (value: unknown): value is PartialBlock[] =>
+    Array.isArray(value) &&
+    value.every(
+      (block) =>
+        block !== null &&
+        typeof block === "object" &&
+        !Array.isArray(block) &&
+        (block.type === undefined || typeof block.type === "string") &&
+        (block.children === undefined || validBlocks(block.children)),
+    );
+  if (!validBlocks(parsed))
+    throw new Error("Invalid canonical note blocks; the original is preserved.");
+  return parsed.length ? parsed : [{ type: "paragraph", content: [] }];
 }

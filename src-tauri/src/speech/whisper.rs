@@ -1,29 +1,25 @@
 //! whisper.cpp backend via whisper-rs (Metal-accelerated on Apple Silicon).
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
-use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
-};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use super::{AudioClip, Segment, SpeechEngine, SpeechError, TranscribeOptions, Transcript};
 
+/// Retains model weights while isolating each request's native decoding state.
 pub struct WhisperEngine {
-    /// One decode state, created at load and reused for every transcription.
-    ///
-    /// whisper.cpp clears its result buffers at the start of each `whisper_full`
-    /// call, so a single state serves all clips independently. Reusing it avoids
-    /// reallocating the model's Metal compute buffers on every call — the note
-    /// pipeline transcribes many short chunks per recording, and a fresh state
-    /// per chunk churned those buffers needlessly. `full` needs `&mut self`; the
-    /// mutex serializes calls, which is free because GPU transcription is
-    /// already serial.
-    ///
-    /// The state owns an `Arc` to the loaded model, so holding it here keeps the
-    /// model resident for the engine's lifetime — no separate context field is
-    /// needed.
-    state: Mutex<WhisperState>,
+    /// whisper-rs-sys 0.15.0's beam candidate sampler consumes decoder RNG even
+    /// at temperature zero. `whisper_full_with_state` resets decoders 1..N but
+    /// only state construction seeds decoder 0. Reusing that state therefore
+    /// makes one recording depend on earlier inference and aborted previews.
+    /// Keep the expensive model context resident; create a fresh native state
+    /// for each request because the public API exposes no complete RNG reset.
+    context: WhisperContext,
+    /// Serialize state allocation and GPU inference; previews can cancel while waiting.
+    inference: Mutex<()>,
 }
 
 impl WhisperEngine {
@@ -35,11 +31,9 @@ impl WhisperEngine {
             .ok_or_else(|| SpeechError::ModelLoad("model path is not valid UTF-8".into()))?;
         let context = WhisperContext::new_with_params(path, WhisperContextParameters::default())
             .map_err(|e| SpeechError::ModelLoad(e.to_string()))?;
-        let state = context
-            .create_state()
-            .map_err(|e| SpeechError::ModelLoad(e.to_string()))?;
         Ok(Self {
-            state: Mutex::new(state),
+            context,
+            inference: Mutex::new(()),
         })
     }
 }
@@ -49,6 +43,64 @@ impl SpeechEngine for WhisperEngine {
         &self,
         audio: &AudioClip,
         options: &TranscribeOptions,
+    ) -> Result<Transcript, SpeechError> {
+        self.transcribe_inner(audio, options, None)
+    }
+}
+
+struct PreviewAbort {
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+}
+unsafe extern "C" fn abort_preview(data: *mut std::ffi::c_void) -> bool {
+    // The owner remains on the stack until whisper_full has joined its workers.
+    let control = unsafe { &*(data as *const PreviewAbort) };
+    control.cancel.load(Ordering::SeqCst)
+        || control
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+impl WhisperEngine {
+    /// A bounded live preview: cancellation interrupts both lock acquisition and native inference.
+    pub fn transcribe_preview(
+        &self,
+        audio: &AudioClip,
+        options: &TranscribeOptions,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Transcript, SpeechError> {
+        self.transcribe_inner(
+            audio,
+            options,
+            Some(PreviewAbort {
+                cancel,
+                deadline: Some(Instant::now() + Duration::from_secs(5)),
+            }),
+        )
+    }
+
+    /// Transcribes until complete or explicitly cancelled by the owner.
+    pub fn transcribe_cancellable(
+        &self,
+        audio: &AudioClip,
+        options: &TranscribeOptions,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Transcript, SpeechError> {
+        self.transcribe_inner(
+            audio,
+            options,
+            Some(PreviewAbort {
+                cancel,
+                deadline: None,
+            }),
+        )
+    }
+
+    fn transcribe_inner(
+        &self,
+        audio: &AudioClip,
+        options: &TranscribeOptions,
+        abort: Option<PreviewAbort>,
     ) -> Result<Transcript, SpeechError> {
         if audio.samples.is_empty() {
             return Err(SpeechError::InvalidAudio("empty audio clip".into()));
@@ -69,13 +121,61 @@ impl SpeechEngine for WhisperEngine {
             params.set_language(Some(language));
         }
 
+        let _inference = if let Some(control) = &abort {
+            loop {
+                if control.cancel.load(Ordering::SeqCst)
+                    || control
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return Err(SpeechError::Inference("Transcription cancelled".into()));
+                }
+                match self.inference.try_lock() {
+                    Ok(state) => break state,
+                    Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(TryLockError::Poisoned(_)) => {
+                        return Err(SpeechError::Inference("whisper state lock poisoned".into()))
+                    }
+                }
+            }
+        } else {
+            self.inference
+                .lock()
+                .map_err(|_| SpeechError::Inference("whisper state lock poisoned".into()))?
+        };
         let mut state = self
-            .state
-            .lock()
-            .map_err(|_| SpeechError::Inference("whisper state lock poisoned".into()))?;
+            .context
+            .create_state()
+            .map_err(|error| SpeechError::Inference(error.to_string()))?;
+        if let Some(control) = &abort {
+            // Allocation itself has no abort hook; do not start native work if
+            // cancellation or the preview deadline arrived while allocating.
+            if control.cancel.load(Ordering::SeqCst)
+                || control
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(SpeechError::Inference("Transcription cancelled".into()));
+            }
+            unsafe {
+                params.set_abort_callback(Some(abort_preview));
+                params.set_abort_callback_user_data(
+                    (control as *const PreviewAbort).cast_mut().cast(),
+                );
+            }
+        }
         state
             .full(params, &audio.samples)
             .map_err(|e| SpeechError::Inference(e.to_string()))?;
+        if let Some(control) = &abort {
+            if control.cancel.load(Ordering::SeqCst)
+                || control
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(SpeechError::Inference("Transcription cancelled".into()));
+            }
+        }
 
         let mut segments = Vec::new();
         let mut text = String::new();

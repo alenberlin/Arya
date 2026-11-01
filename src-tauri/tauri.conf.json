@@ -44,9 +44,11 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app", "dmg"],
+    "targets": [
+      "app"
+    ],
     "category": "Productivity",
-    "copyright": "Copyright © 2026 Arya",
+    "copyright": "Copyright \u00a9 2026 Arya",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -59,13 +61,5 @@
       "entitlements": "entitlements.plist"
     }
   },
-  "plugins": {
-    "updater": {
-      "active": false,
-      "pubkey": "REPLACE_WITH_TAURI_UPDATER_PUBLIC_KEY",
-      "endpoints": [
-        "https://github.com/YOUR_ORG/arya-releases/releases/latest/download/latest.json"
-      ]
-    }
-  }
+  "plugins": {}
 }

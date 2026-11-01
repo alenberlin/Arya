@@ -49,7 +49,7 @@ export function AgentSessionList({
         <select aria-label="agent model" value={model} onChange={(e) => onSetModel(e.target.value)}>
           {models.map((m) => (
             <option key={m} value={m}>
-              {m} {modelPrivacy(m) === "local" ? "(local, free)" : "(cloud)"}
+              {m} {modelPrivacy(m) === "local" ? "(Ollama endpoint)" : "(cloud)"}
             </option>
           ))}
         </select>
@@ -60,7 +60,7 @@ export function AgentSessionList({
               style={{ background: tier === "local" ? "var(--success)" : "var(--warning)" }}
             />
             <span style={{ color: tier === "local" ? "var(--success)" : "var(--warning)" }}>
-              {tier === "local" ? "On-device · free · private" : "Cloud"}
+              {tier === "local" ? "Ollama · configured endpoint" : "Cloud"}
             </span>
           </div>
         ) : null}

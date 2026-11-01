@@ -9,17 +9,17 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "^4.0.7",
-    "@ai-sdk/openai": "^4.0.7",
-    "@ai-sdk/openai-compatible": "^3.0.5",
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "ai": "^7.0.14",
-    "zod": "^4.4.3"
+    "@ai-sdk/anthropic": "^4.0.88",
+    "@ai-sdk/openai": "^4.0.102",
+    "@ai-sdk/openai-compatible": "^3.0.78",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ai": "^7.0.153",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^26.1.0",
-    "esbuild": "^0.28.1",
+    "@types/node": "^26.6.5",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.3",
-    "vitest": "^3.2.6"
+    "vitest": "^4.1.12"
   }
 }

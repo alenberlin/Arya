@@ -23,3 +23,11 @@ arya-mac-ai-workspace/
 *.md
 !README.md
 !docs/user-guide.md
+
+# Local audit evidence and original-work snapshots
+/docs/remediation/
+
+# Foreign projects dropped into the working directory are not Arya source:
+# keep them out of this repository's tooling (Biome, the secret scan) so a
+# nested project's own configuration cannot break this project's build.
+/voicebox/

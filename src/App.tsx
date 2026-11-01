@@ -229,7 +229,7 @@ export function App() {
     { id: "galaxy", name: "Galaxy", node: <GalaxyPanel /> },
     { id: "knowledge", name: "Knowledge", node: <KnowledgeBasePanel /> },
     { id: "mindmap", name: "Mind Map", node: <MindMapPanel /> },
-    { id: "dictation", name: "Dictation", node: <DictationPanel /> },
+    { id: "dictation", name: "Dictation", node: <DictationPanel active={tab === "dictation"} /> },
     { id: "account", name: "Account", node: <AccountPanel /> },
   ];
 
@@ -286,7 +286,7 @@ export function App() {
 
           <div className="sidebar-privacy">
             <LockIcon />
-            <span>On-device · private</span>
+            <span>Local-first · cloud optional</span>
           </div>
 
           <div className="sidebar-account-wrap">

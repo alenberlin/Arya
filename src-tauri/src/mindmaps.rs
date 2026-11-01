@@ -20,6 +20,7 @@ pub struct MindmapSummary {
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Mindmap {
+    pub revision: i64,
     pub id: String,
     pub title: String,
     pub doc_json: String,
@@ -32,7 +33,7 @@ pub async fn insert_mindmap(pool: &SqlitePool, title: &str) -> Result<Mindmap, s
         "INSERT INTO mindmaps (id, title, doc_json, created_at, updated_at)
          VALUES (?1, ?2, '', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                  strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-         RETURNING id, title, doc_json, created_at, updated_at",
+         RETURNING id, revision, title, doc_json, created_at, updated_at",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(title)
@@ -50,7 +51,7 @@ pub async fn fetch_mindmaps(pool: &SqlitePool) -> Result<Vec<MindmapSummary>, sq
 
 pub async fn fetch_mindmap(pool: &SqlitePool, id: &str) -> Result<Mindmap, sqlx::Error> {
     sqlx::query_as::<_, Mindmap>(
-        "SELECT id, title, doc_json, created_at, updated_at FROM mindmaps WHERE id = ?1",
+        "SELECT id, revision, title, doc_json, created_at, updated_at FROM mindmaps WHERE id = ?1",
     )
     .bind(id)
     .fetch_one(pool)
@@ -58,6 +59,7 @@ pub async fn fetch_mindmap(pool: &SqlitePool, id: &str) -> Result<Mindmap, sqlx:
 }
 
 /// Patch a map's title and/or document. `None` leaves a field unchanged.
+#[cfg(test)]
 pub async fn update_mindmap_fields(
     pool: &SqlitePool,
     id: &str,
@@ -116,6 +118,23 @@ pub async fn get_mindmap(
         .map_err(crate::error::AryaError::from_display)
 }
 
+/// Save a document only if its previously loaded revision remains current.
+pub async fn save_mindmap_revision(
+    pool: &SqlitePool,
+    id: &str,
+    title: Option<&str>,
+    doc_json: Option<&str>,
+    expected_revision: Option<i64>,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("UPDATE mindmaps SET title = COALESCE(?2, title),
+        doc_json = COALESCE(?3, doc_json), revision = revision + 1,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ?1 AND (?4 IS NULL OR revision = ?4) RETURNING revision")
+        .bind(id).bind(title).bind(doc_json).bind(expected_revision)
+        .fetch_optional(pool).await?
+        .ok_or_else(|| sqlx::Error::Protocol("This map changed elsewhere or was deleted. Your draft is retained; preserve it as a new map.".into()))
+}
+
 #[specta::specta]
 #[tauri::command]
 pub async fn update_mindmap(
@@ -123,10 +142,17 @@ pub async fn update_mindmap(
     id: String,
     title: Option<String>,
     doc_json: Option<String>,
-) -> crate::error::AryaResult<()> {
-    update_mindmap_fields(&pool, &id, title.as_deref(), doc_json.as_deref())
-        .await
-        .map_err(crate::error::AryaError::from_display)
+    expected_revision: Option<i64>,
+) -> crate::error::AryaResult<i64> {
+    save_mindmap_revision(
+        &pool,
+        &id,
+        title.as_deref(),
+        doc_json.as_deref(),
+        expected_revision,
+    )
+    .await
+    .map_err(crate::error::AryaError::from_display)
 }
 
 #[specta::specta]
@@ -149,6 +175,21 @@ pub async fn delete_mindmap(
 mod tests {
     use super::*;
     use crate::db::test_pool;
+    #[tokio::test]
+    async fn stale_map_revision_is_rejected() {
+        let pool = test_pool().await;
+        let map = insert_mindmap(&pool, "Original").await.unwrap();
+        let revision = save_mindmap_revision(&pool, &map.id, None, Some("new"), Some(map.revision))
+            .await
+            .unwrap();
+        assert_eq!(revision, map.revision + 1);
+        assert!(
+            save_mindmap_revision(&pool, &map.id, None, Some("stale"), Some(map.revision))
+                .await
+                .is_err()
+        );
+        assert_eq!(fetch_mindmap(&pool, &map.id).await.unwrap().doc_json, "new");
+    }
 
     #[tokio::test]
     async fn mindmap_crud_round_trips() {

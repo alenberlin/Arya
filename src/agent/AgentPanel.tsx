@@ -35,6 +35,7 @@ export function AgentPanel() {
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [live, setLive] = useState<LiveTurn | null>(null);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [unsaved, setUnsaved] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [input, setInput] = useState("");
   const [steerText, setSteerText] = useState("");
@@ -42,6 +43,7 @@ export function AgentPanel() {
   const [notice, setNotice] = useState<string | null>(null);
   const [sessionMenu, setSessionMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const sessionMenuRef = useRef<HTMLDivElement | null>(null);
+  const unsavedTurns = useRef(new Map<string, string>());
   const activeRef = useRef<string | null>(null);
   activeRef.current = active?.id ?? null;
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -69,10 +71,15 @@ export function AgentPanel() {
 
   const openSession = useCallback(async (session: AgentSession) => {
     setActive(session);
-    setLive(null);
+    const pending = unsavedTurns.current.get(session.id);
+    setLive(pending === undefined ? null : { text: pending, reasoning: "", tools: [] });
     setApprovals([]);
     try {
-      setMessages(await agentGetMessages(session.id));
+      const list = await agentGetMessages(session.id);
+      if (activeRef.current !== session.id) return;
+      setMessages(list);
+      unsavedTurns.current.delete(session.id);
+      setLive(null);
     } catch (e) {
       setError(String(e));
     }
@@ -166,20 +173,39 @@ export function AgentPanel() {
         ]);
         return;
       }
+      if (event.kind === "persistence-failed") {
+        setError(event.message);
+        setUnsaved(sessionId);
+        unsavedTurns.current.set(sessionId, event.text);
+        if (sessionId === activeRef.current) {
+          setLive((turn) => ({ text: event.text, reasoning: "", tools: turn?.tools ?? [] }));
+          if (event.finished) setRunning(false);
+        }
+        return;
+      }
       // A finished turn (active or background) clears its pending approvals.
       if (event.kind === "turn-finished") {
         setApprovals((list) => list.filter((a) => a.sessionId !== sessionId));
         if (sessionId !== activeRef.current) return;
         setRunning(false);
+        if (event.externalActionsMayContinue)
+          setError(
+            "Local work stopped. Cancellation was requested from external tools; their remote actions may still complete.",
+          );
         // Keep the live block visible until the refetch returns the persisted
         // assistant message; clear it inside the `.then` so the streaming text
         // doesn't flash to empty during the refetch window.
         const sid = activeRef.current;
         if (sid) {
-          agentGetMessages(sid).then((list) => {
-            setMessages(list);
-            setLive(null);
-          });
+          agentGetMessages(sid)
+            .then((list) => {
+              if (activeRef.current !== sid) return;
+              setMessages(list);
+              setLive(null);
+              unsavedTurns.current.delete(sid);
+              setUnsaved((current) => (current === sid ? null : current));
+            })
+            .catch((e) => setError(String(e)));
         } else {
           setLive(null);
         }
@@ -244,7 +270,7 @@ export function AgentPanel() {
   };
 
   const onSend = async () => {
-    if (!active || !input.trim()) return;
+    if (!active || !input.trim() || unsaved) return;
     const text = input.trim();
     setInput("");
     setMessages((m) => [
@@ -318,6 +344,28 @@ export function AgentPanel() {
           <div className="banner banner-danger" role="alert" style={{ margin: "12px 22px 0" }}>
             <div className="spread hstack">
               <span>{error}</span>
+              {unsaved ? (
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => {
+                    const sid = unsaved;
+                    void agentGetMessages(sid)
+                      .then((list) => {
+                        if (activeRef.current === sid) {
+                          setMessages(list);
+                          setLive(null);
+                        }
+                        unsavedTurns.current.delete(sid);
+                        setUnsaved(null);
+                        setError(null);
+                      })
+                      .catch((e) => setError(String(e)));
+                  }}
+                >
+                  Retry saving
+                </button>
+              ) : null}
               <button type="button" className="btn-sm" onClick={() => setError(null)}>
                 Dismiss
               </button>
@@ -332,7 +380,8 @@ export function AgentPanel() {
             <div className="empty">
               <AgentIcon className="muted" />
               <p style={{ marginTop: 8 }}>
-                Create a session to chat with the agent. Local models are free and private.
+                Create a session to chat with the agent. Ollama uses your configured endpoint; cloud
+                models send context to the selected provider.
               </p>
             </div>
           </div>

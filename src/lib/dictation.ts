@@ -11,6 +11,8 @@ export type PolishedTone = "neutral" | "polite" | "friendly" | "professional";
 export type TranslateProvider = "local" | "cloud";
 
 export interface DictationSettings {
+  /** Temporary fallback settings must be explicitly restored before overwriting a corrupt file. */
+  loadWarning?: string | null;
   shortcut: string;
   mode: ActivationMode;
   style: DictationStyle;
@@ -36,11 +38,62 @@ export interface DictationSettings {
 
 export interface DictationStatus {
   accessibilityTrusted: boolean;
+  inputMonitoringGranted?: boolean;
+  /**
+   * `"authorized"`, `"denied"` or `"not-determined"`.
+   *
+   * The three-state vocabulary is what lets the panel distinguish "you have
+   * not been asked yet" from "you refused" instead of collapsing both into a
+   * single false and sending the user to System Settings again.
+   */
+  inputMonitoringState?: string;
+  /**
+   * Whether macOS considers this build's code signature valid and trusted.
+   *
+   * A build signed with an untrusted certificate can never hold a privacy
+   * grant, so the panel says exactly that rather than repeating a request
+   * the user has already satisfied.
+   */
+  signatureTrusted?: boolean;
+  /** Runtime truth about the Right-Shift trigger. */
+  trigger?: TapHealth;
   recording: boolean;
   inputDevices: string[];
 }
 
+/**
+ * Runtime truth about the Right-Shift trigger.
+ *
+ * macOS's permission APIs say whether a grant exists; this says whether the
+ * trigger actually works — whether the event tap was created, and whether it
+ * has ever delivered a transition.
+ */
+export interface TapHealth {
+  /** A `CGEventTap` was created successfully. */
+  tapCreated: boolean;
+  /** How many Right-Shift transitions the tap has delivered since launch. */
+  eventsSeen: number;
+  /**
+   * How many keyboard events of any kind the tap has delivered since launch.
+   *
+   * Non-zero means the tap is genuinely receiving events from macOS, so a zero
+   * `eventsSeen` alongside a non-zero `keysSeen` means "the trigger is alive,
+   * the user has not pressed Right Shift yet" rather than "the trigger is
+   * dead".
+   */
+  keysSeen?: number;
+  /** How long ago the last transition was seen, in milliseconds. */
+  lastEventAgeMs?: number | null;
+}
+
 export interface HistoryItem {
+  /** Persistence and external delivery are distinct outcomes. */
+  deliveryStatus?: string;
+  /** The precise delivery verdict, e.g. "inserted" or "anchor_mismatch". */
+  deliveryVerdict?: string | null;
+  /** Which mechanism delivered the text, when one did. */
+  deliveryMechanism?: string | null;
+  error?: string | null;
   id: string;
   rawText: string;
   cleanText: string;
@@ -60,13 +113,20 @@ export interface DictionaryItem {
 
 export const getDictationSettings = async (): Promise<DictationSettings> =>
   (await commands.getDictationSettings()) as DictationSettings;
-export const setDictationSettings = (settings: DictationSettings) =>
-  invoke<void>("set_dictation_settings", { settings });
+export const setDictationSettings = (settings: DictationSettings, replaceCorrupt = false) =>
+  invoke<void>("set_dictation_settings", { settings, replaceCorrupt });
 /** Installed Ollama model names, for the translation-model picker. */
 export const listOllamaModels = () => run<string[]>(commands.listOllamaModels());
-export const getDictationStatus = () => commands.dictationStatus();
+export const getDictationStatus = async (): Promise<DictationStatus> => commands.dictationStatus();
 export const openAccessibilitySettings = () => commands.openAccessibilitySettings();
-export const listDictationHistory = () => invoke<HistoryItem[]>("list_dictation_history");
+/** Open the permission pane required by the Right Shift event tap. */
+export const openInputMonitoringSettings = () => invoke<void>("open_input_monitoring_settings");
+/** Read a bounded page; offset is advanced by the number of returned rows. */
+export const listDictationHistory = (limit = 200, offset = 0) =>
+  invoke<{ items: HistoryItem[]; recoveryWarning: string | null }>("list_dictation_history", {
+    limit,
+    offset,
+  });
 
 /** An on-demand translation of a saved dictation (F8), stored non-destructively. */
 export interface DictationTranslation {

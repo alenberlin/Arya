@@ -39,11 +39,19 @@ pub async fn insert_attachment(
     source: FileSource,
 ) -> crate::error::AryaResult<Attachment> {
     let name = safe_file_name(name);
-    let dir = attachments_root.join(note_id);
+    let dir = crate::filestage::entity_dir(attachments_root, note_id)?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?1)")
+        .bind(note_id)
+        .fetch_one(pool)
+        .await
+        .map_err(crate::error::AryaError::from_display)?;
+    if !exists {
+        return Err("note not found".into());
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let (path, size_bytes) = stage(dir, &id, &name, source).await?;
 
-    sqlx::query_as::<_, Attachment>(
+    let result = sqlx::query_as::<_, Attachment>(
         "INSERT INTO note_attachments (id, note_id, name, path, size_bytes, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
          RETURNING id, note_id, name, path, size_bytes, created_at",
@@ -55,7 +63,11 @@ pub async fn insert_attachment(
     .bind(size_bytes)
     .fetch_one(pool)
     .await
-    .map_err(crate::error::AryaError::from_display)
+    .map_err(crate::error::AryaError::from_display);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    result
 }
 
 pub async fn list_for_note(
@@ -153,6 +165,7 @@ pub async fn attach_dropped_file(
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("dropped file arrived without its contents".into());
     };
+    crate::filestage::validate_size(bytes.len() as u64)?;
     if bytes.is_empty() {
         return Err("dropped file is empty".into());
     }
@@ -205,6 +218,46 @@ mod tests {
     use super::*;
     use crate::db::test_pool;
     use crate::notes::insert_note;
+
+    #[tokio::test]
+    async fn rejects_unknown_and_path_note_ids_before_staging() {
+        let pool = test_pool().await;
+        let tmp = std::env::temp_dir().join(format!("arya-unsafe-id-{}", uuid::Uuid::new_v4()));
+        let root = tmp.join("attachments");
+        for id in ["", "../outside", "/tmp/outside", "%2e%2e", "unknown"] {
+            assert!(insert_attachment(
+                &pool,
+                &root,
+                id,
+                "a.txt",
+                FileSource::Bytes(b"private".to_vec())
+            )
+            .await
+            .is_err());
+            assert!(
+                !root.exists(),
+                "invalid entity must not create even the staging root"
+            );
+        }
+        let note = insert_note(&pool, "exists").await.unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = tmp.join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join(&note.id)).unwrap();
+            assert!(insert_attachment(
+                &pool,
+                &root,
+                &note.id,
+                "a.txt",
+                FileSource::Bytes(b"private".to_vec())
+            )
+            .await
+            .is_err());
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        }
+    }
 
     #[tokio::test]
     async fn attach_list_remove_round_trip() {

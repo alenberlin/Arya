@@ -33,6 +33,12 @@ import {
 import { MindMapIcon, PlusIcon, StickyNoteIcon, TrashIcon } from "../ui/icons";
 import { PaneState } from "../ui/PaneState";
 import "./mindmap.css";
+import { DocumentSaveQueue, type DocumentSaveStatus } from "../notes/documentSaveQueue";
+import { parseMindmapDocument } from "./document";
+
+const mapSaves = new DocumentSaveQueue<{ docJson: string }>("mindmap", (id, value, revision) =>
+  updateMindmap(id, value, revision),
+);
 
 type Shape = "rounded" | "square" | "diamond";
 type MindData = { label?: string; depth?: number; shape?: Shape; color?: string };
@@ -413,68 +419,77 @@ type Menu = { x: number; y: number; nodeId: string | null; flowX: number; flowY:
 
 /** The canvas for one map: nodes/edges persisted as an opaque JSON document
  * with debounced autosave, keyed by map id so it re-initializes on switch. */
-function MindMapCanvas({ mapId }: { mapId: string }) {
+function MindMapCanvas({
+  mapId,
+  onRecovered,
+}: {
+  mapId: string;
+  onRecovered: (id: string) => void;
+}) {
   const [nodes, setNodes, onNodesChange] = useNodesState<MMNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [menu, setMenu] = useState<Menu | null>(null);
   const rf = useReactFlow<MMNode, Edge>();
   const loaded = useRef(false);
-  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const revision = useRef(0);
+  const lastSnapshot = useRef("");
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<DocumentSaveStatus>({ state: "idle", error: null });
+  const [loadEpoch, setLoadEpoch] = useState(0);
+  const [ready, setReady] = useState(false);
   const canvasRef = useRef<HTMLDivElement>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: loadEpoch is the explicit retry trigger
   useEffect(() => {
     let active = true;
     loaded.current = false;
+    setReady(false);
+    setLoadError(null);
     void getMindmap(mapId)
       .then((map) => {
         if (!active) return;
-        try {
-          const doc = map.docJson ? JSON.parse(map.docJson) : {};
-          const rawNodes: MMNode[] = Array.isArray(doc.nodes) ? doc.nodes : [];
-          const rawEdges: Edge[] = Array.isArray(doc.edges) ? doc.edges : [];
-          setNodes(withDepths(rawNodes, rawEdges));
-          setEdges(rawEdges);
-        } catch {
-          setNodes([]);
-          setEdges([]);
-        }
+        const recovered = mapSaves.restore(mapId);
+        const doc = parseMindmapDocument(recovered?.value.docJson ?? map.docJson);
+        const nextNodes = withDepths(doc.nodes as MMNode[], doc.edges);
+        revision.current = recovered?.revision ?? map.revision;
+        lastSnapshot.current = JSON.stringify({ nodes: nextNodes, edges: doc.edges });
+        setNodes(nextNodes);
+        setEdges(doc.edges);
+        setSaveStatus(mapSaves.get(mapId));
         loaded.current = true;
+        setReady(true);
       })
-      .catch(() => {
-        loaded.current = true;
+      .catch((e) => {
+        if (active)
+          setLoadError(`Could not open this map. Original data is unchanged. ${String(e)}`);
       });
     return () => {
       active = false;
     };
-  }, [mapId, setNodes, setEdges]);
+  }, [mapId, setNodes, setEdges, loadEpoch]);
 
-  // Latest document snapshot so the unmount flush can save the newest values.
-  const latestDocRef = useRef({ nodes, edges });
-  latestDocRef.current = { nodes, edges };
-
-  // Debounced autosave once the initial document has loaded.
   useEffect(() => {
-    if (!loaded.current) return;
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => {
-      void updateMindmap(mapId, { docJson: JSON.stringify({ nodes, edges }) }).catch(() => {});
-    }, 600);
-  }, [nodes, edges, mapId]);
-
-  // Flush a pending save on unmount (map switch) so the last edits aren't lost:
-  // the old cleanup cleared the timer and dropped whatever hadn't been saved.
-  useEffect(() => {
+    const unsubscribe = mapSaves.subscribe((id) => {
+      if (id !== mapId) return;
+      setSaveStatus(mapSaves.get(id));
+      revision.current = mapSaves.revision(id) ?? revision.current;
+    });
+    const flush = () => void mapSaves.flush(mapId);
+    window.addEventListener("pagehide", flush);
     return () => {
-      if (saveTimer.current) {
-        clearTimeout(saveTimer.current);
-        saveTimer.current = null;
-        const { nodes: n, edges: e } = latestDocRef.current;
-        void updateMindmap(mapId, { docJson: JSON.stringify({ nodes: n, edges: e }) }).catch(
-          () => {},
-        );
-      }
+      unsubscribe();
+      window.removeEventListener("pagehide", flush);
+      flush();
     };
   }, [mapId]);
+
+  useEffect(() => {
+    if (!loaded.current || !ready) return;
+    const docJson = JSON.stringify({ nodes, edges });
+    if (docJson === lastSnapshot.current) return;
+    lastSnapshot.current = docJson;
+    mapSaves.stage(mapId, { docJson }, revision.current);
+  }, [nodes, edges, mapId, ready]);
 
   // Close the context menu on any outside interaction.
   useEffect(() => {
@@ -557,8 +572,58 @@ function MindMapCanvas({ mapId }: { mapId: string }) {
     setMenu(null);
   };
 
+  if (!ready)
+    return (
+      <div style={{ padding: 20 }}>
+        {loadError ? (
+          <>
+            <p role="alert">{loadError}</p>
+            <button type="button" onClick={() => setLoadEpoch((n) => n + 1)}>
+              Retry opening map
+            </button>
+          </>
+        ) : (
+          <p role="status">Loading map…</p>
+        )}
+      </div>
+    );
+
   return (
     <div className="mind-canvas" ref={canvasRef}>
+      <div style={{ position: "absolute", top: 8, left: 8, zIndex: 10 }}>
+        <span role="status">
+          {saveStatus.state === "saving"
+            ? "Saving…"
+            : saveStatus.state === "saved"
+              ? "Saved"
+              : saveStatus.state === "error"
+                ? "Unsaved draft"
+                : ""}
+        </span>
+        {saveStatus.error ? (
+          <div role="alert">
+            {saveStatus.error}
+            <button type="button" onClick={() => void mapSaves.flush(mapId)}>
+              Retry save
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const docJson = JSON.stringify({ nodes, edges });
+                void createMindmap("Recovered mind map")
+                  .then(async (map) => {
+                    await updateMindmap(map.id, { docJson }, map.revision);
+                    mapSaves.forget(mapId);
+                    onRecovered(map.id);
+                  })
+                  .catch((e) => setSaveStatus({ state: "error", error: String(e) }));
+              }}
+            >
+              Save draft as new map
+            </button>
+          </div>
+        ) : null}
+      </div>
       <ReactFlow
         nodes={nodes}
         edges={edges}
@@ -693,7 +758,9 @@ export function MindMapPanel() {
 
   const onDelete = async (id: string) => {
     try {
+      await mapSaves.flush(id);
       await deleteMindmap(id);
+      mapSaves.forget(id);
       setActiveId((current) => (current === id ? null : current));
       await refresh();
     } catch (e) {
@@ -754,7 +821,14 @@ export function MindMapPanel() {
         ) : null}
         {activeId ? (
           <ReactFlowProvider>
-            <MindMapCanvas key={activeId} mapId={activeId} />
+            <MindMapCanvas
+              key={activeId}
+              mapId={activeId}
+              onRecovered={(id) => {
+                void refresh();
+                setActiveId(id);
+              }}
+            />
           </ReactFlowProvider>
         ) : (
           <PaneState

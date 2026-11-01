@@ -1,6 +1,6 @@
 //! Crash recovery: find sessions that were live when the app died, repair their
 //! torn partial WAVs, promote them to final, and re-run processing. Disk is the
-//! source of truth — a session only recovers when its partial file has audio.
+//! source of truth, including final files whose database update was interrupted.
 
 use sqlx::SqlitePool;
 use tauri::{AppHandle, State};
@@ -18,55 +18,81 @@ pub struct RecoverableRecording {
     pub started_at: String,
 }
 
-/// Sessions that were live when the app died, with recoverable bytes on disk.
-/// Disk wins: a session only counts when its partial file has audio data.
+/// Unfinished sessions with audio bytes in any partial or finalized source.
 #[specta::specta]
 #[tauri::command]
 pub async fn scan_recoverable_recordings(
     pool: State<'_, SqlitePool>,
+    recorder: State<'_, super::recorder::Recorder>,
 ) -> crate::error::AryaResult<Vec<RecoverableRecording>> {
-    scan_recoverable_inner(&pool).await
+    let active = recorder.status().session_id;
+    Ok(scan_recoverable_inner(&pool)
+        .await?
+        .into_iter()
+        .filter(|row| {
+            active.as_deref() != Some(&row.session_id)
+                && !super::processing::is_processing(&row.session_id)
+        })
+        .collect())
 }
 
 pub async fn scan_recoverable_inner(
     pool: &SqlitePool,
 ) -> crate::error::AryaResult<Vec<RecoverableRecording>> {
-    // One row per session: a meeting-mode session has both a microphone and a
-    // system partial, so a plain JOIN would emit a duplicate per source. Prefer
-    // the mic track (always present) as the representative file for the size
-    // check, and keep the JOIN as an EXISTS so sessions without any partial are
-    // still excluded.
-    let candidates = sqlx::query_as::<_, RecoverableRecording>(
-        "SELECT s.id AS session_id, s.note_id, n.title AS note_title,
-                (SELECT a.path FROM audio_artifacts a
-                  WHERE a.session_id = s.id AND a.status = 'partial'
-                  ORDER BY CASE a.source WHEN 'microphone' THEN 0 ELSE 1 END, a.path
-                  LIMIT 1) AS partial_path,
-                0 AS size_bytes, s.started_at
-         FROM recording_sessions s
-         JOIN notes n ON n.id = s.note_id
+    let candidates = sqlx::query_as::<_, (String, String, String, String, String, String)>(
+        "SELECT s.id, s.note_id, n.title, s.started_at, a.source, a.path
+         FROM recording_sessions s JOIN notes n ON n.id = s.note_id
+         JOIN audio_artifacts a ON a.session_id = s.id
          WHERE s.status IN ('starting', 'recording', 'paused')
-           AND EXISTS (SELECT 1 FROM audio_artifacts a
-                        WHERE a.session_id = s.id AND a.status = 'partial')
-         ORDER BY s.started_at DESC",
+            OR (s.status = 'finished' AND s.processing_status != 'ready')
+         ORDER BY s.started_at DESC, s.id, a.source",
     )
     .fetch_all(pool)
-    .await
-    .map_err(crate::error::AryaError::from_display)?;
+    .await?;
+    let mut found = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for (session_id, note_id, note_title, started_at, source, path) in candidates {
+        if found.contains(&session_id) {
+            continue;
+        }
+        if let Some(path) = existing_audio_path(&path, &source) {
+            let size_bytes = std::fs::metadata(&path)?.len() as i64;
+            found.insert(session_id.clone());
+            rows.push(RecoverableRecording {
+                session_id,
+                note_id,
+                note_title,
+                partial_path: path.to_string_lossy().into_owned(),
+                size_bytes,
+                started_at,
+            });
+        }
+    }
+    Ok(rows)
+}
 
-    Ok(candidates
+/// A rename can commit before the database path changes. Probe both names,
+/// independent of DB status; every source may independently contain the audio.
+fn existing_audio_path(recorded_path: &str, source: &str) -> Option<std::path::PathBuf> {
+    if !matches!(source, "microphone" | "system") {
+        return None;
+    }
+    let path = std::path::PathBuf::from(recorded_path);
+    let final_path = path.with_file_name(format!("{source}.wav"));
+    let partial_path = path.with_file_name(format!("{source}.partial.wav"));
+    [path, final_path, partial_path]
         .into_iter()
-        .filter_map(|mut c| {
-            let len = std::fs::metadata(&c.partial_path).ok()?.len();
-            // 44-byte header + at least a second of audio to be worth it.
-            if len > 44 + 32_000 {
-                c.size_bytes = len as i64;
-                Some(c)
-            } else {
-                None
-            }
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|m| m.is_file() && m.len() > wav_file::HEADER_LEN)
         })
-        .collect())
+}
+
+fn ensure_inactive(session_id: &str, active: Option<&str>) -> crate::error::AryaResult<()> {
+    if active == Some(session_id) || super::processing::is_processing(session_id) {
+        return Err("This recording is still active. Finish capture or wait for processing before recovery.".into());
+    }
+    Ok(())
 }
 
 /// Repairs the partial WAV, promotes it to final, and processes the note.
@@ -74,9 +100,11 @@ pub async fn scan_recoverable_inner(
 #[tauri::command]
 pub async fn recover_recording(
     app: AppHandle,
+    recorder: State<'_, super::recorder::Recorder>,
     pool: State<'_, SqlitePool>,
     session_id: String,
 ) -> crate::error::AryaResult<String> {
+    ensure_inactive(&session_id, recorder.status().session_id.as_deref())?;
     recover_recording_inner(&app, &pool, &session_id).await
 }
 
@@ -86,12 +114,11 @@ pub async fn recover_recording_inner(
     session_id: &str,
 ) -> crate::error::AryaResult<String> {
     let note_id = recover_artifacts(pool, session_id).await?;
-    super::commands::spawn_processing(app.clone(), pool.clone(), note_id.clone());
+    super::commands::spawn_session_processing(app.clone(), pool.clone(), session_id.to_string())?;
     Ok(note_id)
 }
 
-/// The pure recovery core (no AppHandle): repair + promote every partial
-/// artifact of a crashed session, mark it finished, return the note id.
+/// Reconcile all partial/final source files, then mark the session finished.
 /// Separated so the multi-artifact data-loss fix is covered by a fast,
 /// deterministic test instead of a flaky live-audio E2E.
 pub async fn recover_artifacts(
@@ -102,7 +129,7 @@ pub async fn recover_artifacts(
     // Recover every one that carries data; drop only silent/empty tracks.
     let rows = sqlx::query_as::<_, (String, String, String)>(
         "SELECT s.note_id, a.source, a.path FROM recording_sessions s
-         JOIN audio_artifacts a ON a.session_id = s.id AND a.status = 'partial'
+         JOIN audio_artifacts a ON a.session_id = s.id
          WHERE s.id = ?1",
     )
     .bind(session_id)
@@ -112,19 +139,28 @@ pub async fn recover_artifacts(
     let note_id = rows
         .first()
         .map(|(note_id, _, _)| note_id.clone())
-        .ok_or_else(|| crate::error::AryaError::message("no partial artifacts for session"))?;
+        .ok_or_else(|| crate::error::AryaError::message("no audio artifacts for session"))?;
 
+    let mut final_count = 0;
     for (_, source, partial_path) in &rows {
-        let partial = std::path::PathBuf::from(partial_path);
-        // An empty/header-only track (repair returns Empty) is skipped, not
-        // fatal, so one silent source can't block recovering the other.
-        if wav_file::repair_header(&partial).is_err() {
+        let Some(actual) = existing_audio_path(partial_path, source) else {
+            continue;
+        };
+        if wav_file::repair_header(&actual).is_err() {
             continue;
         }
-        let final_path = partial.with_file_name(format!("{source}.wav"));
-        if std::fs::rename(&partial, &final_path).is_err() {
-            continue;
+        let final_path = actual.with_file_name(format!("{source}.wav"));
+        if actual != final_path {
+            match std::fs::rename(&actual, &final_path) {
+                Ok(()) => {}
+                Err(_) if final_path.exists() => {} // another recovery already promoted it
+                Err(error) => return Err(crate::error::AryaError::from_display(error)),
+            }
         }
+        if let Some(parent) = final_path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        final_count += 1;
         sqlx::query(
             "UPDATE audio_artifacts SET path = ?3, status = 'final', size_bytes = ?4
              WHERE session_id = ?1 AND source = ?2",
@@ -141,23 +177,12 @@ pub async fn recover_artifacts(
         .await
         .map_err(crate::error::AryaError::from_display)?;
     }
-    // Decide success by whether final audio now exists — by us OR a concurrent
-    // recover call (double-click) that beat us to the renames. That makes a
-    // second caller idempotent: it returns the note id instead of a spurious
-    // "no recoverable audio" error when the first already promoted the tracks.
-    let final_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audio_artifacts WHERE session_id = ?1 AND status = 'final'",
-    )
-    .bind(session_id)
-    .fetch_one(pool)
-    .await
-    .map_err(crate::error::AryaError::from_display)?;
     if final_count == 0 {
         return Err(crate::error::AryaError::message(
             "no recoverable audio in this session",
         ));
     }
-    sqlx::query("UPDATE recording_sessions SET status = 'finished', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1")
+    sqlx::query("UPDATE recording_sessions SET status = 'finished', processing_status = CASE WHEN processing_status = 'ready' THEN 'ready' ELSE 'pending' END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1")
         .bind(session_id)
         .execute(pool)
         .await
@@ -169,9 +194,11 @@ pub async fn recover_artifacts(
 #[specta::specta]
 #[tauri::command]
 pub async fn discard_recording(
+    recorder: State<'_, super::recorder::Recorder>,
     pool: State<'_, SqlitePool>,
     session_id: String,
 ) -> crate::error::AryaResult<()> {
+    ensure_inactive(&session_id, recorder.status().session_id.as_deref())?;
     discard_recording_inner(&pool, &session_id).await
 }
 
@@ -179,14 +206,28 @@ pub async fn discard_recording_inner(
     pool: &SqlitePool,
     session_id: &str,
 ) -> crate::error::AryaResult<()> {
-    let paths =
-        sqlx::query_scalar::<_, String>("SELECT path FROM audio_artifacts WHERE session_id = ?1")
-            .bind(session_id)
-            .fetch_all(pool)
-            .await
-            .map_err(crate::error::AryaError::from_display)?;
-    for path in paths {
-        let _ = std::fs::remove_file(&path);
+    let paths = sqlx::query_as::<_, (String, String)>(
+        "SELECT source, path FROM audio_artifacts WHERE session_id = ?1",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    for (source, path) in paths {
+        let path = std::path::PathBuf::from(path);
+        let mut candidates = vec![path.clone()];
+        if matches!(source.as_str(), "microphone" | "system") {
+            candidates.push(path.with_file_name(format!("{source}.wav")));
+            candidates.push(path.with_file_name(format!("{source}.partial.wav")));
+        }
+        candidates.sort();
+        candidates.dedup();
+        for candidate in candidates {
+            match std::fs::remove_file(candidate) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     sqlx::query("UPDATE recording_sessions SET status = 'discarded', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1")
         .bind(session_id)
@@ -200,6 +241,12 @@ pub async fn discard_recording_inner(
 mod tests {
     use super::*;
     use crate::db::test_pool;
+
+    #[test]
+    fn recovery_and_discard_reject_the_active_recording() {
+        assert!(ensure_inactive("live", Some("live")).is_err());
+        assert!(ensure_inactive("crashed", Some("live")).is_ok());
+    }
 
     /// Writes a canonical 16-bit PCM WAV, then zeroes the RIFF/data size
     /// fields the way a `kill -9` leaves a torn file.
@@ -240,6 +287,101 @@ mod tests {
                 .bind(partial.to_string_lossy().to_string()).execute(pool).await.unwrap();
         }
         session_id
+    }
+
+    #[tokio::test]
+    async fn scan_and_recovery_find_renamed_and_already_final_audio() {
+        let pool = test_pool().await;
+        let dir = std::env::temp_dir().join(format!("arya-final-gap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = seed_session(&pool, &dir, &["microphone"]).await;
+        std::fs::rename(
+            dir.join("microphone.partial.wav"),
+            dir.join("microphone.wav"),
+        )
+        .unwrap();
+        assert_eq!(
+            scan_recoverable_inner(&pool).await.unwrap().len(),
+            1,
+            "rename-before-DB crash must remain discoverable"
+        );
+        let first = recover_artifacts(&pool, &session).await.unwrap();
+        assert_eq!(
+            recover_artifacts(&pool, &session).await.unwrap(),
+            first,
+            "all-final recovery must be idempotent"
+        );
+        sqlx::query("UPDATE recording_sessions SET status = 'recording' WHERE id = ?1")
+            .bind(&session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            scan_recoverable_inner(&pool).await.unwrap().len(),
+            1,
+            "final artifacts before session completion must remain discoverable"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn database_failure_after_rename_remains_recoverable() {
+        let pool = test_pool().await;
+        let dir =
+            std::env::temp_dir().join(format!("arya-recovery-db-fault-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = seed_session(&pool, &dir, &["microphone", "system"]).await;
+        sqlx::query("CREATE TRIGGER fail_final BEFORE UPDATE ON audio_artifacts BEGIN SELECT RAISE(FAIL, 'injected database write failure'); END").execute(&pool).await.unwrap();
+        assert!(recover_artifacts(&pool, &session).await.is_err());
+        assert_eq!(scan_recoverable_inner(&pool).await.unwrap().len(), 1);
+        sqlx::query("DROP TRIGGER fail_final")
+            .execute(&pool)
+            .await
+            .unwrap();
+        recover_artifacts(&pool, &session).await.unwrap();
+        assert!(dir.join("microphone.wav").exists());
+        assert!(dir.join("system.wav").exists());
+        recover_artifacts(&pool, &session).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn discard_reconciles_renamed_files_before_marking_session_discarded() {
+        let pool = test_pool().await;
+        let dir = std::env::temp_dir().join(format!("arya-discard-gap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = seed_session(&pool, &dir, &["microphone"]).await;
+        std::fs::rename(
+            dir.join("microphone.partial.wav"),
+            dir.join("microphone.wav"),
+        )
+        .unwrap();
+        discard_recording_inner(&pool, &session).await.unwrap();
+        assert!(!dir.join("microphone.wav").exists());
+        assert!(scan_recoverable_inner(&pool).await.unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scan_uses_valid_system_audio_when_microphone_is_empty_or_missing() {
+        for missing in [false, true] {
+            let pool = test_pool().await;
+            let dir =
+                std::env::temp_dir().join(format!("arya-system-recovery-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let session = seed_session(&pool, &dir, &["microphone", "system"]).await;
+            if missing {
+                std::fs::remove_file(dir.join("microphone.partial.wav")).unwrap();
+            } else {
+                std::fs::write(dir.join("microphone.partial.wav"), [0_u8; 44]).unwrap();
+            }
+            let recoverable = scan_recoverable_inner(&pool).await.unwrap();
+            assert_eq!(recoverable.len(), 1);
+            assert!(recoverable[0].partial_path.ends_with("system.partial.wav"));
+            recover_artifacts(&pool, &session).await.unwrap();
+            assert!(dir.join("system.wav").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// The C2 regression guard: a crashed meeting session's mic AND system

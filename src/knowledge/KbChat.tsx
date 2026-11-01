@@ -13,8 +13,8 @@ import { PlusIcon, SendIcon, TrashIcon } from "../ui/icons";
 
 /**
  * Grounded chat for one collection. Questions are answered only from the
- * collection's documents, with inline `[D#]` citations and a Sources list. Fully
- * on-device: retrieval and the model both run locally.
+ * collection's documents, with inline `[D#]` citations and a Sources list.
+ * Retrieval uses the collection index; generation uses the configured Ollama endpoint.
  */
 export function KbChat({
   collectionId,
@@ -27,9 +27,20 @@ export function KbChat({
 }) {
   const [sessions, setSessions] = useState<KbSession[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<KbMessage[]>([]);
+  const [messagesBySession, setMessagesBySession] = useState<Record<string, KbMessage[]>>({});
+  const [pendingIds, setPendingIds] = useState<Set<string>>(new Set());
+  const [creating, setCreating] = useState(false);
+  const pending = useRef(new Set<string>());
+  const deleted = useRef(new Set<string>());
+  const loaded = useRef(new Set<string>());
+  const messageGeneration = useRef(new Map<string, number>());
+  const listGeneration = useRef(0);
+  const navigation = useRef(0);
+  const collectionRef = useRef(collectionId);
+  collectionRef.current = collectionId;
+  const messages = activeId ? (messagesBySession[activeId] ?? []) : [];
+  const busy = activeId ? pendingIds.has(activeId) : creating;
   const [input, setInput] = useState("");
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Mirror the AgentPanel's model list so KB chat picks an Ollama model that
   // actually exists on this Mac, instead of the Rust default fallback
@@ -42,12 +53,18 @@ export function KbChat({
   // provider prefix before sending — otherwise the request goes out as
   // "ollama:ollama:ornith-…", Ollama 404s, and the UI shows
   // "is Ollama running?" even though Ollama is up.
-  const stripProvider = (qualified: string) =>
-    qualified.replace(/^ollama:/, "").replace(/^openai:/, "");
+  const stripProvider = (qualified: string) => qualified.replace(/^ollama:/, "");
   const threadRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const activeRef = useRef<string | null>(null);
   activeRef.current = activeId;
+  const selectSession = useCallback((id: string | null) => {
+    navigation.current += 1;
+    activeRef.current = id;
+    setActiveId(id);
+    setInput("");
+    setError(null);
+  }, []);
 
   /**
    * Size the composer to its content, capped by the CSS max-height. Without
@@ -85,16 +102,31 @@ export function KbChat({
   }, [fitComposer]);
 
   const refreshSessions = useCallback(async () => {
+    const request = ++listGeneration.current;
     const list = await kbListSessions(collectionId);
-    setSessions(list);
+    if (collectionRef.current === collectionId && request === listGeneration.current)
+      setSessions(list);
     return list;
   }, [collectionId]);
 
   useEffect(() => {
+    let active = true;
+    selectSession(null);
+    setMessagesBySession({});
+    loaded.current.clear();
+    const nav = navigation.current;
     void refreshSessions()
-      .then((list) => setActiveId(list[0]?.id ?? null))
-      .catch((e) => setError(String(e)));
-  }, [refreshSessions]);
+      .then((list) => {
+        if (active && navigation.current === nav) selectSession(list[0]?.id ?? null);
+      })
+      .catch((e) => {
+        if (active) setError(String(e));
+      });
+    return () => {
+      active = false;
+      listGeneration.current += 1;
+    };
+  }, [refreshSessions, selectSession]);
 
   // Load the agent's model list once so we have an Ollama model that exists.
   // kb_ask's Rust default (SuperGemma4-26b) almost never matches what's
@@ -102,8 +134,9 @@ export function KbChat({
   useEffect(() => {
     agentListModels()
       .then((list) => {
-        setModels(list);
-        setModel((current) => current || list[0] || "");
+        const supported = list.filter((name) => name.startsWith("ollama:"));
+        setModels(supported);
+        setModel((current) => (supported.includes(current) ? current : supported[0] || ""));
       })
       .catch(() => {
         // Swallow: an empty list leaves the model as "" and the Rust fallback
@@ -113,13 +146,27 @@ export function KbChat({
   }, []);
 
   useEffect(() => {
-    if (!activeId) {
-      setMessages([]);
-      return;
-    }
+    if (!activeId || loaded.current.has(activeId)) return;
+    let active = true;
+    const generation = (messageGeneration.current.get(activeId) ?? 0) + 1;
+    messageGeneration.current.set(activeId, generation);
     void kbGetMessages(activeId)
-      .then(setMessages)
-      .catch((e) => setError(String(e)));
+      .then((rows) => {
+        if (
+          !active ||
+          deleted.current.has(activeId) ||
+          messageGeneration.current.get(activeId) !== generation
+        )
+          return;
+        loaded.current.add(activeId);
+        setMessagesBySession((previous) => ({ ...previous, [activeId]: rows }));
+      })
+      .catch((e) => {
+        if (active) setError(String(e));
+      });
+    return () => {
+      active = false;
+    };
   }, [activeId]);
 
   // Keep the newest message in view. messages/busy are triggers, not reads.
@@ -129,63 +176,114 @@ export function KbChat({
   }, [messages, busy]);
 
   const newChat = async () => {
+    const nav = ++navigation.current;
     try {
-      const s = await kbCreateSession(collectionId);
-      setSessions((prev) => [s, ...prev]);
-      setActiveId(s.id);
-      setMessages([]);
+      const session = await kbCreateSession(collectionId);
+      if (collectionRef.current !== collectionId) return;
+      setSessions((previous) => [session, ...previous]);
+      loaded.current.add(session.id);
+      if (navigation.current === nav) selectSession(session.id);
     } catch (e) {
-      setError(String(e));
+      if (collectionRef.current === collectionId) setError(String(e));
     }
   };
 
   const deleteChat = async (id: string) => {
+    deleted.current.add(id);
+    messageGeneration.current.set(id, (messageGeneration.current.get(id) ?? 0) + 1);
     try {
       await kbDeleteSession(id);
       const list = await refreshSessions();
-      if (activeRef.current === id) setActiveId(list[0]?.id ?? null);
+      if (collectionRef.current !== collectionId) return;
+      setMessagesBySession((previous) => {
+        const next = { ...previous };
+        delete next[id];
+        return next;
+      });
+      if (activeRef.current === id) selectSession(list[0]?.id ?? null);
     } catch (e) {
-      setError(String(e));
+      deleted.current.delete(id);
+      if (collectionRef.current === collectionId) setError(String(e));
     }
   };
 
   const send = async () => {
     const q = input.trim();
-    if (!q || busy) return;
-    setBusy(true);
+    let sid = activeRef.current;
+    if (!q || (sid ? pending.current.has(sid) : creating)) return;
+    if (sid && !loaded.current.has(sid)) {
+      setError("Wait for this conversation to finish loading before sending.");
+      return;
+    }
+    const nav = navigation.current;
+    if (!sid) setCreating(true);
+    else pending.current.add(sid);
     setInput("");
     setError(null);
-    // Optimistically show the question while the model works.
-    const pending: KbMessage = {
-      id: "pending-user",
-      sessionId: activeId ?? "",
-      role: "user",
-      content: q,
-      citations: [],
-      createdAt: "",
-    };
-    setMessages((prev) => [...prev, pending]);
     try {
-      let sid = activeRef.current;
       if (!sid) {
-        const s = await kbCreateSession(collectionId);
-        sid = s.id;
-        setActiveId(s.id);
-        setSessions((prev) => [s, ...prev]);
+        const session = await kbCreateSession(collectionId);
+        sid = session.id;
+        if (collectionRef.current !== collectionId) return;
+        setSessions((previous) => [session, ...previous]);
+        if (navigation.current === nav) selectSession(sid);
       }
-      const answer = await kbAsk(sid, q, model ? stripProvider(model) : undefined);
-      setMessages((prev) => [
-        ...prev.filter((m) => m.id !== "pending-user"),
-        answer.userMessage,
-        answer.assistantMessage,
-      ]);
+      const sessionId = sid;
+      if (deleted.current.has(sessionId)) return;
+      pending.current.add(sessionId);
+      setPendingIds(new Set(pending.current));
+      messageGeneration.current.set(sessionId, (messageGeneration.current.get(sessionId) ?? 0) + 1);
+      loaded.current.add(sessionId);
+      const optimistic: KbMessage = {
+        id: `pending:${sessionId}`,
+        sessionId,
+        role: "user",
+        content: q,
+        citations: [],
+        createdAt: "",
+      };
+      setMessagesBySession((previous) => ({
+        ...previous,
+        [sessionId]: [...(previous[sessionId] ?? []), optimistic],
+      }));
+      const answer = await kbAsk(sessionId, q, model ? stripProvider(model) : undefined);
+      if (collectionRef.current !== collectionId || deleted.current.has(sessionId)) return;
+      // Returning to a collection can start an older database snapshot while
+      // this answer is pending. Settlement supersedes that snapshot.
+      messageGeneration.current.set(sessionId, (messageGeneration.current.get(sessionId) ?? 0) + 1);
+      loaded.current.add(sessionId);
+      setMessagesBySession((previous) => ({
+        ...previous,
+        [sessionId]: [
+          ...(previous[sessionId] ?? []).filter((m) => m.id !== optimistic.id),
+          answer.userMessage,
+          answer.assistantMessage,
+        ],
+      }));
       await refreshSessions();
     } catch (e) {
-      setError(String(e));
-      setMessages((prev) => prev.filter((m) => m.id !== "pending-user"));
-      setInput(q);
+      if (collectionRef.current === collectionId && sid && !deleted.current.has(sid)) {
+        const sessionId = sid;
+        setMessagesBySession((previous) => ({
+          ...previous,
+          [sessionId]: (previous[sessionId] ?? []).map((m) =>
+            m.id === `pending:${sessionId}`
+              ? { ...m, content: `${q}\n\nNot sent: ${String(e)}` }
+              : m,
+          ),
+        }));
+        if (activeRef.current === sid) {
+          setError(String(e));
+          setInput(q);
+        }
+      } else if (!sid && navigation.current === nav) {
+        setError(String(e));
+        setInput(q);
+      }
     } finally {
-      setBusy(false);
+      if (sid) pending.current.delete(sid);
+      setPendingIds(new Set(pending.current));
+      setCreating(false);
     }
   };
 
@@ -210,7 +308,7 @@ export function KbChat({
           aria-label="Chat session"
           className="kb-chat-sessions"
           value={activeId ?? ""}
-          onChange={(e) => setActiveId(e.target.value || null)}
+          onChange={(e) => selectSession(e.target.value || null)}
         >
           {sessions.length === 0 ? <option value="">New chat</option> : null}
           {sessions.map((s) => (

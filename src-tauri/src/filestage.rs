@@ -8,7 +8,72 @@
 //! uuid-prefixed name in the workspace, and both go through the same sanitizer:
 //! a dropped name is untrusted input and must not escape its directory.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Maximum accepted raw attachment/document size (64 MiB).
+pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Resolve a canonical UUID-owned directory without following entity symlinks.
+pub fn entity_dir(root: &Path, id: &str) -> crate::error::AryaResult<PathBuf> {
+    let parsed = uuid::Uuid::parse_str(id).map_err(|_| "invalid entity ID")?;
+    if parsed.to_string() != id {
+        return Err("entity ID must be a canonical UUID".into());
+    }
+    for path in [root.to_path_buf(), root.join(id)] {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err("entity path must be a real directory".into())
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(crate::error::AryaError::from_display(e)),
+        }
+    }
+    Ok(root.join(id))
+}
+
+/// Reject an oversized IPC body before making additional copies.
+pub fn validate_size(size: u64) -> crate::error::AryaResult<()> {
+    if size > MAX_FILE_BYTES {
+        Err("file exceeds the 64 MiB limit".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Read with a hard cap even if a file grows after metadata was checked.
+pub fn read_bounded(path: &Path) -> crate::error::AryaResult<Vec<u8>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err("source must be a regular file".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // If the source is replaced with a FIFO after metadata validation, open
+        // must still return promptly; validate the actual opened object below.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(crate::error::AryaError::from_display)?;
+    if !file.metadata()?.is_file() {
+        return Err("source must be a regular file".into());
+    }
+    validate_size(
+        file.metadata()
+            .map_err(crate::error::AryaError::from_display)?
+            .len(),
+    )?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(crate::error::AryaError::from_display)?;
+    validate_size(bytes.len() as u64)?;
+    Ok(bytes)
+}
 
 use percent_encoding::percent_decode_str;
 use tauri::ipc::Request;
@@ -68,22 +133,35 @@ pub async fn stage(
     name: &str,
     source: FileSource,
 ) -> crate::error::AryaResult<(String, i64)> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("invalid staging ID".into());
+    }
+    let name = safe_file_name(name);
     let dest = dir.join(format!("{id}-{name}"));
     let stored_path = dest.to_string_lossy().to_string();
     // A staged file can be hundreds of megabytes; never on the async threads.
     let size = tauri::async_runtime::spawn_blocking(move || -> crate::error::AryaResult<i64> {
-        std::fs::create_dir_all(&dir).map_err(crate::error::AryaError::from_display)?;
-        match source {
-            FileSource::Path(src) => {
-                std::fs::copy(&src, &dest).map_err(|e| format!("copy failed: {e}"))?;
-            }
+        let bytes = match source {
+            FileSource::Path(src) => read_bounded(&src)?,
             FileSource::Bytes(bytes) => {
-                std::fs::write(&dest, &bytes).map_err(|e| format!("write failed: {e}"))?;
+                validate_size(bytes.len() as u64)?;
+                bytes
             }
+        };
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err("staging directory cannot be a symlink".into());
         }
-        Ok(std::fs::metadata(&dest)
-            .map(|m| m.len() as i64)
-            .unwrap_or(0))
+        std::fs::create_dir_all(&dir).map_err(crate::error::AryaError::from_display)?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(crate::error::AryaError::from_display)?;
+        if let Err(error) = out.write_all(&bytes).and_then(|_| out.sync_all()) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(crate::error::AryaError::from_display(error));
+        }
+        Ok(bytes.len() as i64)
     })
     .await
     .map_err(crate::error::AryaError::from_display)??;
@@ -93,6 +171,32 @@ pub async fn stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn review_fifo_source_is_rejected_without_waiting_for_a_writer() {
+        let root = std::env::temp_dir().join(format!("arya-fifo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("input.fifo");
+        let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let (send, recv) = std::sync::mpsc::channel();
+        let input = path.clone();
+        let worker = std::thread::spawn(move || {
+            send.send(read_bounded(&input)).unwrap();
+        });
+        let prompt = recv.recv_timeout(std::time::Duration::from_millis(250));
+        if prompt.is_err() {
+            // Unblock the pre-fix reader so a failing regression leaves no stuck thread.
+            drop(std::fs::OpenOptions::new().write(true).open(&path).unwrap());
+        }
+        worker.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            prompt.is_ok_and(|result| result.is_err()),
+            "special files must be rejected promptly"
+        );
+    }
 
     #[test]
     fn safe_file_name_strips_traversal() {
@@ -106,6 +210,36 @@ mod tests {
         assert_eq!(safe_file_name("   "), "document");
         // Non-ASCII names survive intact — they arrive percent-decoded.
         assert_eq!(safe_file_name("Résumé.pdf"), "Résumé.pdf");
+    }
+
+    #[tokio::test]
+    async fn oversized_sparse_file_is_rejected_before_staging() {
+        let tmp = std::env::temp_dir().join(format!("arya-stage-limit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&tmp).unwrap();
+        let source = tmp.join("huge.txt");
+        std::fs::File::create(&source)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        let dest = tmp.join("staged");
+        assert!(
+            stage(dest.clone(), "id", "huge.txt", FileSource::Path(source))
+                .await
+                .is_err()
+        );
+        assert!(!dest.exists());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn entity_path_rejects_traversal_absolute_and_encoded_ids() {
+        let root = std::env::temp_dir().join(format!("arya-entity-path-{}", uuid::Uuid::new_v4()));
+        for id in ["", "..", "../other", "/absolute", "%2e%2e", "unknown"] {
+            assert!(entity_dir(&root, id).is_err());
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(entity_dir(&root, &id).unwrap(), root.join(id));
+        assert!(!root.exists());
     }
 
     #[tokio::test]

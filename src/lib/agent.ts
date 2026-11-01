@@ -25,6 +25,7 @@ export interface ToolInfo {
 }
 
 export type AgentEvent =
+  | { kind: "persistence-failed"; message: string; text: string; finished: boolean }
   | { kind: "turn-started" }
   | { kind: "text-delta"; delta: string }
   | { kind: "reasoning-delta"; delta: string }
@@ -37,7 +38,13 @@ export type AgentEvent =
       description: string;
     }
   | { kind: "tool-result"; callId: string; name: string; result: string }
-  | { kind: "turn-finished"; inputTokens: number; outputTokens: number; finishReason: string }
+  | {
+      kind: "turn-finished";
+      inputTokens: number;
+      outputTokens: number;
+      finishReason: string;
+      externalActionsMayContinue?: boolean;
+    }
   | { kind: "steered"; text: string }
   | { kind: "error"; message: string };
 
@@ -60,7 +67,7 @@ export const agentDeleteSession = (sessionId: string) =>
 export const convertSessionToNote = (sessionId: string) =>
   invoke<string>("convert_session_to_note", { sessionId });
 
-/** Privacy tier for the model picker: local models never leave the Mac. */
+/** Provider family for the picker; an Ollama endpoint can be local or remote. */
 export function modelPrivacy(model: string): "local" | "cloud" {
   return model.startsWith("ollama:") ? "local" : "cloud";
 }

@@ -82,6 +82,10 @@ pub struct CleanupRequest {
     pub tone: PolishedTone,
     pub context: TargetContext,
     pub dictionary: Vec<DictionaryEntry>,
+    /// The text surrounding the caret in the target, when the target exposes
+    /// it. Used to resolve the speaker's own names and technical terms, and to
+    /// bias capitalisation. Never included in the output.
+    pub surroundings: Option<String>,
 }
 
 pub trait TextCleaner: Send + Sync {

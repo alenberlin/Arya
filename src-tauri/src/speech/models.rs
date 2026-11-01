@@ -4,8 +4,11 @@
 //! is discarded. Checksums were computed from the official
 //! `ggml-org/whisper.cpp` Hugging Face artifacts at pin time.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -57,13 +60,44 @@ pub fn find(id: &str) -> Option<&'static ModelSpec> {
     CATALOG.iter().find(|m| m.id == id)
 }
 
-/// Serializes downloads so two first-use paths (e.g. the whisper preview ticker
-/// and the finish pipeline both warming the same model) can never write the same
-/// `.partial` file concurrently and corrupt it. Downloads are rare and large, so
-/// one global lock is the simplest correct guard.
-fn download_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+struct DownloadFlight {
+    lock: tokio::sync::Mutex<()>,
+    cancelled: AtomicBool,
+}
+static DOWNLOADS: OnceLock<Mutex<HashMap<PathBuf, Weak<DownloadFlight>>>> = OnceLock::new();
+fn flight(target: &Path) -> Arc<DownloadFlight> {
+    let mut downloads = DOWNLOADS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    downloads.retain(|_, value| value.strong_count() > 0);
+    if let Some(active) = downloads.get(target).and_then(Weak::upgrade) {
+        return active;
+    }
+    let active = Arc::new(DownloadFlight {
+        lock: tokio::sync::Mutex::new(()),
+        cancelled: AtomicBool::new(false),
+    });
+    downloads.insert(target.to_owned(), Arc::downgrade(&active));
+    active
+}
+
+/// Cancels an active download and every caller waiting for that same target.
+pub fn cancel_download(target: &Path) {
+    if let Some(active) = DOWNLOADS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(target)
+        .and_then(Weak::upgrade)
+    {
+        active.cancelled.store(true, Ordering::SeqCst);
+    }
+}
+async fn cancelled(flight: &DownloadFlight) {
+    while !flight.cancelled.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Returns the local path for `spec` under `models_dir`, downloading and
@@ -100,46 +134,81 @@ pub async fn download_verified_with_progress<F: Fn(u64, u64)>(
     name: &str,
     on_progress: F,
 ) -> Result<(), SpeechError> {
-    // Single-flight: hold the download lock for the whole fetch so a second
-    // caller waits and then finds the file already in place, instead of
-    // interleaving writes to the same `.partial` and corrupting it.
-    let _guard = download_lock().lock().await;
+    let active = flight(target);
+    let _guard = tokio::select! {
+        guard = active.lock.lock() => guard,
+        _ = cancelled(&active) => return Err(SpeechError::Download("Download cancelled".into())),
+        _ = tokio::time::sleep(Duration::from_secs(600)) => return Err(SpeechError::Download("Timed out waiting for model download".into())),
+    };
+    if active.cancelled.load(Ordering::SeqCst) {
+        return Err(SpeechError::Download("Download cancelled".into()));
+    }
     if target.exists() {
         return Ok(());
     }
-    let partial = target.with_extension("partial");
-    let response = reqwest::get(url)
-        .await
-        .map_err(|e| SpeechError::Download(e.to_string()))?
-        .error_for_status()
-        .map_err(|e| SpeechError::Download(e.to_string()))?;
-    let total = response.content_length().unwrap_or(0);
-
-    let mut file = tokio::fs::File::create(&partial).await?;
-    let mut hasher = Sha256::new();
-    let mut received: u64 = 0;
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| SpeechError::Download(e.to_string()))?;
-        hasher.update(&chunk);
-        file.write_all(&chunk).await?;
-        received += chunk.len() as u64;
-        on_progress(received, total);
-    }
-    file.flush().await?;
-    drop(file);
-
-    let actual = format!("{:x}", hasher.finalize());
-    if !expected_sha256.is_empty() && actual != expected_sha256 {
+    let partial = target.with_extension(format!("partial-{}", uuid::Uuid::new_v4()));
+    let transfer = async {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|e| SpeechError::Download(e.to_string()))?;
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| SpeechError::Download(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| SpeechError::Download(e.to_string()))?;
+        let total = response.content_length().unwrap_or(0);
+        const MAX_MODEL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        if total > MAX_MODEL_BYTES {
+            return Err(SpeechError::Download("Model exceeds download limit".into()));
+        }
+        let mut file = tokio::fs::File::create(&partial).await?;
+        let mut hasher = Sha256::new();
+        let mut received: u64 = 0;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| SpeechError::Download(e.to_string()))?;
+            received += chunk.len() as u64;
+            if received > MAX_MODEL_BYTES {
+                return Err(SpeechError::Download("Model exceeds download limit".into()));
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+            on_progress(received, total);
+        }
+        file.sync_all().await?;
+        drop(file);
+        let actual = format!("{:x}", hasher.finalize());
+        if expected_sha256.is_empty() && !cfg!(debug_assertions) {
+            return Err(SpeechError::Download(
+                "Release models require a checksum".into(),
+            ));
+        }
+        if !expected_sha256.is_empty() && actual != expected_sha256 {
+            return Err(SpeechError::ChecksumMismatch {
+                name: name.to_string(),
+                expected: expected_sha256.to_string(),
+                actual,
+            });
+        }
+        tokio::fs::rename(&partial, target).await?;
+        if let Some(parent) = target.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    };
+    let result = tokio::select! {
+        result = transfer => result,
+        _ = cancelled(&active) => Err(SpeechError::Download("Download cancelled".into())),
+    };
+    if result.is_err() {
         let _ = tokio::fs::remove_file(&partial).await;
-        return Err(SpeechError::ChecksumMismatch {
-            name: name.to_string(),
-            expected: expected_sha256.to_string(),
-            actual,
-        });
     }
-    tokio::fs::rename(&partial, target).await?;
-    Ok(())
+    result
 }
 
 /// One artifact of the streaming (online) model bundle.
@@ -226,24 +295,71 @@ mod tests {
         assert_eq!(ids.len(), CATALOG.len());
     }
 
+    fn server(body: &'static [u8], delay: Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request);
+            std::thread::sleep(delay);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(body);
+        });
+        format!("http://{address}/model")
+    }
+
     #[tokio::test]
-    async fn checksum_mismatch_discards_partial_file() {
-        let dir = std::env::temp_dir().join(format!("arya-speech-test-{}", uuid::Uuid::new_v4()));
+    async fn checksum_mismatch_discards_actual_download() {
+        let dir = std::env::temp_dir().join(format!("arya-download-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        // A local file:// style server is overkill; point at a tiny real file
-        // via the data-round-trip path instead: write bytes, hash-check fails.
         let target = dir.join("model.bin");
-        let partial = target.with_extension("partial");
-        // Simulate the tail of download_verified: wrong hash must reject.
-        tokio::fs::write(&partial, b"not a model").await.unwrap();
-        let actual = {
-            let mut h = Sha256::new();
-            h.update(b"not a model");
-            format!("{:x}", h.finalize())
+        let result = download_verified(
+            &server(b"not a model", Duration::ZERO),
+            &target,
+            "deadbeef",
+            "test",
+        )
+        .await;
+        assert!(matches!(result, Err(SpeechError::ChecksumMismatch { .. })));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_download_is_cancellable_without_blocking_another_target() {
+        let dir =
+            std::env::temp_dir().join(format!("arya-cancel-download-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let slow = dir.join("slow.bin");
+        let fast = dir.join("fast.bin");
+        let slow_url = server(b"slow", Duration::from_millis(500));
+        let fast_url = server(b"fast", Duration::ZERO);
+        let fast_hash = format!("{:x}", Sha256::digest(b"fast"));
+        let slow_task = download_verified(&slow_url, &slow, "deadbeef", "slow");
+        let other_task = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                download_verified(&fast_url, &fast, &fast_hash, "fast"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            cancel_download(&slow);
         };
-        assert_ne!(actual, "deadbeef");
-        // Cleanup.
-        tokio::fs::remove_dir_all(&dir).await.unwrap();
+        let (result, ()) = tokio::join!(slow_task, other_task);
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert!(!slow.exists());
+        assert!(fast.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

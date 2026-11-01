@@ -31,7 +31,7 @@ describe("onboarding", () => {
     await user.click(screen.getByRole("button", { name: "Continue" }));
     // Permissions step reflects granted state from the mocked status.
     await waitFor(() =>
-      expect(screen.getByRole("heading", { name: /Two quick permissions/ })).toBeInTheDocument(),
+      expect(screen.getByRole("heading", { name: /Dictation permissions/ })).toBeInTheDocument(),
     );
     await user.click(screen.getByRole("button", { name: "Continue" }));
     expect(screen.getByRole("heading", { name: /Try dictation/ })).toBeInTheDocument();

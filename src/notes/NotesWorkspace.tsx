@@ -11,9 +11,11 @@ import {
   assignNoteToFolder,
   attachDroppedFile,
   attachFile,
+  cancelNotionImport,
   classifyNotesIntoFolders,
   createFolder,
   createNote,
+  createRecordingSummaryNote,
   deleteAllNotes,
   deleteNote,
   discardRecording,
@@ -26,10 +28,12 @@ import {
   listAttachments,
   listFolders,
   listNotes,
+  listRecordingResults,
   type NoteDetail,
   type NoteSummary,
   openAttachment,
   pauseRecording,
+  type RecordingResult,
   type RecoverableRecording,
   recordingStatus,
   recoverRecording,
@@ -60,9 +64,10 @@ import {
 import { BacklinksPanel } from "./BacklinksPanel";
 import { BlockEditorLazy, type MentionItem } from "./BlockEditorLazy";
 import { BrainDumpDialog } from "./BrainDumpDialog";
-import type { MentionTarget } from "./blockDocument";
+import { type MentionTarget, parseInitialContent } from "./blockDocument";
 import { NoteBanners } from "./NoteBanners";
 import "./notes-chrome.css";
+import { DocumentSaveQueue, type DocumentSaveStatus } from "./documentSaveQueue";
 import { splitFolders } from "./folders";
 import {
   AUTO_TITLE_DEBOUNCE_MS,
@@ -77,6 +82,28 @@ import {
   WAVE,
 } from "./format";
 import { NoteTree } from "./NoteRow";
+
+type NoteDraft = { detail: NoteDetail; mentions: MentionTarget[] | null };
+const noteSaves = new DocumentSaveQueue<NoteDraft>("note", async (id, draft, revision) => {
+  const savedRevision = await updateNote(
+    id,
+    {
+      title: draft.detail.title,
+      bodyMd: draft.detail.bodyMd,
+      manualNotes: draft.detail.manualNotes,
+      documentJson: draft.detail.documentJson,
+    },
+    revision,
+  );
+  if (draft.mentions) {
+    await reconcileLinks(
+      "note",
+      id,
+      draft.mentions.map((m) => ({ kind: m.kind as NodeKind, id: m.id })),
+    ).catch(() => {});
+  }
+  return savedRevision;
+});
 
 // Re-export so existing consumers (legacy imports / tests) keep working without
 // churn during the world-class refactor.
@@ -99,6 +126,8 @@ export function NotesWorkspace({
   const [openTabs, setOpenTabs] = useState<string[]>([]);
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [detail, setDetail] = useState<NoteDetail | null>(null);
+  const [corruptNote, setCorruptNote] = useState<NoteDetail | null>(null);
+  const [recordingResults, setRecordingResults] = useState<RecordingResult[]>([]);
   const [turns, setTurns] = useState<TranscriptTurn[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [recorder, setRecorder] = useState<{ state: string; elapsedMs: number }>({
@@ -149,16 +178,17 @@ export function NotesWorkspace({
     { token: number; markdown: string } | undefined
   >(undefined);
   const appendTokenRef = useRef(0);
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const [saveState, setSaveState] = useState<DocumentSaveStatus["state"]>("idle");
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [notice, setNotice] = useState<string | null>(null);
-  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [importErrors, setImportErrors] = useState<string[]>([]);
   const activeNoteRef = useRef<string | null>(null);
   activeNoteRef.current = activeNoteId;
   const savedDetailRef = useRef<NoteDetail | null>(null);
-  const editRevisionRef = useRef(0);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const mentionsRef = useRef<MentionTarget[]>([]);
+  const deletedNoteIds = useRef(new Set<string>());
   // Mirrors `detail` so the debounced auto-title callback below can read the
   // truly-current title/id when it fires, not a stale render-time closure.
   const detailRef = useRef<NoteDetail | null>(null);
@@ -242,20 +272,37 @@ export function NotesWorkspace({
   const openNote = useCallback(async (id: string) => {
     // Monotonic request token: a rapid A→B click must not let A's slower
     // response overwrite B's editor.
+    void noteSaves.flushAll();
     const req = ++openReqRef.current;
     setActiveNoteId(id);
     setSaveState("idle");
+    setCorruptNote(null);
     setOpenTabs((tabs) => (tabs.includes(id) ? tabs : [...tabs, id]));
     try {
-      const [nextDetail, nextTurns, nextAttachments] = await Promise.all([
+      await noteSaves.flush(id);
+      const [nextDetail, nextTurns, nextAttachments, nextResults] = await Promise.all([
         getNote(id),
         getNoteTurns(id),
         listAttachments(id),
+        listRecordingResults(id),
       ]);
       if (openReqRef.current !== req) return; // superseded by a newer open
       savedDetailRef.current = nextDetail;
-      setDetail(nextDetail);
+      const recovered = noteSaves.restore(id);
+      const displayDetail = recovered ? { ...nextDetail, ...recovered.value.detail } : nextDetail;
+      try {
+        parseInitialContent(displayDetail.documentJson);
+      } catch (error) {
+        setDetail(null);
+        setCorruptNote(displayDetail);
+        setError(String(error));
+        return;
+      }
+      setDetail(displayDetail);
+      setSaveState(noteSaves.get(id).state);
+      if (recovered) setError(noteSaves.get(id).error ?? "Recovered unsaved note draft.");
       setTurns(nextTurns);
+      setRecordingResults(nextResults ?? []);
       setAttachments(nextAttachments);
     } catch (e) {
       if (openReqRef.current === req) setError(String(e));
@@ -362,6 +409,8 @@ export function NotesWorkspace({
         title: "Choose your unzipped Notion export folder",
       });
       if (!picked || Array.isArray(picked)) return;
+      setImporting(true);
+      setImportErrors([]);
       setNotice("Importing from Notion…");
       const report = await importNotion(picked);
       await refreshNotes();
@@ -370,10 +419,16 @@ export function NotesWorkspace({
         ? `, ${report.linksResolved} link${report.linksResolved === 1 ? "" : "s"}`
         : "";
       const skipped = report.skipped ? ` (${report.skipped} skipped)` : "";
-      setNotice(`Imported ${pages} from Notion${links}${skipped}.`);
+      const existing = report.alreadyImported ? `, ${report.alreadyImported} already imported` : "";
+      setImportErrors(report.errors ?? []);
+      setNotice(
+        `${report.cancelled ? "Import cancelled. Saved" : "Imported"} ${pages} from Notion${links}${existing}${skipped}.`,
+      );
     } catch (e) {
       setNotice(null);
       setError(String(e));
+    } finally {
+      setImporting(false);
     }
   }, [refreshNotes]);
 
@@ -512,14 +567,17 @@ export function NotesWorkspace({
       void refreshNotes();
       if (event.payload.status === "ready") {
         setLivePreview(null);
-        // Don't clobber the note the user is actively editing; only auto-open
-        // a freshly-ready note if it isn't the current buffer.
-        if (activeNoteRef.current !== event.payload.noteId) {
-          void openNote(event.payload.noteId);
-        } else {
-          void getNoteTurns(event.payload.noteId)
-            .then(setTurns)
-            .catch(() => {});
+        const id = event.payload.noteId;
+        if (activeNoteRef.current === id) {
+          void Promise.all([getNoteTurns(id), listRecordingResults(id)])
+            .then(([nextTurns, results]) => {
+              if (activeNoteRef.current !== id) return;
+              setTurns(nextTurns);
+              setRecordingResults(results ?? []);
+              // A clean buffer can safely reload the saved canonical document.
+              if (["saved", "idle"].includes(noteSaves.get(id).state)) void openNote(id);
+            })
+            .catch((error) => setError(String(error)));
         }
       }
     });
@@ -539,7 +597,10 @@ export function NotesWorkspace({
     );
     const poll = setInterval(() => {
       void recordingStatus()
-        .then((s) => setRecorder({ state: s.state, elapsedMs: s.elapsedMs }))
+        .then((s) => {
+          setRecorder({ state: s.state, elapsedMs: s.elapsedMs });
+          if (s.warning) setError(s.warning);
+        })
         .catch(() => {});
     }, 500);
     return () => {
@@ -550,7 +611,7 @@ export function NotesWorkspace({
       void unlistenPreview.then((fn) => fn());
       void unlistenSystemWarn.then((fn) => fn());
       clearInterval(poll);
-      if (saveTimer.current) clearTimeout(saveTimer.current);
+      void noteSaves.flushAll();
     };
   }, [refreshNotes, openNote]);
 
@@ -572,62 +633,54 @@ export function NotesWorkspace({
   const closeTab = (id: string) => {
     setOpenTabs((tabs) => tabs.filter((t) => t !== id));
     if (activeNoteId === id) {
+      openReqRef.current += 1;
+      setCorruptNote(null);
       setActiveNoteId(null);
       setDetail(null);
       savedDetailRef.current = null;
       setTurns([]);
+      setRecordingResults([]);
     }
   };
+
+  useEffect(() => {
+    const unsubscribe = noteSaves.subscribe((id) => {
+      const status = noteSaves.get(id);
+      if (activeNoteRef.current === id) {
+        setSaveState(status.state);
+        if (status.error) setError(status.error);
+        if (status.state === "saved") {
+          const revision = noteSaves.revision(id);
+          setDetail((current) =>
+            current?.id === id && revision !== undefined ? { ...current, revision } : current,
+          );
+          setError(null);
+        }
+      }
+      if (status.state === "saved") void refreshNotes();
+    });
+    const flush = () => void noteSaves.flushAll();
+    window.addEventListener("pagehide", flush);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, [refreshNotes]);
 
   const editDetail = (
     fields: Partial<Pick<NoteDetail, "title" | "bodyMd" | "manualNotes" | "documentJson">>,
   ) => {
-    if (!detail) return;
-    const next = { ...detail, ...fields };
-    const revision = ++editRevisionRef.current;
+    const current = detailRef.current;
+    if (!current) return;
+    const next = { ...current, ...fields };
+    detailRef.current = next;
     setDetail(next);
-    setSaveState("saving");
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => {
-      void updateNote(next.id, {
-        title: next.title,
-        bodyMd: next.bodyMd,
-        manualNotes: next.manualNotes,
-        documentJson: next.documentJson,
-      })
-        .then(async () => {
-          if (revision === editRevisionRef.current) setSaveState("saved");
-          // Reconcile the note's mention edges only when the body changed. A
-          // link-graph failure must never roll back the saved note, so it's
-          // best-effort (matches the fault-isolated reconcile on the Rust side).
-          // The revision guard also prevents a save that lands after a delete
-          // from re-creating orphan edges (ghost "Untitled" backlinks).
-          if (fields.documentJson !== undefined && revision === editRevisionRef.current) {
-            await reconcileLinks(
-              "note",
-              next.id,
-              mentionsRef.current.map((m) => ({ kind: m.kind as NodeKind, id: m.id })),
-            ).catch(() => {});
-          }
-          if (activeNoteRef.current === next.id) {
-            savedDetailRef.current = next;
-            if (revision === editRevisionRef.current) setError(null);
-          }
-          await refreshNotes();
-        })
-        .catch((e) => {
-          const saved = savedDetailRef.current;
-          if (
-            revision === editRevisionRef.current &&
-            activeNoteRef.current === next.id &&
-            saved?.id === next.id
-          ) {
-            setDetail(saved);
-          }
-          if (revision === editRevisionRef.current) setSaveState("idle");
-          setError(String(e));
-        });
-    }, 600);
+    const mentions =
+      fields.documentJson !== undefined
+        ? [...mentionsRef.current]
+        : (noteSaves.restore(next.id)?.value.mentions ?? null);
+    noteSaves.stage(next.id, { detail: next, mentions }, next.revision);
   };
   // Mirrors `editDetail` so a callback that was frozen (via useCallback with
   // stable deps) long before this render can still reach the CURRENT
@@ -687,6 +740,9 @@ export function NotesWorkspace({
       }
     } catch (e) {
       setError(String(e));
+      void scanRecoverableRecordings()
+        .then(setRecoverables)
+        .catch(() => {});
     }
   };
 
@@ -911,6 +967,15 @@ export function NotesWorkspace({
               }}
             >
               <span style={{ flex: 1 }}>{notice}</span>
+              {importing ? (
+                <button
+                  type="button"
+                  className="btn-sm btn-ghost"
+                  onClick={() => void cancelNotionImport().catch((e) => setError(String(e)))}
+                >
+                  Cancel import
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="tab-close bare"
@@ -920,6 +985,19 @@ export function NotesWorkspace({
                 ×
               </button>
             </div>
+          ) : null}
+
+          {importErrors.length > 0 ? (
+            <details role="alert" style={{ margin: "0 8px 8px" }}>
+              <summary>
+                {importErrors.length} import issue{importErrors.length === 1 ? "" : "s"}
+              </summary>
+              <ul>
+                {[...new Set(importErrors)].map((message) => (
+                  <li key={message}>{message}</li>
+                ))}
+              </ul>
+            </details>
           ) : null}
 
           <nav aria-label="folders" className="hstack wrap" style={{ padding: "4px 8px 8px" }}>
@@ -1034,6 +1112,7 @@ export function NotesWorkspace({
                 type="button"
                 className="btn-sm btn-ghost"
                 title="Import an unzipped Notion export folder"
+                disabled={importing}
                 onClick={() => void importFromNotion()}
               >
                 Import
@@ -1093,6 +1172,36 @@ export function NotesWorkspace({
           </div>
         ) : null}
 
+        {corruptNote ? (
+          <div className="panel-body">
+            <p role="alert">{error}</p>
+            <p>
+              The original blocks remain untouched. You can copy the preserved data or recover the
+              Markdown text into a separate note.
+            </p>
+            <textarea aria-label="Preserved note data" readOnly value={corruptNote.documentJson} />
+            <button
+              type="button"
+              onClick={() => {
+                const original = corruptNote;
+                void createNote(`Recovered ${original.title}`)
+                  .then(async (copy) => {
+                    await updateNote(copy.id, {
+                      bodyMd: original.bodyMd,
+                      manualNotes: original.manualNotes,
+                      documentJson: "",
+                    });
+                    await refreshNotes();
+                    await openNote(copy.id);
+                  })
+                  .catch((e) => setError(String(e)));
+              }}
+            >
+              Recover Markdown as new note
+            </button>
+          </div>
+        ) : null}
+        {!detail && !corruptNote && error ? <p role="alert">{error}</p> : null}
         {detail ? (
           <div
             className="panel-body note-doc"
@@ -1137,9 +1246,45 @@ export function NotesWorkspace({
                 value={detail.title}
                 onChange={(e) => editDetail({ title: e.target.value })}
               />
+              {saveState === "error" && detail ? (
+                <>
+                  <button type="button" onClick={() => void noteSaves.flush(detail.id)}>
+                    Retry save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const draft = detail;
+                      void createNote(`${draft.title} (recovered)`)
+                        .then(async (created) => {
+                          await updateNote(
+                            created.id,
+                            {
+                              title: draft.title,
+                              bodyMd: draft.bodyMd,
+                              documentJson: draft.documentJson,
+                              manualNotes: draft.manualNotes,
+                            },
+                            0,
+                          );
+                          noteSaves.forget(draft.id);
+                          await refreshNotes();
+                          await openNote(created.id);
+                        })
+                        .catch((e) => setError(String(e)));
+                    }}
+                  >
+                    Save draft as new note
+                  </button>
+                </>
+              ) : null}
               {saveState !== "idle" ? (
                 <span className="note-savechip" data-state={saveState}>
-                  {saveState === "saving" ? "Saving…" : "Saved"}
+                  {saveState === "saving"
+                    ? "Saving…"
+                    : saveState === "error"
+                      ? "Unsaved draft"
+                      : "Saved"}
                 </span>
               ) : null}
               <button
@@ -1269,13 +1414,25 @@ export function NotesWorkspace({
                 initialBodyMd={detail.bodyMd}
                 mentionItems={mentionItems}
                 onChange={(documentJson, bodyMd, mentions) => {
-                  // The editor's debounce flushes on unmount; ignore a stale
-                  // flush that lands after the note switched, so the previous
-                  // note's content can never be written into the new note.
-                  if (activeNoteRef.current !== detail.id) return;
-                  mentionsRef.current = mentions;
-                  editDetail({ documentJson, bodyMd });
-                  if (detail.title === "New note") scheduleAutoTitle(detail.id, bodyMd);
+                  if (deletedNoteIds.current.has(detail.id)) return;
+                  if (activeNoteRef.current === detail.id) {
+                    mentionsRef.current = mentions;
+                    editDetail({ documentJson, bodyMd });
+                    if (detail.title === "New note") scheduleAutoTitle(detail.id, bodyMd);
+                  } else {
+                    // The old editor may flush after selection changed. Preserve its
+                    // snapshot under its own identity, never under the active note.
+                    const base = noteSaves.restore(detail.id)?.value.detail ?? detail;
+                    noteSaves.stage(
+                      detail.id,
+                      {
+                        detail: { ...base, documentJson, bodyMd },
+                        mentions,
+                      },
+                      base.revision,
+                    );
+                    void noteSaves.flush(detail.id);
+                  }
                 }}
                 onOpenNode={(kind, id) => {
                   if (kind === "note") void openNote(id);
@@ -1370,6 +1527,35 @@ export function NotesWorkspace({
               </button>
             </div>
 
+            {recordingResults.length > 0 ? (
+              <section aria-label="Recording summaries">
+                <h3>Recording summaries</h3>
+                {recordingResults.map((result) => (
+                  <details key={result.sessionId}>
+                    <summary>
+                      {result.title} · {new Date(result.createdAt).toLocaleString()}
+                    </summary>
+                    {!result.applied ? (
+                      <p>Your note was preserved. This summary is saved separately.</p>
+                    ) : null}
+                    <pre style={{ whiteSpace: "pre-wrap" }}>{result.bodyMd}</pre>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void createRecordingSummaryNote(result.sessionId)
+                          .then(async (id) => {
+                            await refreshNotes();
+                            await openNote(id);
+                          })
+                          .catch((error) => setError(String(error)));
+                      }}
+                    >
+                      {result.summaryNoteId ? "Open summary note" : "Create summary note"}
+                    </button>
+                  </details>
+                ))}
+              </section>
+            ) : null}
             {turns.length > 0 ? (
               <details style={{ marginTop: 22 }} open>
                 <summary className="section-label" style={{ cursor: "pointer", marginBottom: 14 }}>
@@ -1377,7 +1563,7 @@ export function NotesWorkspace({
                 </summary>
                 <ul aria-label="transcript turns" className="transcript">
                   {turns.map((turn) => (
-                    <li key={turn.turnIndex}>
+                    <li key={`${turn.sessionId ?? "legacy"}:${turn.turnIndex}`}>
                       <span className="ts">{formatElapsed(turn.startMs)}</span>
                       <div style={{ minWidth: 0 }}>
                         {turn.speaker ? <div className="speaker">{turn.speaker}</div> : null}
@@ -1431,18 +1617,16 @@ export function NotesWorkspace({
           const id = deleteTargetId;
           setDeleteTargetId(null);
           if (id) {
-            // Cancel any pending debounced save and invalidate in-flight ones
-            // so a save that lands after the delete can't re-create orphan
-            // link edges (ghost "Untitled" backlinks).
-            if (saveTimer.current) {
-              clearTimeout(saveTimer.current);
-              saveTimer.current = null;
-            }
-            editRevisionRef.current += 1;
-            void deleteNote(id).then(() => {
-              closeTab(id);
-              return refreshNotes();
-            });
+            void noteSaves
+              .flush(id)
+              .then(() => deleteNote(id))
+              .then(() => {
+                deletedNoteIds.current.add(id);
+                noteSaves.forget(id);
+                closeTab(id);
+                return refreshNotes();
+              })
+              .catch((e) => setError(String(e)));
           }
         }}
         onCancel={() => setDeleteTargetId(null)}
@@ -1455,20 +1639,22 @@ export function NotesWorkspace({
         confirmLabel="Delete all notes"
         onConfirm={() => {
           setClearAllOpen(false);
-          if (saveTimer.current) {
-            clearTimeout(saveTimer.current);
-            saveTimer.current = null;
-          }
-          editRevisionRef.current += 1;
-          void deleteAllNotes()
+          void noteSaves
+            .flushAll()
+            .then(() => deleteAllNotes())
             .then(() => {
               // Everything the editor and list referenced is gone — reset it,
               // and drop any active filter so the list can't show stale hits.
+              for (const note of notes) {
+                deletedNoteIds.current.add(note.id);
+                noteSaves.forget(note.id);
+              }
               setOpenTabs([]);
               setActiveNoteId(null);
               setDetail(null);
               savedDetailRef.current = null;
               setTurns([]);
+              setRecordingResults([]);
               setAttachments([]);
               setFilter("");
               setSearchResults([]);
@@ -1563,23 +1749,9 @@ export function NotesWorkspace({
                   const sorted = sortPreview;
                   setSortPreview(null);
                   if (!sorted || !detail) return;
-                  const next = { ...detail, documentJson: "", bodyMd: sorted };
-                  setDetail(next);
+                  editDetail({ documentJson: "", bodyMd: sorted });
                   setEditorEpoch((e) => e + 1);
-                  // Persist explicitly: relying on the remount side-effect alone
-                  // leaves a 600ms loss window and a stale savedDetailRef (so a
-                  // later save-failure rollback would silently discard the sort).
-                  void updateNote(detail.id, {
-                    title: next.title,
-                    bodyMd: sorted,
-                    manualNotes: next.manualNotes,
-                    documentJson: "",
-                  })
-                    .then(() => {
-                      savedDetailRef.current = next;
-                      return refreshNotes();
-                    })
-                    .catch((e) => setError(String(e)));
+                  void noteSaves.flush(detail.id);
                 }}
               >
                 Accept &amp; replace

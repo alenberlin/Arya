@@ -71,7 +71,11 @@ impl WavSink {
     /// Finalizes the header and renames partial -> final.
     pub fn finalize(self, final_path: &Path) -> Result<(), WavFileError> {
         self.writer.finalize()?;
+        std::fs::File::open(&self.partial_path)?.sync_all()?;
         std::fs::rename(&self.partial_path, final_path)?;
+        if let Some(parent) = final_path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         Ok(())
     }
 
@@ -116,7 +120,22 @@ pub fn repair_header(path: &Path) -> Result<u64, WavFileError> {
     if &data_tag != b"data" {
         return Err(WavFileError::NotCanonical);
     }
-    let data_len = len - HEADER_LEN;
+    file.seek(SeekFrom::Start(16))?;
+    let mut format = [0_u8; 20];
+    file.read_exact(&mut format)?;
+    let channels = u16::from_le_bytes([format[6], format[7]]) as u64;
+    let block_align = u16::from_le_bytes([format[16], format[17]]) as u64;
+    if u32::from_le_bytes(format[0..4].try_into().unwrap()) != 16
+        || u16::from_le_bytes([format[4], format[5]]) != 1
+        || u16::from_le_bytes([format[18], format[19]]) != 16
+        || channels == 0
+        || block_align != channels * 2
+    {
+        return Err(WavFileError::NotCanonical);
+    }
+    // A torn write can end halfway through a frame; keep complete PCM frames.
+    let data_len = (len - HEADER_LEN) / block_align * block_align;
+    let len = HEADER_LEN + data_len;
     if data_len == 0 {
         return Err(WavFileError::Empty);
     }
@@ -124,11 +143,12 @@ pub fn repair_header(path: &Path) -> Result<u64, WavFileError> {
     if len - 8 > u32::MAX as u64 {
         return Err(WavFileError::NotCanonical);
     }
+    file.set_len(len)?;
     file.seek(SeekFrom::Start(4))?;
     file.write_all(&((len - 8) as u32).to_le_bytes())?;
     file.seek(SeekFrom::Start(40))?;
     file.write_all(&(data_len as u32).to_le_bytes())?;
-    file.flush()?;
+    file.sync_all()?;
     Ok(data_len)
 }
 
@@ -215,6 +235,24 @@ mod tests {
         let _ = std::fs::remove_file(&partial);
         let _ = std::fs::remove_file(&crashed);
         let _ = std::fs::remove_file(&final_path);
+    }
+
+    #[test]
+    fn repair_discards_only_incomplete_pcm_frame() {
+        let dir =
+            std::env::temp_dir().join(format!("arya-recording-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stereo.wav");
+        let mut sink = WavSink::create(&path, 16_000, 2).unwrap();
+        sink.write_f32(&[0.1, 0.2, 0.3, 0.4]).unwrap();
+        sink.finalize(&path).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(&[1, 2, 3]);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(repair_header(&path).unwrap(), 8);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 52);
+        assert_eq!(hound::WavReader::open(&path).unwrap().len(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

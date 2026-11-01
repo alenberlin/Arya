@@ -11,18 +11,19 @@ describe("parseInitialContent", () => {
     expect(parseInitialContent("   ")).toBeUndefined();
   });
 
-  it("returns undefined defensively for non-string input", () => {
-    expect(parseInitialContent(undefined as unknown as string)).toBeUndefined();
-    expect(parseInitialContent(null as unknown as string)).toBeUndefined();
+  it("rejects non-string canonical input", () => {
+    expect(() => parseInitialContent(undefined as unknown as string)).toThrow(/original/);
+    expect(() => parseInitialContent(null as unknown as string)).toThrow(/original/);
   });
 
-  it("returns undefined for invalid JSON rather than throwing", () => {
-    expect(parseInitialContent("{not valid json")).toBeUndefined();
+  it("rejects invalid JSON instead of silently using Markdown", () => {
+    expect(() => parseInitialContent("{not valid json")).toThrow(/original/);
   });
 
-  it("returns undefined for a non-array or empty array", () => {
-    expect(parseInitialContent('{"type":"heading"}')).toBeUndefined();
-    expect(parseInitialContent("[]")).toBeUndefined();
+  it("rejects invalid block shapes but permits an empty array", () => {
+    expect(() => parseInitialContent('{"type":"heading"}')).toThrow(/original/);
+    expect(() => parseInitialContent("[null]")).toThrow(/original/);
+    expect(parseInitialContent("[]")).toEqual([{ type: "paragraph", content: [] }]);
   });
 
   it("parses a valid block-JSON array", () => {

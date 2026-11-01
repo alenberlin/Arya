@@ -18,6 +18,28 @@ use crate::vecmath::f32_to_blob;
 /// request; each batch gets the embedder's own 120s window.
 const EMBED_BATCH: usize = 48;
 
+/// Serialize expensive ingestion across all requests, without occupying a
+/// blocking worker while a job waits for its turn.
+pub async fn run_queued(app: AppHandle, pool: SqlitePool, id: String) {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let gate = GATE
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone();
+    let Ok(permit) = gate.acquire_owned().await else {
+        return;
+    };
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let _ = ingest_blocking(&app, &pool, &id);
+    })
+    .await;
+}
+
+fn active(pool: &SqlitePool, id: &str, generation: i64) -> bool {
+    tauri::async_runtime::block_on(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM kb_documents WHERE id = ?1 AND status IN ('pending', 'processing') AND ingest_generation = ?2)").bind(id).bind(generation).fetch_one(pool)).unwrap_or(false)
+}
+
 fn emit_progress(app: &AppHandle, doc_id: &str, coll_id: &str, status: &str, error: Option<&str>) {
     let _ = app.emit(
         "kb:progress",
@@ -30,18 +52,27 @@ fn emit_progress(app: &AppHandle, doc_id: &str, coll_id: &str, status: &str, err
     );
 }
 
-fn set_status(pool: &SqlitePool, document_id: &str, status: &str, error: Option<&str>) {
-    let _ = tauri::async_runtime::block_on(async {
+fn set_status(
+    pool: &SqlitePool,
+    document_id: &str,
+    status: &str,
+    error: Option<&str>,
+    generation: i64,
+) -> crate::error::AryaResult<bool> {
+    tauri::async_runtime::block_on(async {
         sqlx::query(
             "UPDATE kb_documents SET status = ?2, error = ?3, \
-             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1 AND status != 'cancelled' AND ingest_generation = ?4",
         )
         .bind(document_id)
         .bind(status)
         .bind(error)
+        .bind(generation)
         .execute(pool)
         .await
-    });
+        .map(|result| result.rows_affected() == 1)
+        .map_err(crate::error::AryaError::from_display)
+    })
 }
 
 /// Ingest one document end-to-end (blocking). Marks it `processing`, then
@@ -53,26 +84,31 @@ pub fn ingest_blocking(
     document_id: &str,
 ) -> crate::error::AryaResult<()> {
     let row = tauri::async_runtime::block_on(async {
-        sqlx::query_as::<_, (String, String, String)>(
-            "SELECT collection_id, ext, stored_path FROM kb_documents WHERE id = ?1",
+        sqlx::query_as::<_, (String, String, String, i64)>(
+            "SELECT collection_id, ext, stored_path, ingest_generation FROM kb_documents WHERE id = ?1",
         )
         .bind(document_id)
         .fetch_optional(pool)
         .await
         .map_err(crate::error::AryaError::from_display)
     })?;
-    let Some((collection_id, ext, stored_path)) = row else {
+    let Some((collection_id, ext, stored_path, generation)) = row else {
         return Err("document not found".into());
     };
 
-    set_status(pool, document_id, "processing", None);
+    if !active(pool, document_id, generation) {
+        return Err("ingestion cancelled or document removed".into());
+    }
+    if !set_status(pool, document_id, "processing", None, generation)? {
+        return Err("ingestion was cancelled or replaced".into());
+    }
     emit_progress(app, document_id, &collection_id, "processing", None);
 
     let app_data_dir = match app.path().app_data_dir() {
         Ok(dir) => dir,
         Err(e) => {
             let msg = e.to_string();
-            set_status(pool, document_id, "failed", Some(&msg));
+            set_status(pool, document_id, "failed", Some(&msg), generation)?;
             emit_progress(app, document_id, &collection_id, "failed", Some(&msg));
             return Err(crate::error::AryaError::message(msg));
         }
@@ -85,11 +121,18 @@ pub fn ingest_blocking(
         &ext,
         &stored_path,
         &app_data_dir,
+        generation,
     );
     match &result {
         Ok(()) => emit_progress(app, document_id, &collection_id, "ready", None),
         Err(e) => {
-            set_status(pool, document_id, "failed", Some(&e.to_string()));
+            set_status(
+                pool,
+                document_id,
+                "failed",
+                Some(&e.to_string()),
+                generation,
+            )?;
             emit_progress(
                 app,
                 document_id,
@@ -102,6 +145,7 @@ pub fn ingest_blocking(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ingest_inner(
     pool: &SqlitePool,
     document_id: &str,
@@ -109,17 +153,20 @@ fn ingest_inner(
     ext: &str,
     stored_path: &str,
     app_data_dir: &std::path::Path,
+    generation: i64,
 ) -> crate::error::AryaResult<()> {
     let embedder = OllamaEmbedder::new(crate::provider::ollama_url());
     if !embedder.is_available() {
         return Err("the local embedding model (Ollama) isn't running".into());
     }
 
-    let bytes = std::fs::read(stored_path).map_err(|e| format!("could not read file: {e}"))?;
-    let extracted = extract_with_ocr(ext, &bytes, app_data_dir)?;
-    // The raw bytes (often a large PDF/image) are no longer needed once the text
-    // is extracted — release them before the embedding loop holds chunks + rows.
-    drop(bytes);
+    let started = std::time::Instant::now();
+    let extracted = super::extract_worker::extract_isolated(
+        ext,
+        std::path::Path::new(stored_path),
+        app_data_dir,
+        || !active(pool, document_id, generation),
+    )?;
 
     let chunks = chunk_pages(&extracted);
     if chunks.is_empty() {
@@ -129,6 +176,12 @@ fn ingest_inner(
     let texts: Vec<String> = chunks.iter().map(|(_, t)| t.clone()).collect();
     let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
     for batch in texts.chunks(EMBED_BATCH) {
+        if !active(pool, document_id, generation) {
+            return Err("ingestion cancelled or document removed".into());
+        }
+        if started.elapsed() > std::time::Duration::from_secs(600) {
+            return Err("ingestion exceeded the 10-minute processing budget".into());
+        }
         embeddings.extend(embedder.embed(batch)?);
     }
     if embeddings.len() != chunks.len() {
@@ -149,12 +202,13 @@ fn ingest_inner(
         &model,
         extracted.extractor,
         extracted.page_count,
+        Some(generation),
     )
 }
 
 /// Recover text for a document: text formats via [`extract`], image files via
 /// [`ocr`], and text-poor PDFs (scans) fall back to OCR of their page images.
-fn extract_with_ocr(
+pub(crate) fn extract_with_ocr(
     ext: &str,
     bytes: &[u8],
     app_data_dir: &std::path::Path,
@@ -211,6 +265,7 @@ fn write_chunks(
     model: &str,
     extractor: &str,
     page_count: i64,
+    expected_generation: Option<i64>,
 ) -> crate::error::AryaResult<()> {
     let chunk_count = chunks.len() as i64;
     tauri::async_runtime::block_on(async {
@@ -218,6 +273,19 @@ fn write_chunks(
             .begin()
             .await
             .map_err(crate::error::AryaError::from_display)?;
+        let current: Option<(String, i64)> =
+            sqlx::query_as("SELECT status, ingest_generation FROM kb_documents WHERE id = ?1")
+                .bind(document_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current.as_ref().is_none_or(|(status, generation)| {
+            status == "cancelled"
+                || expected_generation.is_some_and(|expected| expected != *generation)
+        }) {
+            return Err(crate::error::AryaError::message(
+                "ingestion cancelled or document removed",
+            ));
+        }
         sqlx::query("DELETE FROM kb_chunks WHERE document_id = ?1")
             .bind(document_id)
             .execute(&mut *tx)
@@ -274,9 +342,6 @@ fn write_chunks(
             .await
             .map_err(crate::error::AryaError::from_display)
     })?;
-    // New chunks landed — drop the retrieval cache so the next query reloads
-    // (and can never serve the pre-ingest view of this collection).
-    super::retrieve::invalidate_chunk_cache(pool);
     Ok(())
 }
 
@@ -295,10 +360,7 @@ pub async fn recover_unfinished(app: AppHandle, pool: SqlitePool) {
     for id in ids {
         let app = app.clone();
         let pool = pool.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            let _ = ingest_blocking(&app, &pool, &id);
-        })
-        .await;
+        run_queued(app, pool, id).await;
     }
 }
 
@@ -364,6 +426,7 @@ mod tests {
             "nomic-embed-text",
             "text",
             1,
+            None,
         )
         .unwrap();
 
@@ -395,6 +458,56 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_generation_cannot_overwrite_retry_chunks() {
+        let pool = tauri::async_runtime::block_on(test_pool());
+        tauri::async_runtime::block_on(async {
+            sqlx::query("INSERT INTO kb_collections (id, name) VALUES ('c', 'C')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO kb_documents (id, collection_id, filename, status, ingest_generation) VALUES ('d', 'c', 'file.txt', 'processing', 2)").execute(&pool).await.unwrap();
+        });
+        let result = write_chunks(
+            &pool,
+            "d",
+            "c",
+            &[(None, "stale text".into())],
+            &[vec![1.0, 0.0]],
+            "m",
+            "text",
+            1,
+            Some(1),
+        );
+        assert!(result.is_err());
+        assert!(!set_status(&pool, "d", "failed", Some("old worker"), 1).unwrap());
+        let status: String = tauri::async_runtime::block_on(
+            sqlx::query_scalar("SELECT status FROM kb_documents WHERE id = 'd'").fetch_one(&pool),
+        )
+        .unwrap();
+        assert_eq!(
+            status, "processing",
+            "obsolete worker must not fail its replacement"
+        );
+        let count: i64 = tauri::async_runtime::block_on(
+            sqlx::query_scalar("SELECT count(*) FROM kb_chunks").fetch_one(&pool),
+        )
+        .unwrap();
+        assert_eq!(count, 0);
+        write_chunks(
+            &pool,
+            "d",
+            "c",
+            &[(None, "current text".into())],
+            &[vec![1.0, 0.0]],
+            "m",
+            "text",
+            1,
+            Some(2),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn re_ingest_replaces_prior_chunks() {
         let pool = tauri::async_runtime::block_on(test_pool());
         tauri::async_runtime::block_on(async {
@@ -420,6 +533,7 @@ mod tests {
             "m",
             "text",
             1,
+            None,
         )
         .unwrap();
         write_chunks(
@@ -431,6 +545,7 @@ mod tests {
             "m",
             "text",
             1,
+            None,
         )
         .unwrap();
         tauri::async_runtime::block_on(async {

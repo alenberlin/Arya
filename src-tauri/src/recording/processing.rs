@@ -10,7 +10,9 @@ use std::{
 
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Manager};
-use tracing::{debug, warn};
+#[cfg(debug_assertions)]
+use tracing::debug;
+use tracing::warn;
 
 use super::diarize;
 use super::generate::{FallbackGenerator, NoteGenerator, OllamaGenerator, TurnText};
@@ -43,43 +45,89 @@ fn emit(app: &AppHandle, note_id: &str, status: &str, error: Option<String>) {
     );
 }
 
-/// Runs (or re-runs) processing for a note from its saved audio. Existing
-/// transcript turns are reused when present so a generation-stage failure
-/// does not re-transcribe.
-/// Notes currently being processed, keyed by id. A finish + a manual retry (or
-/// a double-click) can spawn two detached threads for the same note; the second
-/// becomes a no-op instead of racing transcription and storing duplicate turns.
+/// Prevent finish/retry jobs for the same session from overlapping. Separate
+/// sessions on the same note retain independent artifacts and generated results.
 fn in_flight() -> &'static Mutex<HashSet<String>> {
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// Whether this process currently owns a session's processing job.
+pub(super) fn is_processing(session_id: &str) -> bool {
+    in_flight()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(session_id)
+}
+
+/// Retry unfinished sessions in recording order; each uses its own audio/turns.
 pub fn process_note(
     app: &AppHandle,
     pool: &SqlitePool,
     note_id: &str,
 ) -> crate::error::AryaResult<()> {
+    let sessions: Vec<String> = tauri::async_runtime::block_on(sqlx::query_scalar("SELECT id FROM recording_sessions WHERE note_id = ?1 AND status = 'finished' AND processing_status != 'ready' ORDER BY started_at, id").bind(note_id).fetch_all(pool))?;
+    for session_id in sessions {
+        process_session(app, pool, &session_id)?;
+    }
+    Ok(())
+}
+
+/// Process precisely the finalized recording that triggered the job.
+pub fn process_session(
+    app: &AppHandle,
+    pool: &SqlitePool,
+    session_id: &str,
+) -> crate::error::AryaResult<()> {
+    let note_id: String = tauri::async_runtime::block_on(
+        sqlx::query_scalar(
+            "SELECT note_id FROM recording_sessions WHERE id = ?1 AND status = 'finished'",
+        )
+        .bind(session_id)
+        .fetch_one(pool),
+    )?;
     {
-        let mut set = in_flight().lock().expect("in-flight lock");
-        if !set.insert(note_id.to_string()) {
-            return Ok(()); // already processing on another thread
+        let mut set = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(session_id.to_string()) {
+            return Ok(());
         }
     }
-    let result = run(app, pool, note_id);
-    in_flight().lock().expect("in-flight lock").remove(note_id);
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            in_flight()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.0);
+        }
+    }
+    let _guard = Guard(session_id.to_string());
+    let result = run(app, pool, &note_id, session_id);
     if let Err(message) = &result {
-        set_status_blocking(pool, note_id, "failed", Some(message.to_string()));
-        emit(app, note_id, "failed", Some(message.to_string()));
+        tauri::async_runtime::block_on(
+            sqlx::query("UPDATE recording_sessions SET processing_status = 'failed' WHERE id = ?1")
+                .bind(session_id)
+                .execute(pool),
+        )?;
+        set_status_blocking(pool, &note_id, "failed", Some(message.to_string()))?;
+        emit(app, &note_id, "failed", Some(message.to_string()));
     }
     result
 }
 
-fn run(app: &AppHandle, pool: &SqlitePool, note_id: &str) -> crate::error::AryaResult<()> {
-    let existing_turns = fetch_turn_texts(pool, note_id)?;
+fn run(
+    app: &AppHandle,
+    pool: &SqlitePool,
+    note_id: &str,
+    session_id: &str,
+) -> crate::error::AryaResult<()> {
+    let base = tauri::async_runtime::block_on(crate::notes::fetch_note_detail(pool, note_id))?;
+    let artifacts = session_artifacts(pool, session_id)?;
+    let digest = artifact_digest(&artifacts.files)?;
+    let existing_turns = reusable_turns(pool, session_id, &digest)?;
     let turns = if existing_turns.is_empty() {
-        set_status_blocking(pool, note_id, "transcribing", None);
+        set_status_blocking(pool, note_id, "transcribing", None)?;
         emit(app, note_id, "transcribing", None);
-        let artifacts = final_artifacts(pool, note_id)?;
         if artifacts.files.is_empty() {
             return Err(crate::error::AryaError::message(
                 "no audio artifact for note",
@@ -125,19 +173,19 @@ fn run(app: &AppHandle, pool: &SqlitePool, note_id: &str) -> crate::error::AryaR
         let mut order: Vec<usize> = (0..turns.len()).collect();
         order.sort_by_key(|i| turns[*i].start_ms);
         let turns: Vec<TurnText> = order.into_iter().map(|i| turns[i].clone()).collect();
-        store_turns(pool, note_id, &turns)?;
+        store_turns(pool, note_id, session_id, &digest, &turns)?;
         turns
     } else {
         let mut turns = existing_turns;
-        if let Err(message) = refresh_existing_speaker_labels(app, pool, note_id, &mut turns) {
+        if let Err(message) = refresh_existing_speaker_labels(app, pool, session_id, &mut turns) {
             warn!("processing: existing-turn diarization skipped: {message}");
         }
         turns
     };
 
-    set_status_blocking(pool, note_id, "generating", None);
+    set_status_blocking(pool, note_id, "generating", None)?;
     emit(app, note_id, "generating", None);
-    let manual_notes = fetch_manual_notes(pool, note_id)?;
+    let manual_notes = base.manual_notes;
     let settings = super::settings::load_generation_settings(app);
     let generated = match settings.model.as_deref() {
         Some(model) => {
@@ -146,21 +194,48 @@ fn run(app: &AppHandle, pool: &SqlitePool, note_id: &str) -> crate::error::AryaR
         None => FallbackGenerator.generate(&turns, &manual_notes),
     };
 
-    tauri::async_runtime::block_on(async {
-        sqlx::query(
-            "UPDATE notes SET title = ?2, body_md = ?3, processing_status = 'ready',
-             processing_error = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE id = ?1",
-        )
-        .bind(note_id)
-        .bind(&generated.title)
-        .bind(&generated.body_md)
-        .execute(pool)
-        .await
-        .map(|_| ())
-        .map_err(crate::error::AryaError::from_display)
-    })?;
+    tauri::async_runtime::block_on(persist_generated_result(
+        pool,
+        note_id,
+        session_id,
+        base.revision,
+        &generated,
+    ))?;
     emit(app, note_id, "ready", None);
+    Ok(())
+}
+
+/// Preserve generation even when an editor has changed the source note.
+async fn persist_generated_result(
+    pool: &SqlitePool,
+    note_id: &str,
+    session_id: &str,
+    base_revision: i64,
+    generated: &super::generate::GeneratedNote,
+) -> crate::error::AryaResult<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO recording_results (session_id, note_id, title, body_md, base_revision) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(session_id) DO UPDATE SET title = excluded.title, body_md = excluded.body_md, base_revision = excluded.base_revision")
+        .bind(session_id).bind(note_id).bind(&generated.title).bind(&generated.body_md).bind(base_revision).execute(&mut *tx).await?;
+    // Only a still-empty document can receive an automatic summary. Rich editor
+    // blocks and concurrent authoring always remain authoritative.
+    let applied = sqlx::query("UPDATE notes SET title = CASE WHEN title IN ('New note', 'New recording', '') THEN ?3 ELSE title END, body_md = ?4, document_json = '', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1 AND revision = ?2 AND trim(body_md) = '' AND trim(document_json) = ''")
+        .bind(note_id).bind(base_revision).bind(&generated.title).bind(&generated.body_md).execute(&mut *tx).await?.rows_affected() == 1;
+    sqlx::query("UPDATE recording_results SET applied = ?2 WHERE session_id = ?1")
+        .bind(session_id)
+        .bind(applied)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE recording_sessions SET processing_status = 'ready' WHERE id = ?1")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE notes SET processing_status = 'ready', processing_error = NULL WHERE id = ?1",
+    )
+    .bind(note_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -380,10 +455,10 @@ fn name_clusters(
 fn refresh_existing_speaker_labels(
     app: &AppHandle,
     pool: &SqlitePool,
-    note_id: &str,
+    session_id: &str,
     turns: &mut [TurnText],
 ) -> crate::error::AryaResult<()> {
-    let artifacts = final_artifacts(pool, note_id)?;
+    let artifacts = session_artifacts(pool, session_id)?;
     let meeting_intent = artifacts.source_mode == "microphone-and-system";
     if !meeting_intent
         && !artifacts
@@ -399,7 +474,7 @@ fn refresh_existing_speaker_labels(
 
     let samples_by_turn = samples_for_existing_turns(&artifacts.files, turns)?;
     assign_speakers(app, pool, turns, &samples_by_turn)?;
-    update_turn_speakers(pool, note_id, turns)
+    update_turn_speakers(pool, session_id, turns)
 }
 
 fn samples_for_existing_turns(
@@ -436,8 +511,13 @@ fn samples_for_existing_turns(
         .collect())
 }
 
-pub fn set_status_blocking(pool: &SqlitePool, note_id: &str, status: &str, error: Option<String>) {
-    let _ = tauri::async_runtime::block_on(async {
+pub fn set_status_blocking(
+    pool: &SqlitePool,
+    note_id: &str,
+    status: &str,
+    error: Option<String>,
+) -> crate::error::AryaResult<()> {
+    tauri::async_runtime::block_on(async {
         sqlx::query(
             "UPDATE notes SET processing_status = ?2, processing_error = ?3,
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
@@ -447,7 +527,8 @@ pub fn set_status_blocking(pool: &SqlitePool, note_id: &str, status: &str, error
         .bind(error)
         .execute(pool)
         .await
-    });
+    })?;
+    Ok(())
 }
 
 struct FinalArtifacts {
@@ -455,42 +536,80 @@ struct FinalArtifacts {
     files: Vec<(String, String, i64)>, // (source, path, offset_ms)
 }
 
+#[cfg(test)]
 fn final_artifacts(pool: &SqlitePool, note_id: &str) -> crate::error::AryaResult<FinalArtifacts> {
+    let session_id: String = tauri::async_runtime::block_on(sqlx::query_scalar("SELECT id FROM recording_sessions WHERE note_id = ?1 AND status = 'finished' ORDER BY started_at DESC, id DESC LIMIT 1").bind(note_id).fetch_one(pool))?;
+    session_artifacts(pool, &session_id)
+}
+
+fn session_artifacts(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> crate::error::AryaResult<FinalArtifacts> {
     tauri::async_runtime::block_on(async {
-        let Some((session_id, source_mode)) = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, source_mode FROM recording_sessions
-             WHERE note_id = ?1 AND status = 'finished'
-             ORDER BY started_at DESC LIMIT 1",
-        )
-        .bind(note_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(crate::error::AryaError::from_display)?
-        else {
-            return Ok(FinalArtifacts {
-                source_mode: "microphone-only".to_string(),
-                files: Vec::new(),
-            });
-        };
-        let files = sqlx::query_as::<_, (String, String, i64)>(
-            "SELECT source, path, offset_ms FROM audio_artifacts
-             WHERE session_id = ?1 AND status = 'final'
-             ORDER BY source",
+        let source_mode: String = sqlx::query_scalar(
+            "SELECT source_mode FROM recording_sessions WHERE id = ?1 AND status = 'finished'",
         )
         .bind(session_id)
-        .fetch_all(pool)
-        .await
-        .map_err(crate::error::AryaError::from_display)?;
+        .fetch_one(pool)
+        .await?;
+        let files = sqlx::query_as::<_, (String, String, i64)>("SELECT source, path, offset_ms FROM audio_artifacts WHERE session_id = ?1 AND status = 'final' ORDER BY source, id").bind(session_id).fetch_all(pool).await?;
         Ok(FinalArtifacts { source_mode, files })
     })
 }
 
-fn fetch_turn_texts(pool: &SqlitePool, note_id: &str) -> crate::error::AryaResult<Vec<TurnText>> {
+fn artifact_digest(files: &[(String, String, i64)]) -> crate::error::AryaResult<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut digest = Sha256::new();
+    // Bump this when VAD/chunking/ASR options change; pinned model replacement
+    // automatically invalidates reuse even when the WAV bytes remain equal.
+    digest.update(b"recording-asr-v1:turn-default:pad150:chunk480s:language-auto");
+    let model = models::find("whisper-base.en").ok_or("recording model is missing")?;
+    digest.update(model.sha256.as_bytes());
+    for (source, path, offset) in files {
+        digest.update(source.as_bytes());
+        digest.update(offset.to_le_bytes());
+        let mut file = std::fs::File::open(path)?;
+        digest.update(file.metadata()?.len().to_le_bytes());
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn reusable_turns(
+    pool: &SqlitePool,
+    session_id: &str,
+    digest: &str,
+) -> crate::error::AryaResult<Vec<TurnText>> {
+    let stored_digest: Option<String> = tauri::async_runtime::block_on(
+        sqlx::query_scalar("SELECT artifact_digest FROM recording_sessions WHERE id = ?1")
+            .bind(session_id)
+            .fetch_one(pool),
+    )?;
+    if stored_digest.as_deref() == Some(digest) {
+        fetch_turn_texts(pool, session_id)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn fetch_turn_texts(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> crate::error::AryaResult<Vec<TurnText>> {
     tauri::async_runtime::block_on(async {
         sqlx::query_as::<_, (i64, i64, String, Option<String>, String)>(
-            "SELECT start_ms, end_ms, source, speaker, text FROM transcript_turns WHERE note_id = ?1 ORDER BY turn_index",
+            "SELECT start_ms, end_ms, source, speaker, text FROM transcript_turns WHERE session_id = ?1 ORDER BY turn_index",
         )
-        .bind(note_id)
+        .bind(session_id)
         .fetch_all(pool)
         .await
         .map(|rows| {
@@ -511,6 +630,8 @@ fn fetch_turn_texts(pool: &SqlitePool, note_id: &str) -> crate::error::AryaResul
 fn store_turns(
     pool: &SqlitePool,
     note_id: &str,
+    session_id: &str,
+    digest: &str,
     turns: &[TurnText],
 ) -> crate::error::AryaResult<()> {
     // All-or-nothing: a crash or a mid-loop failure must not leave a *prefix*
@@ -521,10 +642,14 @@ fn store_turns(
             .begin()
             .await
             .map_err(crate::error::AryaError::from_display)?;
+        sqlx::query("DELETE FROM transcript_turns WHERE session_id = ?1")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
         for (index, turn) in turns.iter().enumerate() {
             sqlx::query(
-                "INSERT INTO transcript_turns (id, note_id, source, turn_index, start_ms, end_ms, speaker, text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO transcript_turns (id, note_id, source, turn_index, start_ms, end_ms, speaker, text, session_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(note_id)
@@ -534,10 +659,12 @@ fn store_turns(
             .bind(turn.end_ms as i64)
             .bind(&turn.speaker)
             .bind(&turn.text)
+            .bind(session_id)
             .execute(&mut *tx)
             .await
             .map_err(crate::error::AryaError::from_display)?;
         }
+        sqlx::query("UPDATE recording_sessions SET artifact_digest = ?2, processing_status = 'transcribed' WHERE id = ?1").bind(session_id).bind(digest).execute(&mut *tx).await?;
         tx.commit()
             .await
             .map_err(crate::error::AryaError::from_display)
@@ -546,7 +673,7 @@ fn store_turns(
 
 fn update_turn_speakers(
     pool: &SqlitePool,
-    note_id: &str,
+    session_id: &str,
     turns: &[TurnText],
 ) -> crate::error::AryaResult<()> {
     tauri::async_runtime::block_on(async {
@@ -557,9 +684,9 @@ fn update_turn_speakers(
         for (index, turn) in turns.iter().enumerate() {
             sqlx::query(
                 "UPDATE transcript_turns SET speaker = ?3
-                 WHERE note_id = ?1 AND turn_index = ?2",
+                 WHERE session_id = ?1 AND turn_index = ?2",
             )
-            .bind(note_id)
+            .bind(session_id)
             .bind(index as i64)
             .bind(&turn.speaker)
             .execute(&mut *tx)
@@ -572,20 +699,156 @@ fn update_turn_speakers(
     })
 }
 
-fn fetch_manual_notes(pool: &SqlitePool, note_id: &str) -> crate::error::AryaResult<String> {
-    tauri::async_runtime::block_on(async {
-        sqlx::query_scalar::<_, String>("SELECT manual_notes FROM notes WHERE id = ?1")
-            .bind(note_id)
-            .fetch_one(pool)
-            .await
-            .map_err(crate::error::AryaError::from_display)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::test_pool;
+
+    fn seed_session(pool: &SqlitePool, note_id: &str) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        tauri::async_runtime::block_on(sqlx::query("INSERT INTO recording_sessions (id,note_id,status,source_mode,sample_rate,channels,started_at,updated_at) VALUES (?1,?2,'finished','microphone',16000,1,'2026-01-01','2026-01-01')").bind(&id).bind(note_id).execute(pool)).unwrap();
+        id
+    }
+
+    #[test]
+    fn session_transcripts_are_independent_and_replacements_are_atomic() {
+        let pool = tauri::async_runtime::block_on(test_pool());
+        let note =
+            tauri::async_runtime::block_on(crate::notes::insert_note(&pool, "Meeting")).unwrap();
+        let first = seed_session(&pool, &note.id);
+        let second = seed_session(&pool, &note.id);
+        let turn = |text: &str| TurnText {
+            start_ms: 0,
+            end_ms: 1000,
+            source: "microphone".into(),
+            speaker: None,
+            text: text.into(),
+        };
+        store_turns(&pool, &note.id, &first, "one", &[turn("first recording")]).unwrap();
+        store_turns(&pool, &note.id, &second, "two", &[turn("second recording")]).unwrap();
+        assert_eq!(
+            reusable_turns(&pool, &first, "one").unwrap()[0].text,
+            "first recording"
+        );
+        assert_eq!(
+            reusable_turns(&pool, &second, "two").unwrap()[0].text,
+            "second recording"
+        );
+        assert!(reusable_turns(&pool, &second, "one").unwrap().is_empty());
+        assert!(reusable_turns(&pool, &first, "changed audio or model")
+            .unwrap()
+            .is_empty());
+
+        store_turns(&pool, &note.id, &second, "changed", &[turn("replacement")]).unwrap();
+        assert_eq!(
+            fetch_turn_texts(&pool, &first).unwrap()[0].text,
+            "first recording"
+        );
+        assert_eq!(
+            fetch_turn_texts(&pool, &second).unwrap()[0].text,
+            "replacement"
+        );
+        let digest: String = tauri::async_runtime::block_on(
+            sqlx::query_scalar("SELECT artifact_digest FROM recording_sessions WHERE id = ?1")
+                .bind(&second)
+                .fetch_one(&pool),
+        )
+        .unwrap();
+        assert_eq!(digest, "changed");
+        tauri::async_runtime::block_on(sqlx::query("CREATE TRIGGER fail_turn BEFORE INSERT ON transcript_turns WHEN NEW.text = 'fail' BEGIN SELECT RAISE(FAIL, 'injected transcript failure'); END").execute(&pool)).unwrap();
+        assert!(store_turns(
+            &pool,
+            &note.id,
+            &second,
+            "bad",
+            &[turn("prefix"), turn("fail")]
+        )
+        .is_err());
+        assert_eq!(
+            fetch_turn_texts(&pool, &second).unwrap()[0].text,
+            "replacement"
+        );
+        let digest: String = tauri::async_runtime::block_on(
+            sqlx::query_scalar("SELECT artifact_digest FROM recording_sessions WHERE id = ?1")
+                .bind(&second)
+                .fetch_one(&pool),
+        )
+        .unwrap();
+        assert_eq!(digest, "changed");
+    }
+
+    #[tokio::test]
+    async fn generation_preserves_authored_content_and_revision_conflicts() {
+        let pool = test_pool().await;
+        for authored in [false, true] {
+            let note = crate::notes::insert_note(&pool, "New recording")
+                .await
+                .unwrap();
+            let session = uuid::Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO recording_sessions (id,note_id,status,source_mode,sample_rate,channels,started_at,updated_at) VALUES (?1,?2,'finished','microphone',16000,1,'2026-01-01','2026-01-01')").bind(&session).bind(&note.id).execute(&pool).await.unwrap();
+            let revision = crate::notes::fetch_note_detail(&pool, &note.id)
+                .await
+                .unwrap()
+                .revision;
+            if authored {
+                sqlx::query("UPDATE notes SET body_md = 'User writing', document_json = '[{\"id\":\"user-block\"}]' WHERE id = ?1").bind(&note.id).execute(&pool).await.unwrap();
+            }
+            let generated = super::super::generate::GeneratedNote {
+                title: "Summary".into(),
+                body_md: "Generated summary".into(),
+            };
+            persist_generated_result(&pool, &note.id, &session, revision, &generated)
+                .await
+                .unwrap();
+            let saved = crate::notes::fetch_note_detail(&pool, &note.id)
+                .await
+                .unwrap();
+            assert_eq!(
+                saved.body_md,
+                if authored {
+                    "User writing"
+                } else {
+                    "Generated summary"
+                }
+            );
+            if authored {
+                assert!(saved.document_json.contains("user-block"));
+            }
+            let (body, applied): (String, bool) = sqlx::query_as(
+                "SELECT body_md, applied FROM recording_results WHERE session_id = ?1",
+            )
+            .bind(&session)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(body, "Generated summary");
+            assert_eq!(applied, !authored);
+        }
+    }
+
+    #[test]
+    fn artifact_digest_changes_when_audio_or_timeline_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("arya-recording-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("microphone.wav");
+        std::fs::write(&path, b"first audio").unwrap();
+        let files = vec![(
+            "microphone".to_string(),
+            path.to_string_lossy().into_owned(),
+            0,
+        )];
+        let first = artifact_digest(&files).unwrap();
+        std::fs::write(&path, b"second audio").unwrap();
+        assert_ne!(first, artifact_digest(&files).unwrap());
+        let mut shifted = files.clone();
+        shifted[0].2 = 30;
+        assert_ne!(
+            artifact_digest(&files).unwrap(),
+            artifact_digest(&shifted).unwrap()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn unknown_clusters_get_anonymous_speakers_not_me() {
@@ -674,13 +937,14 @@ mod tests {
                 text: "hi back".to_string(),
             },
         ];
-        store_turns(&pool, &note.id, &turns).unwrap();
+        let session_id = seed_session(&pool, &note.id);
+        store_turns(&pool, &note.id, &session_id, "fixture", &turns).unwrap();
 
         turns[0].speaker = Some("Speaker 1".to_string());
         turns[1].speaker = Some("Speaker 2".to_string());
-        update_turn_speakers(&pool, &note.id, &turns).unwrap();
+        update_turn_speakers(&pool, &session_id, &turns).unwrap();
 
-        let refreshed = fetch_turn_texts(&pool, &note.id).unwrap();
+        let refreshed = fetch_turn_texts(&pool, &session_id).unwrap();
 
         assert_eq!(
             refreshed

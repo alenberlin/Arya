@@ -285,8 +285,69 @@ body,
   border-radius: 3px;
 }
 
+/* Recovery detail is separate from the non-wrapping status row. Bound both
+ * text areas so diagnostics never push the recovery actions off the card. */
 .hud-error {
+  width: min(400px, calc(100vw - 32px));
+  min-width: 0;
   border-color: var(--danger);
+}
+.hud-message,
+.hud-recovery-feedback {
+  margin-top: 10px;
+  max-height: 104px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  user-select: text;
+}
+.hud-recovery-feedback {
+  max-height: 56px;
+}
+.hud-error .hud-text {
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--surface-sunken);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+.hud-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.hud-action {
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-sunken);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.hud-action:hover {
+  background: var(--border-strong);
+}
+.hud-action-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+.hud-action-primary:hover {
+  background: var(--accent-hover);
+}
+.hud-action:focus-visible,
+.hud-message:focus-visible,
+.hud-text:focus-visible,
+.hud-recovery-feedback:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 .hud-error .hud-brand {
   background: var(--danger);

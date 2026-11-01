@@ -35,7 +35,7 @@ export const kbRenameCollection = (id: string, name: string, description?: strin
 
 export const kbDeleteCollection = (id: string) => invoke<void>("kb_delete_collection", { id });
 
-export type KbDocStatus = "pending" | "processing" | "ready" | "failed";
+export type KbDocStatus = "pending" | "processing" | "ready" | "failed" | "cancelled";
 
 /** A document in a collection, with its ingestion status and extraction metadata. */
 export interface KbDocument {
@@ -99,6 +99,7 @@ export function kbAccepts(filename: string): boolean {
  * are not.
  */
 export async function kbAddDroppedDocument(collectionId: string, file: File): Promise<KbDocument> {
+  if (file.size > 64 * 1024 * 1024) throw new Error("File exceeds the 64 MiB limit");
   const bytes = await file.arrayBuffer();
   return invoke<KbDocument>("kb_add_dropped_document", bytes, {
     headers: {
@@ -115,6 +116,9 @@ export const kbAddDocuments = (collectionId: string, paths: string[]) =>
   invoke<KbDocument[]>("kb_add_documents", { collectionId, paths });
 
 export const kbDeleteDocument = (id: string) => invoke<void>("kb_delete_document", { id });
+
+/** Cancel ingestion while retaining the original document for retry. */
+export const kbCancelDocument = (id: string) => invoke<void>("kb_cancel_document", { id });
 
 export const kbReindexDocument = (id: string) => invoke<void>("kb_reindex_document", { id });
 

@@ -19,7 +19,7 @@ export const commands = {
 	searchNotes: (query: string) => typedError<NoteSummary[], AryaError>(__TAURI_INVOKE("search_notes", { query })),
 	getNote: (id: string) => typedError<NoteDetail, AryaError>(__TAURI_INVOKE("get_note", { id })),
 	getNoteTurns: (id: string) => typedError<TranscriptTurn[], AryaError>(__TAURI_INVOKE("get_note_turns", { id })),
-	updateNote: (id: string, title: string | null, bodyMd: string | null, manualNotes: string | null, documentJson: string | null) => typedError<null, AryaError>(__TAURI_INVOKE("update_note", { id, title, bodyMd, manualNotes, documentJson })),
+	updateNote: (id: string, title: string | null, bodyMd: string | null, manualNotes: string | null, documentJson: string | null, expectedRevision: number | null) => typedError<number, AryaError>(__TAURI_INVOKE("update_note", { id, title, bodyMd, manualNotes, documentJson, expectedRevision })),
 	/**  Deletes a note and its recordings/attachments from disk (rows cascade). */
 	deleteNote: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("delete_note", { id })),
 	/**
@@ -72,6 +72,11 @@ export const commands = {
 	/**  Import an unzipped Notion export folder chosen by the user. */
 	importNotion: (dirPath: string) => typedError<ImportReport, AryaError>(__TAURI_INVOKE("import_notion", { dirPath })),
 	/**
+	 *  Request cancellation at the next page boundary; committed pages remain valid
+	 *  and a later import resumes through stable source identity without duplicates.
+	 */
+	cancelNotionImport: () => __TAURI_INVOKE<void>("cancel_notion_import"),
+	/**
 	 *  Create (or idempotently return) a **user-initiated** edge between two nodes.
 	 *  Origin is always `user` and the weight is the default here; semantic and
 	 *  agent edges (other origins, weighted) are created server-side via
@@ -107,13 +112,14 @@ export const commands = {
 	resumeRecording: () => typedError<null, AryaError>(__TAURI_INVOKE("resume_recording")),
 	/**  Stops recording, finalizes the WAV, and kicks off processing. */
 	finishRecording: () => typedError<string, AryaError>(__TAURI_INVOKE("finish_recording")),
+	/**  List every saved summary for this note's recording sessions. */
+	listRecordingResults: (noteId: string) => typedError<RecordingResult[], AryaError>(__TAURI_INVOKE("list_recording_results", { noteId })),
+	/**  Materialize a preserved summary as its own note without replacing authored blocks. */
+	createRecordingSummaryNote: (sessionId: string) => typedError<string, AryaError>(__TAURI_INVOKE("create_recording_summary_note", { sessionId })),
 	recordingStatus: () => __TAURI_INVOKE<RecorderStatus>("recording_status"),
 	/**  Re-runs processing for a failed note from its saved artifacts. */
 	retryProcessing: (noteId: string) => typedError<null, AryaError>(__TAURI_INVOKE("retry_processing", { noteId })),
-	/**
-	 *  Sessions that were live when the app died, with recoverable bytes on disk.
-	 *  Disk wins: a session only counts when its partial file has audio data.
-	 */
+	/**  Unfinished sessions with audio bytes in any partial or finalized source. */
 	scanRecoverableRecordings: () => typedError<RecoverableRecording[], AryaError>(__TAURI_INVOKE("scan_recoverable_recordings")),
 	/**  Repairs the partial WAV, promotes it to final, and processes the note. */
 	recoverRecording: (sessionId: string) => typedError<string, AryaError>(__TAURI_INVOKE("recover_recording", { sessionId })),
@@ -177,6 +183,8 @@ export const commands = {
 	/**  Copy each file picked in the OS dialog into the collection and ingest it. */
 	kbAddDocuments: (collectionId: string, paths: string[]) => typedError<KbDocument[], AryaError>(__TAURI_INVOKE("kb_add_documents", { collectionId, paths })),
 	kbDeleteDocument: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("kb_delete_document", { id })),
+	/**  Cancel pending/running ingestion. The original staged file is retained for retry. */
+	kbCancelDocument: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("kb_cancel_document", { id })),
 	/**  Re-run extraction + embedding for one document (e.g. after starting Ollama). */
 	kbReindexDocument: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("kb_reindex_document", { id })),
 	/**
@@ -200,7 +208,7 @@ export const commands = {
 	createMindmap: (title: string) => typedError<Mindmap, AryaError>(__TAURI_INVOKE("create_mindmap", { title })),
 	listMindmaps: () => typedError<MindmapSummary[], AryaError>(__TAURI_INVOKE("list_mindmaps")),
 	getMindmap: (id: string) => typedError<Mindmap, AryaError>(__TAURI_INVOKE("get_mindmap", { id })),
-	updateMindmap: (id: string, title: string | null, docJson: string | null) => typedError<null, AryaError>(__TAURI_INVOKE("update_mindmap", { id, title, docJson })),
+	updateMindmap: (id: string, title: string | null, docJson: string | null, expectedRevision: number | null) => typedError<number, AryaError>(__TAURI_INVOKE("update_mindmap", { id, title, docJson, expectedRevision })),
 	deleteMindmap: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("delete_mindmap", { id })),
 	/**  Which providers have a key stored (booleans only). */
 	keysStatus: () => __TAURI_INVOKE<KeysStatus>("keys_status"),
@@ -226,9 +234,11 @@ export const commands = {
 	 *  model returns immediately with a `done` event.
 	 */
 	downloadSpeechModel: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("download_speech_model", { id })),
+	/**  Cancels an in-flight model download; a cancelled partial is never installed. */
+	cancelSpeechDownload: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("cancel_speech_download", { id })),
 	/**  Delete a downloaded model to reclaim disk. Idempotent. */
 	deleteSpeechModel: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("delete_speech_model", { id })),
-	getDictationSettings: () => __TAURI_INVOKE<DictationSettings>("get_dictation_settings"),
+	getDictationSettings: () => __TAURI_INVOKE<DictationSettings_Serialize>("get_dictation_settings"),
 	/**
 	 *  Lists the models installed in the user's Ollama, so settings can offer a
 	 *  translation-model picker. Best-effort: an empty list if Ollama isn't up.
@@ -239,10 +249,12 @@ export const commands = {
 	 *  state (the user just hasn't installed it yet), reported as `reachable:false`.
 	 */
 	ollamaStatus: () => typedError<OllamaStatus, AryaError>(__TAURI_INVOKE("ollama_status")),
-	setDictationSettings: (settings: DictationSettings) => typedError<null, AryaError>(__TAURI_INVOKE("set_dictation_settings", { settings })),
+	setDictationSettings: (settings: DictationSettings_Deserialize, replaceCorrupt: boolean | null) => typedError<null, AryaError>(__TAURI_INVOKE("set_dictation_settings", { settings, replaceCorrupt })),
 	dictationStatus: () => __TAURI_INVOKE<DictationStatus>("dictation_status"),
 	openAccessibilitySettings: () => __TAURI_INVOKE<void>("open_accessibility_settings"),
-	listDictationHistory: () => typedError<HistoryItem[], AryaError>(__TAURI_INVOKE("list_dictation_history")),
+	/**  Opens macOS Input Monitoring settings for the modifier-key trigger. */
+	openInputMonitoringSettings: () => typedError<null, AryaError>(__TAURI_INVOKE("open_input_monitoring_settings")),
+	listDictationHistory: (limit: number | null, offset: number | null) => typedError<HistoryPage, AryaError>(__TAURI_INVOKE("list_dictation_history", { limit, offset })),
 	/**
 	 *  Translate a saved dictation into `target_lang` and store it alongside the
 	 *  original (non-destructive; one row per language). Uses the same local/cloud
@@ -278,6 +290,10 @@ export const commands = {
 	 *  transcribing or pasting, and resets the right-Shift gesture state machine.
 	 */
 	dictationCancel: () => __TAURI_INVOKE<void>("dictation_cancel"),
+	/**  Dismisses the recovery HUD after the user has inspected or copied its text. */
+	dictationDismiss: () => __TAURI_INVOKE<void>("dictation_dismiss"),
+	/**  Correlates an editor acknowledgement with its pending native dictation attempt. */
+	ackDictationDelivery: (attemptId: string, outcome: string, message: string | null) => __TAURI_INVOKE<void>("ack_dictation_delivery", { attemptId, outcome, message }),
 	/**
 	 *  Sets a one-off polish level for the current dictation (the pill's polish
 	 *  chip). Not persisted; consumed by the next transcription.
@@ -369,7 +385,9 @@ export type Collection = {
 	readyCount: number,
 };
 
-export type DictationSettings = {
+export type DictationSettings = DictationSettings_Serialize | DictationSettings_Deserialize;
+
+export type DictationSettings_Deserialize = {
 	/**  Hotkey in tauri-plugin-global-shortcut syntax, e.g. "ctrl+alt+d". */
 	shortcut?: string,
 	mode?: ActivationMode,
@@ -411,8 +429,74 @@ export type DictationSettings = {
 	lowPower?: boolean,
 };
 
+export type DictationSettings_Serialize = {
+	/**  Hotkey in tauri-plugin-global-shortcut syntax, e.g. "ctrl+alt+d". */
+	shortcut: string,
+	/**  A recoverable startup configuration error; never written into the settings file. */
+	loadWarning?: string | null,
+	mode: ActivationMode,
+	style: DictationStyle,
+	/**  How much cleanup to apply (verbatim / mechanical / local-LLM). */
+	polish: Polish,
+	/**  Interpersonal register for the Polished rewrite (F6); ignored by Raw/Clean. */
+	tone: PolishedTone,
+	/**  ISO 639-1 hint for ASR; None lets the model detect. */
+	language: string | null,
+	/**  Input device name; None uses the system default. */
+	microphone: string | null,
+	/**  Speech model id from the catalog. */
+	speechModel: string,
+	/**
+	 *  Use the streaming (online) ASR engine to drive the pill's live preview
+	 *  instead of re-transcribing with whisper. Opt-in; downloads a streaming
+	 *  model on first use. The final inserted text still comes from whisper.
+	 */
+	streaming: boolean,
+	/**  Ollama model for cleanup; None means mechanical rules only. */
+	cleanupModel: string | null,
+	ollamaUrl: string,
+	/**  Target language for translation (e.g. "German"). None = off. */
+	translate: string | null,
+	/**  Which engine performs translation. */
+	translateProvider: TranslateProvider,
+	/**
+	 *  Ollama model used for local translation; None falls back to the cleanup
+	 *  model or a built-in default.
+	 */
+	translateModel: string | null,
+	/**
+	 *  "Low-power mode" toggle: prefer CPU inference over Metal/GPU, skip
+	 *  background KB reindexing, and shorten the speech engine idle-eviction
+	 *  window. Defaults to `false`. Overridden by the `ARYA_LOW_POWER=1` env
+	 *  var (handy for headless / scripted runs on a laptop on battery).
+	 */
+	lowPower: boolean,
+};
+
 export type DictationStatus = {
 	accessibilityTrusted: boolean,
+	inputMonitoringGranted: boolean,
+	/**
+	 *  `"authorized"`, `"denied"` or `"not-determined"`.
+	 * 
+	 *  The three-state vocabulary is what lets the panel distinguish "you have
+	 *  not been asked yet" from "you refused" instead of collapsing both into
+	 *  a single false and sending the user to System Settings again.
+	 */
+	inputMonitoringState: string,
+	/**
+	 *  Whether macOS considers this build's code signature valid and trusted.
+	 * 
+	 *  A build signed with an untrusted certificate can never hold a privacy
+	 *  grant, so the panel says exactly that rather than repeating a request
+	 *  the user has already satisfied.
+	 */
+	signatureTrusted: boolean,
+	/**
+	 *  Runtime truth about the Right-Shift trigger: was the event tap created,
+	 *  and has it ever delivered a transition.
+	 */
+	trigger: TapHealth,
 	recording: boolean,
 	inputDevices: string[],
 };
@@ -491,6 +575,18 @@ export type HistoryItem = {
 	durationMs: number,
 	asrMs: number,
 	createdAt: string,
+	deliveryStatus: string,
+	/**  The precise delivery verdict, e.g. "inserted" or "anchor_mismatch". */
+	deliveryVerdict: string | null,
+	/**  Which mechanism delivered the text, when one did. */
+	deliveryMechanism: string | null,
+	error: string | null,
+};
+
+/**  Committed history stays accessible even when an individual recovery file is damaged. */
+export type HistoryPage = {
+	items: HistoryItem[],
+	recoveryWarning: string | null,
 };
 
 /**  What an import did — surfaced to the user afterward. */
@@ -498,6 +594,9 @@ export type ImportReport = {
 	pagesCreated: number,
 	linksResolved: number,
 	skipped: number,
+	alreadyImported: number,
+	cancelled: boolean,
+	errors: string[],
 };
 
 /**
@@ -605,6 +704,7 @@ export type McpServerRow = {
 
 /**  A full mind map, including its canvas document. */
 export type Mindmap = {
+	revision: number,
 	id: string,
 	title: string,
 	docJson: string,
@@ -628,6 +728,7 @@ export type Note = {
 
 /**  Full note payload for the editor. */
 export type NoteDetail = {
+	revision: number,
 	id: string,
 	title: string,
 	bodyMd: string,
@@ -708,11 +809,22 @@ export type RagStatus = {
 export type RecorderState = "idle" | "recording" | "paused";
 
 export type RecorderStatus = {
+	warning: string | null,
 	state: RecorderState,
 	elapsedMs: number,
 	level: number | null,
 	sessionId: string | null,
 	noteId: string | null,
+};
+
+/**  Durable generated content retained separately from an actively edited note. */
+export type RecordingResult = {
+	sessionId: string,
+	title: string,
+	bodyMd: string,
+	applied: boolean,
+	summaryNoteId: string | null,
+	createdAt: string,
 };
 
 export type RecoverableRecording = {
@@ -768,6 +880,33 @@ export type SpeechModelStatus = {
 	downloaded: boolean,
 };
 
+/**
+ *  Runtime truth about the Right-Shift trigger.
+ * 
+ *  macOS's permission APIs say whether a *grant* exists; this says whether the
+ *  trigger actually works — whether the event tap was created, and whether it
+ *  has delivered a Right-Shift transition. Without it, "the hotkey does
+ *  nothing" and "the permission is denied" look identical from the outside,
+ *  which is how a dead trigger gets mistaken for a misconfigured one.
+ */
+export type TapHealth = {
+	/**  A `CGEventTap` was created successfully. */
+	tapCreated: boolean,
+	/**  How many Right-Shift transitions the tap has delivered since launch. */
+	eventsSeen: number,
+	/**
+	 *  How many keyboard events of any kind the tap has delivered since launch.
+	 * 
+	 *  Non-zero means the tap is genuinely receiving events from macOS, so a
+	 *  zero `events_seen` alongside a non-zero `keys_seen` means "the trigger
+	 *  is alive, the user has not pressed Right Shift yet" rather than
+	 *  "the trigger is dead".
+	 */
+	keysSeen: number,
+	/**  How long ago the last transition was seen, in milliseconds. */
+	lastEventAgeMs: number | null,
+};
+
 /**  One literal search hit. `snippet` is a leading slice of the matched content. */
 export type TextHit = {
 	sourceKind: string,
@@ -778,6 +917,7 @@ export type TextHit = {
 };
 
 export type TranscriptTurn = {
+	sessionId: string | null,
 	turnIndex: number,
 	source: string,
 	startMs: number,

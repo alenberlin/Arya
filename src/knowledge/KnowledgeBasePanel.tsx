@@ -164,9 +164,9 @@ export function KnowledgeBasePanel() {
           />
           <span className="muted">
             {embedderAvailable == null
-              ? "checking on-device model…"
+              ? "checking configured model…"
               : embedderAvailable
-                ? "On-device · private"
+                ? "Configured Ollama endpoint"
                 : "Start Ollama to ingest & search"}
           </span>
         </div>

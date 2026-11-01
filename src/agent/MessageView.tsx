@@ -25,7 +25,12 @@ export const MessageView = memo(function MessageView({
   branchable,
   onBranch,
 }: MessageViewProps) {
-  const content = useMemo<{ text?: string; reasoning?: string | null; tools?: ToolInfo[] }>(() => {
+  const content = useMemo<{
+    text?: string;
+    reasoning?: string | null;
+    tools?: ToolInfo[];
+    finishReason?: string;
+  }>(() => {
     try {
       return JSON.parse(message.contentJson);
     } catch {
@@ -47,6 +52,15 @@ export const MessageView = memo(function MessageView({
         <AgentIcon />
       </div>
       <div style={{ flex: 1, minWidth: 0 }}>
+        {content.finishReason && content.finishReason !== "stop" ? (
+          <div className="muted" role="status">
+            {content.finishReason === "aborted"
+              ? "Cancelled"
+              : content.finishReason === "interrupted"
+                ? "Recovered after interruption"
+                : `Incomplete: ${content.finishReason}`}
+          </div>
+        ) : null}
         {content.reasoning ? (
           <details className="reason">
             <summary>Reasoning</summary>

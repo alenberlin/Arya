@@ -13,6 +13,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sqlx::SqlitePool;
+#[cfg(debug_assertions)]
 use tracing::debug;
 
 use crate::speech::models::ModelSpec;

@@ -11,17 +11,19 @@ function PrivacyTiers() {
         <div style={{ flex: 1 }}>
           <div style={{ fontSize: 13.5, fontWeight: 500 }}>Local models</div>
           <div className="muted" style={{ fontSize: 12 }}>
-            Run on your Mac via Ollama. Nothing leaves the device.
+            Use your configured Ollama endpoint. The default is this Mac; a remote endpoint receives
+            prompts and context.
           </div>
         </div>
-        <span className="badge badge-success">On-device</span>
+        <span className="badge">Configured endpoint</span>
       </div>
       <div className="tier-row">
         <span className="tier-dot" style={{ background: "var(--success)" }} />
         <div style={{ flex: 1 }}>
           <div style={{ fontSize: 13.5, fontWeight: 500 }}>Whisper · speech</div>
           <div className="muted" style={{ fontSize: 12 }}>
-            Transcription &amp; dictation, fully offline.
+            Speech recognition runs on this Mac after model download. Cleanup and translation follow
+            their selected provider.
           </div>
         </div>
         <span className="badge badge-success">On-device</span>
@@ -31,7 +33,8 @@ function PrivacyTiers() {
         <div style={{ flex: 1 }}>
           <div style={{ fontSize: 13.5, fontWeight: 500 }}>Cloud models</div>
           <div className="muted" style={{ fontSize: 12 }}>
-            Optional. Uses your own API key, sent directly to the provider you choose.
+            Optional. Sends prompts and selected context directly to your chosen provider,
+            authenticated with your own key.
           </div>
         </div>
         <span className="badge badge-warning">Cloud</span>
@@ -53,8 +56,8 @@ export function AccountPanel() {
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: 17, fontWeight: 600 }}>Local-first</div>
             <div className="muted" style={{ fontSize: 13 }}>
-              Everything runs on your Mac — no account needed. Cloud models are optional and use
-              your own key.
+              Your workspace is stored on this Mac. Model requests follow your configured endpoint
+              or selected cloud provider.
             </div>
           </div>
         </div>

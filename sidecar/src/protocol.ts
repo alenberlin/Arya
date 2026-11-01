@@ -39,6 +39,7 @@ export interface RpcResponse {
 export type ApprovalDecision = "once" | "session" | "deny";
 
 export type AgentEvent =
+  | { kind: "command-process"; pid: number; active: boolean }
   | { kind: "turn-started" }
   | { kind: "text-delta"; delta: string }
   | { kind: "reasoning-delta"; delta: string }
@@ -56,6 +57,7 @@ export type AgentEvent =
       inputTokens: number;
       outputTokens: number;
       finishReason: string;
+      externalActionsMayContinue?: boolean;
     }
   | { kind: "steered"; text: string }
   | { kind: "error"; message: string };

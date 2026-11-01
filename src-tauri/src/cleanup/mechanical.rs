@@ -10,6 +10,7 @@ impl TextCleaner for MechanicalCleaner {
     fn clean(&self, request: &CleanupRequest) -> String {
         let mut text = strip_fillers(&request.raw);
         text = apply_dictionary(&text, &request.dictionary);
+        text = apply_proper_nouns(&text, request.surroundings.as_deref());
         text = collapse_whitespace(&text);
         match request.style {
             DictationStyle::CasualLowercase => {
@@ -80,6 +81,97 @@ fn apply_dictionary(text: &str, entries: &[DictionaryEntry]) -> String {
 fn split_trailing_punct(word: &str) -> (&str, &str) {
     let trimmed = word.trim_end_matches(|c: char| !c.is_alphanumeric());
     (trimmed, &word[trimmed.len()..])
+}
+
+/// Words that are capitalised for grammatical reasons, never as names.
+const COMMON_CAPITALISED: &[&str] = &[
+    "a", "an", "the", "and", "but", "or", "so", "if", "then", "when", "while", "because", "i",
+    "we", "you", "he", "she", "it", "they", "my", "our", "your", "his", "her", "its", "their",
+    "this", "that", "these", "those", "there", "here", "what", "which", "who", "how", "why", "yes",
+    "no", "ok", "okay", "hi", "hello", "hey", "thanks", "thank", "please", "sorry", "also", "just",
+    "very", "well", "now",
+];
+
+fn bump(entries: &mut Vec<(String, usize)>, word: &str) {
+    match entries
+        .iter_mut()
+        .find(|(seen, _)| seen.eq_ignore_ascii_case(word))
+    {
+        Some(entry) => entry.1 += 1,
+        None => entries.push((word.to_string(), 1)),
+    }
+}
+
+/// The speaker's own proper nouns, read from the text around the caret.
+///
+/// A capitalised word counts as a name when it appears capitalised more than
+/// once, or when it is capitalised somewhere other than the start of a
+/// sentence — mid-sentence capitals are how people actually write names.
+/// Function words are excluded, so "The" is never mistaken for a name.
+fn proper_nouns(surroundings: &str) -> Vec<String> {
+    let mut total: Vec<(String, usize)> = Vec::new();
+    let mut mid_sentence: Vec<String> = Vec::new();
+    let mut previous: Option<char> = None;
+    for word in surroundings.split_whitespace() {
+        let core = word.trim_matches(|c: char| !c.is_alphanumeric());
+        if core.is_empty() {
+            continue;
+        }
+        if core.chars().next().is_some_and(char::is_uppercase) {
+            let sentence_start = previous.is_none_or(|c| matches!(c, '.' | '!' | '?' | ':' | '\n'));
+            bump(&mut total, core);
+            if !sentence_start
+                && !mid_sentence
+                    .iter()
+                    .any(|seen| seen.eq_ignore_ascii_case(core))
+            {
+                mid_sentence.push(core.to_string());
+            }
+        }
+        previous = word.chars().last();
+    }
+    total
+        .into_iter()
+        .filter(|(word, count)| {
+            *count >= 2
+                || mid_sentence
+                    .iter()
+                    .any(|seen| seen.eq_ignore_ascii_case(word))
+        })
+        .filter(|(word, _)| {
+            let lower = word.to_lowercase();
+            word.chars().count() >= 3 && !COMMON_CAPITALISED.contains(&lower.as_str())
+        })
+        .map(|(word, _)| word)
+        .collect()
+}
+
+/// Re-spells the speaker's own names and technical terms the way the
+/// surrounding text already spells them.
+fn apply_proper_nouns(text: &str, surroundings: Option<&str>) -> String {
+    let Some(surroundings) = surroundings else {
+        return text.to_string();
+    };
+    let nouns = proper_nouns(surroundings);
+    if nouns.is_empty() {
+        return text.to_string();
+    }
+    let mut result = text.to_string();
+    for noun in nouns {
+        result = result
+            .split(' ')
+            .map(|word| {
+                let (core, trailing) = split_trailing_punct(word);
+                if core.eq_ignore_ascii_case(&noun) && core != noun {
+                    format!("{}{}", noun, trailing)
+                } else {
+                    word.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    result
 }
 
 fn collapse_whitespace(text: &str) -> String {
@@ -185,6 +277,7 @@ mod tests {
             tone: PolishedTone::Neutral,
             context: TargetContext::Generic,
             dictionary: vec![],
+            surroundings: None,
         }
     }
 
@@ -226,6 +319,7 @@ mod tests {
                 pattern: "k8s".into(),
                 replacement: "Kubernetes".into(),
             }],
+            surroundings: None,
         };
         let out = MechanicalCleaner.clean(&req);
         assert_eq!(out, "Ping arya about the Kubernetes cluster.");
@@ -248,6 +342,7 @@ mod tests {
                 pattern: "arya".into(),
                 replacement: "Arya".into(),
             }],
+            surroundings: None,
         };
         // Filler kept, no capitalization, no terminal period; only the
         // dictionary replacement and whitespace collapse apply.
@@ -259,6 +354,62 @@ mod tests {
         assert_eq!(
             MechanicalCleaner.clean(&request("", DictationStyle::Standard)),
             ""
+        );
+    }
+
+    #[test]
+    fn surrounding_text_supplies_the_speakers_own_spelling() {
+        let mut req = request(
+            "deploy the kubernetes cluster today",
+            DictationStyle::Standard,
+        );
+        req.surroundings = Some("The Kubernetes cluster is ready.".into());
+        assert_eq!(
+            MechanicalCleaner.clean(&req),
+            "Deploy the Kubernetes cluster today."
+        );
+    }
+
+    #[test]
+    fn proper_nouns_ignore_common_capitalised_words() {
+        // "The" is capitalised for grammatical reasons, never as a name.
+        let nouns = proper_nouns("The meeting is with Sarah. The plan is ready.");
+        assert!(!nouns.iter().any(|noun| noun == "The"));
+        assert!(nouns.iter().any(|noun| noun == "Sarah"));
+    }
+
+    #[test]
+    fn a_name_used_twice_is_strong_enough_to_bias() {
+        let nouns = proper_nouns("Arya wrote it. Arya reviewed it.");
+        assert!(nouns.iter().any(|noun| noun == "Arya"));
+    }
+
+    #[test]
+    fn a_name_written_mid_sentence_is_used() {
+        let nouns = proper_nouns("The Kubernetes cluster is ready.");
+        assert!(nouns.iter().any(|noun| noun == "Kubernetes"));
+    }
+
+    #[test]
+    fn biasing_keeps_the_canonical_spelling_and_its_punctuation() {
+        let mut req = request(
+            "ping gitHub about the deploy, please",
+            DictationStyle::Standard,
+        );
+        req.surroundings = Some("We use GitHub for reviews.".into());
+        assert_eq!(
+            MechanicalCleaner.clean(&req),
+            "Ping GitHub about the deploy, please."
+        );
+    }
+
+    #[test]
+    fn no_surroundings_leaves_the_transcript_untouched() {
+        let mut req = request("deploy the kubernetes cluster", DictationStyle::Standard);
+        req.surroundings = None;
+        assert_eq!(
+            MechanicalCleaner.clean(&req),
+            "Deploy the kubernetes cluster."
         );
     }
 }

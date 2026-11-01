@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { KnowledgeBasePanel } from "../knowledge/KnowledgeBasePanel";
@@ -94,7 +94,9 @@ describe("documents panel collapse", () => {
     await userEvent.click(toggle);
     expect(docsPanel()).toHaveClass("collapsed");
 
-    window.dispatchEvent(fileDrop([new File(["%PDF-1.7"], "paper.pdf")]));
+    await act(async () => {
+      window.dispatchEvent(fileDrop([new File(["%PDF-1.7"], "paper.pdf")]));
+    });
 
     await waitFor(() => expect(docsPanel()).not.toHaveClass("collapsed"));
   });

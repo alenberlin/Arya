@@ -1,19 +1,25 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentPanel } from "../agent/AgentPanel";
-import type { AgentSession } from "../lib/agent";
+import type { AgentEvent, AgentSession } from "../lib/agent";
 
 const backend: {
   sessions: AgentSession[];
   sent: string[];
+  failRead: boolean;
+  event?: (event: { payload: { sessionId: string; event: AgentEvent } }) => void;
 } = {
   sessions: [],
   sent: [],
+  failRead: false,
 };
 
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async () => () => {}),
+  listen: vi.fn(async (_name, callback) => {
+    backend.event = callback;
+    return () => {};
+  }),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -36,6 +42,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         return session;
       }
       case "agent_get_messages":
+        if (backend.failRead) throw new Error("synthetic storage failure");
         return [];
       case "agent_send":
         backend.sent.push(String(args?.text));
@@ -50,6 +57,7 @@ describe("AgentPanel", () => {
   beforeEach(() => {
     backend.sessions = [];
     backend.sent = [];
+    backend.failRead = false;
   });
 
   it("shows local privacy copy only for local models", async () => {
@@ -61,7 +69,7 @@ describe("AgentPanel", () => {
 
     expect(await screen.findByText(/Running locally/)).toBeInTheDocument();
     expect(screen.queryByText(/Cloud model/)).not.toBeInTheDocument();
-    expect(document.body.textContent?.match(/On-device · free · private/g)).toHaveLength(1);
+    expect(document.body.textContent?.match(/Ollama · configured endpoint/g)).toHaveLength(1);
   });
 
   it("switches the footer to cloud privacy copy for cloud models", async () => {
@@ -113,5 +121,34 @@ describe("AgentPanel", () => {
     await user.type(composer, "ship it");
     await user.keyboard("{Control>}{Enter}{/Control}");
     await waitFor(() => expect(backend.sent).toEqual(["ship it"]));
+  });
+  it("retains the response and offers retry when completion cannot be saved", async () => {
+    const user = userEvent.setup();
+    render(<AgentPanel />);
+    await screen.findByLabelText("agent model");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    backend.failRead = true;
+    act(() =>
+      backend.event?.({
+        payload: {
+          sessionId: "session-1",
+          event: {
+            kind: "persistence-failed",
+            message: "Output was not saved",
+            text: "recoverable response",
+            finished: true,
+          },
+        },
+      }),
+    );
+    expect(screen.getByText("recoverable response")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry saving" }));
+    expect(await screen.findByText("Error: synthetic storage failure")).toBeInTheDocument();
+    expect(screen.getByText("recoverable response")).toBeInTheDocument();
+    backend.failRead = false;
+    await user.click(screen.getByRole("button", { name: "Retry saving" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Retry saving" })).not.toBeInTheDocument(),
+    );
   });
 });

@@ -90,7 +90,8 @@ export function Onboarding({ onFinish }: { onFinish: () => void }) {
                 only on your Mac.
               </li>
               <li>
-                <strong>Local.</strong> Speech-to-text and dictation run on-device, even offline.
+                <strong>Local.</strong> Speech recognition runs on this Mac after model download.
+                Cleanup, translation and chat use the configured endpoint or cloud provider.
               </li>
               <li>
                 <strong>Cloud (optional).</strong> You can use cloud models with your own key — sent
@@ -110,17 +111,18 @@ export function Onboarding({ onFinish }: { onFinish: () => void }) {
 
         {step === "permissions" ? (
           <>
-            <h1>Two quick permissions</h1>
+            <h1>Dictation permissions</h1>
             <p className="lead">
               Arya needs these to hear you and to type for you. Grant them when macOS asks.
             </p>
             <ul className="onboarding-list">
               <li>
-                <span className={micDevices.length > 0 ? "ob-check on" : "ob-check"}>
-                  {micDevices.length > 0 ? "✓" : "○"}
-                </span>
+                <span className="ob-check">○</span>
                 <span>
-                  <strong>Microphone</strong> — for dictation and meeting notes.
+                  <strong>Microphone</strong> — macOS requests access when recording begins.
+                  {micDevices.length === 0
+                    ? " No input device detected."
+                    : " An input device is available; this does not confirm permission."}
                 </span>
               </li>
               <li>
@@ -128,7 +130,8 @@ export function Onboarding({ onFinish }: { onFinish: () => void }) {
                   {accessibility ? "✓" : "○"}
                 </span>
                 <span>
-                  <strong>Accessibility</strong> — so dictation can paste into any app.{" "}
+                  <strong>Accessibility</strong> — so dictation can paste into compatible text
+                  fields.{" "}
                   {!accessibility ? (
                     <button
                       type="button"
@@ -138,6 +141,13 @@ export function Onboarding({ onFinish }: { onFinish: () => void }) {
                       Open settings
                     </button>
                   ) : null}
+                </span>
+              </li>
+              <li>
+                <span className="ob-check">○</span>
+                <span>
+                  <strong>Input Monitoring</strong> — required for the Right Shift trigger. Enable
+                  Arya in System Settings → Privacy &amp; Security → Input Monitoring.
                 </span>
               </li>
             </ul>
@@ -157,8 +167,9 @@ export function Onboarding({ onFinish }: { onFinish: () => void }) {
             <h1>Try dictation</h1>
             <p className="lead">
               Hold <span className="kbd">Right Shift</span> anywhere, say a sentence, and release.
-              Your cleaned-up words paste into whatever app you're in. Try it in a text field, then
-              come back.
+              Download the selected speech model in Account → Models first. Keep the original text
+              field focused. If insertion cannot be confirmed, use the saved transcript to recover
+              your words.
             </p>
             {dictationText ? (
               <p role="status" style={{ color: "var(--success)", fontWeight: 500 }}>
@@ -183,7 +194,8 @@ export function Onboarding({ onFinish }: { onFinish: () => void }) {
             <h1>You're set</h1>
             <p className="lead">
               Record a meeting from the Notes tab, chat with the agent, search your workspace, or
-              set a routine. Everything private, on your Mac.
+              set a routine. Your data stays in your workspace; model requests follow the provider
+              you select.
             </p>
             <div className="onboarding-actions">
               <button type="button" className="btn-primary" onClick={finish}>

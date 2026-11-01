@@ -1,6 +1,8 @@
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { type MouseEvent, useEffect, useRef, useState } from "react";
 import {
+  copyToClipboard,
   dictationCancel,
   dictationPinApp,
   dictationSetSessionPolish,
@@ -12,7 +14,7 @@ import { commands } from "../lib/ipc";
 import { applyTheme, type Theme } from "../lib/theme";
 import "./hud.css";
 
-type HudState = "idle" | "preparing-model" | "recording" | "processing" | "pasting" | "error";
+type HudState = "idle" | "recording" | "processing" | "pasting" | "error";
 
 interface StateEvent {
   state: HudState;
@@ -32,7 +34,6 @@ const BAR_COUNT = 5;
 
 const STATE_LABEL: Record<HudState, string> = {
   idle: "Done",
-  "preparing-model": "Preparing…",
   recording: "Listening",
   processing: "Transcribing…",
   pasting: "Inserting…",
@@ -71,6 +72,7 @@ function loadHudTheme(): Theme {
 export function HudApp() {
   const [state, setState] = useState<HudState>("idle");
   const [message, setMessage] = useState<string | null>(null);
+  const [recoveryFeedback, setRecoveryFeedback] = useState<string | null>(null);
   const [level, setLevel] = useState(0);
   const [handsFree, setHandsFree] = useState(false);
   const [partial, setPartial] = useState("");
@@ -87,6 +89,7 @@ export function HudApp() {
     const unlistenState = listen<StateEvent>("dictation:state", (event) => {
       setState(event.payload.state);
       setMessage(event.payload.message);
+      setRecoveryFeedback(null);
       if (event.payload.state === "recording") {
         setPartial("");
         setFinalText("");
@@ -97,11 +100,13 @@ export function HudApp() {
         peakRef.current = 0;
         setLevel(0);
       }
-      if (event.payload.state === "idle") {
+      if (event.payload.state === "idle" || event.payload.state === "error") {
+        // A preflight failure can skip recording, so null must clear the prior attempt.
+        setFinalText(event.payload.text ?? "");
         setHandsFree(false);
-        if (event.payload.text) setFinalText(event.payload.text);
+      } else if (event.payload.text) {
+        setFinalText(event.payload.text);
       }
-      if (event.payload.state === "error") setHandsFree(false);
     });
     const unlistenPartial = listen<string>("dictation:partial", (event) => {
       setPartial(event.payload);
@@ -169,14 +174,14 @@ export function HudApp() {
   // Hands-free needs room for Stop/✕, so chips drop to icon-only.
   const compact = showControls;
   const label =
-    state === "error" && message
-      ? message
+    state === "error"
+      ? "Dictation needs attention"
       : handsFree && state === "recording"
         ? "Hands-free"
         : STATE_LABEL[state];
   const liveText = active || state === "processing" ? partial : "";
   const isInterim = liveText !== "";
-  const text = state === "idle" ? finalText : liveText;
+  const text = state === "idle" || state === "error" ? finalText : liveText;
   const stop = (e: MouseEvent) => e.stopPropagation();
 
   // Changing polish is a one-off for the current dictation, not a global save.
@@ -331,11 +336,60 @@ export function HudApp() {
           </div>
         ) : null}
 
+        {state === "error" && message ? (
+          // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable recovery detail must support keyboard scrolling in WebKit.
+          <div className="hud-message" role="alert" tabIndex={0}>
+            {message}
+          </div>
+        ) : null}
         {text ? (
-          <div className={`hud-text${isInterim ? " is-interim" : ""}`}>
+          <section
+            className={`hud-text${isInterim ? " is-interim" : ""}`}
+            aria-label={state === "error" ? "Transcript to recover" : "Transcript"}
+            tabIndex={state === "error" ? 0 : undefined}
+          >
             {text}
             {isInterim ? <span className="hud-caret" aria-hidden /> : null}
-          </div>
+          </section>
+        ) : null}
+        {state === "error" ? (
+          <>
+            <div className="hud-actions">
+              {finalText ? (
+                <button
+                  type="button"
+                  className="hud-action hud-action-primary"
+                  onMouseDown={stop}
+                  onClick={() =>
+                    void copyToClipboard(finalText).then(
+                      () => setRecoveryFeedback("Transcript copied"),
+                      (error: unknown) => setRecoveryFeedback(`Copy failed: ${String(error)}`),
+                    )
+                  }
+                >
+                  Copy transcript
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="hud-action"
+                onMouseDown={stop}
+                onClick={() =>
+                  void invoke("dictation_dismiss").catch((error: unknown) =>
+                    setRecoveryFeedback(`Dismiss failed: ${String(error)}`),
+                  )
+                }
+              >
+                Dismiss
+              </button>
+            </div>
+            {recoveryFeedback ? (
+              // biome-ignore lint/a11y/noNoninteractiveTabindex: long action failures must remain keyboard-scrollable in WebKit.
+              <div className="hud-recovery-feedback" role="status" tabIndex={0}>
+                {recoveryFeedback}
+              </div>
+            ) : null}
+          </>
         ) : null}
       </div>
     </div>

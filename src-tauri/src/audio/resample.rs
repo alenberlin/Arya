@@ -82,6 +82,126 @@ pub fn resample_to_16k(mono: &[f32], input_rate: u32) -> Result<Vec<f32>, rubato
     })
 }
 
+/// Incremental capture normalizer. Every raw frame is mixed/resampled once;
+/// snapshots expose only stable output and finalization flushes the filter tail.
+pub struct ProgressiveNormalizer {
+    rate: u32,
+    channels: usize,
+    processed_raw: usize,
+    pending: Vec<f32>,
+    output: Vec<f32>,
+    resampler: Option<SincFixedIn<f32>>,
+    skip: usize,
+    finished: bool,
+}
+impl ProgressiveNormalizer {
+    /// Builds a normalizer for one capture device format.
+    pub fn new(rate: u32, channels: u16) -> Result<Self, String> {
+        if rate == 0 || channels == 0 {
+            return Err("Invalid audio device format".into());
+        }
+        let resampler = if rate == AudioClip::SAMPLE_RATE {
+            None
+        } else {
+            Some(
+                SincFixedIn::new(
+                    AudioClip::SAMPLE_RATE as f64 / rate as f64,
+                    1.1,
+                    SincInterpolationParameters {
+                        sinc_len: 128,
+                        f_cutoff: 0.95,
+                        interpolation: SincInterpolationType::Linear,
+                        oversampling_factor: 128,
+                        window: rubato::WindowFunction::BlackmanHarris2,
+                    },
+                    1024,
+                    1,
+                )
+                .map_err(|error| error.to_string())?,
+            )
+        };
+        let skip = resampler.as_ref().map_or(0, Resampler::output_delay);
+        Ok(Self {
+            rate,
+            channels: channels as usize,
+            processed_raw: 0,
+            pending: Vec::new(),
+            output: Vec::new(),
+            resampler,
+            skip,
+            finished: false,
+        })
+    }
+
+    fn append_output(&mut self, output: &[f32]) {
+        let skip = self.skip.min(output.len());
+        self.skip -= skip;
+        self.output.extend_from_slice(&output[skip..]);
+    }
+
+    /// Advances through the new suffix of an append-only interleaved capture.
+    pub fn update(&mut self, raw: &[f32], finish: bool) -> Result<&[f32], String> {
+        if self.finished {
+            return Ok(&self.output);
+        }
+        if raw.len() < self.processed_raw {
+            return Err("Capture input moved backwards".into());
+        }
+        let end = raw.len() / self.channels * self.channels;
+        for frame in raw[self.processed_raw..end].chunks_exact(self.channels) {
+            self.pending
+                .push(frame.iter().sum::<f32>() / self.channels as f32);
+        }
+        self.processed_raw = end;
+        if self.resampler.is_none() {
+            self.output.append(&mut self.pending);
+        } else {
+            let mut consumed = 0;
+            while self.pending.len() - consumed >= 1024 {
+                let frames = self
+                    .resampler
+                    .as_mut()
+                    .unwrap()
+                    .process(&[&self.pending[consumed..consumed + 1024]], None)
+                    .map_err(|error| error.to_string())?;
+                self.append_output(&frames[0]);
+                consumed += 1024;
+            }
+            self.pending.drain(..consumed);
+            if finish {
+                if !self.pending.is_empty() {
+                    let frames = self
+                        .resampler
+                        .as_mut()
+                        .unwrap()
+                        .process_partial(Some(&[self.pending.as_slice()]), None)
+                        .map_err(|error| error.to_string())?;
+                    self.append_output(&frames[0]);
+                    self.pending.clear();
+                }
+                let expected = ((end / self.channels) as f64 * AudioClip::SAMPLE_RATE as f64
+                    / self.rate as f64)
+                    .round() as usize;
+                while self.output.len() < expected {
+                    let frames = self
+                        .resampler
+                        .as_mut()
+                        .unwrap()
+                        .process_partial::<&[f32]>(None, None)
+                        .map_err(|error| error.to_string())?;
+                    if frames[0].is_empty() {
+                        break;
+                    }
+                    self.append_output(&frames[0]);
+                }
+                self.output.truncate(expected);
+            }
+        }
+        self.finished = finish;
+        Ok(&self.output)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +218,28 @@ mod tests {
             .windows(2)
             .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
             .count()
+    }
+
+    #[test]
+    fn incremental_snapshots_are_stable_and_final_output_matches_batch() {
+        for rate in [16_000, 44_100, 48_000] {
+            let input = sine(rate, 440.0, 1.17);
+            let stereo: Vec<_> = input.iter().flat_map(|sample| [*sample, *sample]).collect();
+            let mut progressive = ProgressiveNormalizer::new(rate, 2).unwrap();
+            let mut previous = Vec::new();
+            for end in (1..stereo.len()).step_by(937) {
+                let snapshot = progressive.update(&stereo[..end], false).unwrap();
+                assert!(snapshot.starts_with(&previous));
+                previous = snapshot.to_vec();
+            }
+            let final_samples = progressive.update(&stereo, true).unwrap();
+            let expected = resample_to_16k(&input, rate).unwrap();
+            assert_eq!(final_samples.len(), expected.len());
+            assert!(final_samples
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 0.000001));
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use tauri::Emitter;
 pub mod agent;
 mod attachments;
 pub mod audio;
@@ -14,6 +15,7 @@ mod filestage;
 mod galaxy;
 mod http;
 mod kb;
+pub use kb::extract_worker::run_if_requested as run_document_worker_if_requested;
 mod keys;
 pub mod links;
 mod low_power;
@@ -47,23 +49,104 @@ use recording::recorder::Recorder;
 /// App commands the transparent dictation HUD may invoke. It renders status and
 /// listens to events; everything else (deleting notes, clearing keys, sending
 /// agent messages, …) is main-window-only.
-const HUD_COMMANDS: &[&str] = &["hud_resize"];
+const HUD_COMMANDS: &[&str] = &[
+    "hud_resize",
+    // The HUD pill renders Stop (insert) and ✕ (cancel) in hands-free mode plus
+    // the polish chip and the per-app pin toggle. None of these are sensitive
+    // (they only mutate dictation state on the in-process DictationService and
+    // the user's per-app profile overrides) so they're safe to expose from the
+    // floating HUD webview; the audit's §1.3 finding was that the allowlist
+    // had never been widened after those controls shipped.
+    "dictation_stop",
+    "dictation_cancel",
+    "dictation_set_session_polish",
+    "dictation_pin_app",
+    "dictation_unpin_app",
+    "dictation_dismiss",
+    "copy_to_clipboard",
+];
 
 /// Wraps the app command handler so the transparent HUD window can only invoke
 /// its allowlisted commands; everything else is rejected with a clear message.
 /// The main window is unaffected.
-fn gate_hud(
-    base: impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static,
-) -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
+fn gate_hud<R: tauri::Runtime>(
+    base: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     move |invoke| {
         if invoke.message.webview().label() == "hud"
             && !HUD_COMMANDS.contains(&invoke.message.command())
         {
             invoke.resolver.reject("not available in the dictation HUD");
-            false
+            // Rejection is a completed response. Returning false asks Tauri to
+            // reject again, panicking at its already-consumed IPC resolver.
+            true
         } else {
             base(invoke)
         }
+    }
+}
+
+#[cfg(test)]
+mod hud_ipc_tests {
+    use super::gate_hud;
+    use tauri::test::{assert_ipc_response, mock_builder, mock_context, noop_assets};
+
+    fn request(command: &str) -> tauri::webview::InvokeRequest {
+        tauri::webview::InvokeRequest {
+            cmd: command.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::default(),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        }
+    }
+
+    #[test]
+    fn rejected_hud_command_responds_once_and_does_not_dispatch() {
+        let app = mock_builder()
+            .invoke_handler(gate_hud(|_| panic!("forbidden command dispatched")))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let hud = tauri::WebviewWindowBuilder::new(&app, "hud", Default::default())
+            .build()
+            .unwrap();
+        // Exercise Tauri's real fallback dispatcher: returning false after a
+        // rejection makes it consume the same resolver twice and panic.
+        for command in ["delete_all_notes", "save_cloud_key", "unknown"] {
+            assert_ipc_response(
+                &hud,
+                request(command),
+                Err::<&str, &str>("not available in the dictation HUD"),
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_controls_reach_dispatcher_and_main_keeps_its_commands() {
+        let app = mock_builder()
+            .invoke_handler(gate_hud(|invoke| {
+                let command = invoke.message.command().to_string();
+                invoke.resolver.resolve(command);
+                true
+            }))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let hud = tauri::WebviewWindowBuilder::new(&app, "hud", Default::default())
+            .build()
+            .unwrap();
+        let main = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        for command in ["dictation_dismiss", "copy_to_clipboard", "hud_resize"] {
+            assert_ipc_response(&hud, request(command), Ok::<&str, &str>(command));
+        }
+        assert_ipc_response(
+            &main,
+            request("delete_all_notes"),
+            Ok::<&str, &str>("delete_all_notes"),
+        );
     }
 }
 
@@ -161,6 +244,7 @@ pub fn run() {
             braindump::create_notes_from_split,
             braindump::read_text_files,
             notion_import::import_notion,
+            notion_import::cancel_notion_import,
             links::create_link,
             links::list_links_from,
             links::list_links_to,
@@ -171,6 +255,8 @@ pub fn run() {
             recording::commands::pause_recording,
             recording::commands::resume_recording,
             recording::commands::finish_recording,
+            recording::commands::list_recording_results,
+            recording::commands::create_recording_summary_note,
             recording::commands::recording_status,
             recording::commands::retry_processing,
             recording::recovery::scan_recoverable_recordings,
@@ -213,6 +299,7 @@ pub fn run() {
             kb::commands::kb_list_documents,
             kb::commands::kb_add_documents,
             kb::commands::kb_delete_document,
+            kb::commands::kb_cancel_document,
             kb::commands::kb_reindex_document,
             kb::commands::kb_search,
             kb::chat::kb_list_sessions,
@@ -232,6 +319,7 @@ pub fn run() {
             keys::keys_clear,
             speech::commands::speech_models_status,
             speech::commands::download_speech_model,
+            speech::commands::cancel_speech_download,
             speech::commands::delete_speech_model,
             dictation::commands::get_dictation_settings,
             dictation::commands::list_ollama_models,
@@ -239,6 +327,7 @@ pub fn run() {
             dictation::commands::set_dictation_settings,
             dictation::commands::dictation_status,
             dictation::commands::open_accessibility_settings,
+            dictation::commands::open_input_monitoring_settings,
             dictation::commands::list_dictation_history,
             dictation::commands::translate_dictation,
             dictation::commands::list_dictation_translations,
@@ -249,6 +338,8 @@ pub fn run() {
             dictation::commands::convert_dictation_to_plain_note,
             dictation::commands::dictation_stop,
             dictation::commands::dictation_cancel,
+            dictation::commands::dictation_dismiss,
+            dictation::commands::ack_dictation_delivery,
             dictation::commands::dictation_set_session_polish,
             dictation::commands::dictation_pin_app,
             dictation::commands::dictation_unpin_app,
@@ -264,7 +355,7 @@ pub fn run() {
     specta_builder
         .export(
             specta_typescript::Typescript::default(),
-            "../src/lib/bindings.ts",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/lib/bindings.ts"),
         )
         .expect("failed to export TypeScript bindings");
 
@@ -281,7 +372,6 @@ pub fn run() {
             show_main(app);
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         // "Launch at login": when enabled, macOS starts Arya with `--minimized`
         // so it waits quietly in the menu bar, ready for dictation.
@@ -311,11 +401,23 @@ pub fn run() {
             // Register the config dir once so background threads (engine
             // evictor) can read the user's `low_power` toggle each tick.
             crate::low_power::set_config_dir(config_dir.clone());
-            let settings = dictation::settings::load(&config_dir);
+            let mut settings = match dictation::settings::load_checked(&config_dir) {
+                Ok(settings) => settings,
+                Err(_) => {
+                    warn!("saved dictation settings unreadable; original preserved, recovery notice shown in settings");
+                    dictation::settings::load(&config_dir)
+                }
+            };
             // One Ollama URL for every feature (dictation, transform, classify,
             // brain-dump, KB) — seed it from the persisted user setting.
             crate::provider::set_ollama_url(settings.ollama_url.clone());
-            let app_profiles = dictation::profiles::load(&config_dir);
+            let app_profiles = match dictation::profiles::load_checked(&config_dir) {
+                Ok(profiles) => profiles,
+                Err(_) => {
+                    settings.load_warning = Some("Saved app profiles could not be read. Their original file is preserved. Restore default settings explicitly to continue saving configuration.".into());
+                    Default::default()
+                }
+            };
             let service = Arc::new(DictationService::new(settings.clone(), app_profiles));
             app.manage(service);
             if let Err(e) = dictation::hotkey::register(app.handle(), &settings) {
@@ -356,6 +458,17 @@ pub fn run() {
                 let pool = app.state::<sqlx::SqlitePool>().inner().clone();
                 tauri::async_runtime::spawn(async move {
                     kb::ingest::recover_unfinished(app_handle, pool).await;
+                });
+            }
+            {
+                let handle = app.handle().clone();
+                let pool = app.state::<sqlx::SqlitePool>().inner().clone();
+                let dir = app.path().app_data_dir()?;
+                tauri::async_runtime::spawn(async move {
+                    match dictation::history::recover(&dir, &pool).await {
+                        Ok(()) => { let _ = handle.emit("dictation:history-changed", ()); }
+                        Err(error) => { warn!(%error, "dictation recovery remains pending"); }
+                    }
                 });
             }
             if let Err(e) = tray::setup(app.handle()) {
@@ -575,6 +688,7 @@ mod bindings_test {
                         super::braindump::create_notes_from_split,
                         super::braindump::read_text_files,
                         super::notion_import::import_notion,
+                        super::notion_import::cancel_notion_import,
                         super::links::create_link,
                         super::links::list_links_from,
                         super::links::list_links_to,
@@ -585,6 +699,8 @@ mod bindings_test {
                         super::recording::commands::pause_recording,
                         super::recording::commands::resume_recording,
                         super::recording::commands::finish_recording,
+                        super::recording::commands::list_recording_results,
+                        super::recording::commands::create_recording_summary_note,
                         super::recording::commands::recording_status,
                         super::recording::commands::retry_processing,
                         super::recording::recovery::scan_recoverable_recordings,
@@ -627,6 +743,7 @@ mod bindings_test {
                         super::kb::commands::kb_list_documents,
                         super::kb::commands::kb_add_documents,
                         super::kb::commands::kb_delete_document,
+                        super::kb::commands::kb_cancel_document,
                         super::kb::commands::kb_reindex_document,
                         super::kb::commands::kb_search,
                         super::kb::chat::kb_list_sessions,
@@ -646,6 +763,7 @@ mod bindings_test {
                         super::keys::keys_clear,
                         super::speech::commands::speech_models_status,
                         super::speech::commands::download_speech_model,
+                        super::speech::commands::cancel_speech_download,
                         super::speech::commands::delete_speech_model,
                         super::dictation::commands::get_dictation_settings,
                         super::dictation::commands::list_ollama_models,
@@ -653,6 +771,7 @@ mod bindings_test {
                         super::dictation::commands::set_dictation_settings,
                         super::dictation::commands::dictation_status,
                         super::dictation::commands::open_accessibility_settings,
+                        super::dictation::commands::open_input_monitoring_settings,
                         super::dictation::commands::list_dictation_history,
                         super::dictation::commands::translate_dictation,
                         super::dictation::commands::list_dictation_translations,
@@ -663,6 +782,8 @@ mod bindings_test {
                         super::dictation::commands::convert_dictation_to_plain_note,
                         super::dictation::commands::dictation_stop,
                         super::dictation::commands::dictation_cancel,
+                        super::dictation::commands::dictation_dismiss,
+                        super::dictation::commands::ack_dictation_delivery,
                         super::dictation::commands::dictation_set_session_polish,
                         super::dictation::commands::dictation_pin_app,
                         super::dictation::commands::dictation_unpin_app,
@@ -675,7 +796,7 @@ mod bindings_test {
                     ]);
                 let result = builder.export(
                     specta_typescript::Typescript::default(),
-                    "../src/lib/bindings.ts",
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/lib/bindings.ts"),
                 );
                 debug!(?result, "export result");
                 result.unwrap();

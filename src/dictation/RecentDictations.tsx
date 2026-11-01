@@ -2,7 +2,42 @@ import type { DictationTranslation, HistoryItem } from "../lib/dictation";
 import { CheckIcon, CopyIcon } from "../ui/icons";
 import { PaneState } from "../ui/PaneState";
 
+/** How the delivery landed, in the user's terms. */
+export function deliveryLabel(item: HistoryItem): string {
+  switch (item.deliveryVerdict) {
+    case "inserted":
+      return "Saved · inserted";
+    case "anchor_mismatch":
+      return "Saved · inserted, exact position unconfirmed";
+    case "unverified":
+      return "Saved · sent, not confirmed — copy if needed";
+    case "transcript_region_removed":
+      return "Saved · the app discarded it — copy to recover";
+    case "blocked":
+      return "Saved · this app rejects pasted text — copy to recover";
+    case "failed":
+      return "Saved · not delivered — copy to recover";
+    default:
+      break;
+  }
+  switch (item.deliveryStatus) {
+    case "confirmed":
+      return "Saved · delivery confirmed";
+    case "unconfirmed":
+      return "Saved · delivery unconfirmed — copy if needed";
+    case "failed":
+      return "Saved · delivery failed — copy to recover";
+    default:
+      return "Saved";
+  }
+}
+
 interface Props {
+  loading: boolean;
+  error: string | null;
+  hasMore: boolean;
+  onLoadMore: () => void;
+  onRefresh: () => void;
   history: HistoryItem[];
   /** On-demand translations (F8) keyed by dictation id, shown below the original. */
   translations: Record<string, DictationTranslation[]>;
@@ -16,6 +51,11 @@ interface Props {
 /** The right-hand column of the Dictation screen: the recent-dictation history
  * with copy / ⋯ actions and a "Clear all" affordance. */
 export function RecentDictations({
+  loading,
+  error,
+  hasMore,
+  onLoadMore,
+  onRefresh,
   history,
   translations,
   notice,
@@ -28,6 +68,9 @@ export function RecentDictations({
     <div className="panel" style={{ width: 300, flex: "0 0 300px" }}>
       <div className="panel-head hstack spread">
         <span className="section-label">Recent dictations</span>
+        <button type="button" className="btn-sm" onClick={onRefresh} disabled={loading}>
+          Refresh
+        </button>
         {history.length > 0 ? (
           <button type="button" className="btn-sm btn-danger" onClick={onClearAll}>
             Clear all
@@ -35,6 +78,8 @@ export function RecentDictations({
         ) : null}
       </div>
       <div className="panel-body">
+        {error ? <p role="alert">{error}</p> : null}
+        {loading ? <p role="status">Loading history…</p> : null}
         {notice ? (
           <p role="status" className="muted" style={{ fontSize: 12, padding: "0 4px 8px" }}>
             {notice}
@@ -51,6 +96,10 @@ export function RecentDictations({
                 onOpenMenu(item.id, e.clientX, e.clientY);
               }}
             >
+              <p className="muted" style={{ fontSize: 11, margin: "0 0 6px" }}>
+                {deliveryLabel(item)}
+              </p>
+              {item.error ? <p style={{ fontSize: 12 }}>{item.error}</p> : null}
               {item.translatedText ? (
                 <>
                   <div style={{ fontSize: 13, lineHeight: 1.55, marginBottom: 3 }}>
@@ -108,7 +157,12 @@ export function RecentDictations({
             </li>
           ))}
         </ul>
-        {history.length === 0 ? (
+        {hasMore ? (
+          <button type="button" onClick={onLoadMore} disabled={loading}>
+            Load older dictations
+          </button>
+        ) : null}
+        {history.length === 0 && !loading && !error ? (
           <PaneState
             kind="empty"
             title="No dictations yet"

@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
 jobs:
   verify:
     runs-on: macos-14
@@ -13,7 +15,7 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.22.1
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -34,28 +36,20 @@ jobs:
       # and sidecar. Mirrors `make verify`.
       - run: make verify
 
-  # `verify` compiles in debug only, so release-only code — anything behind
-  # cfg(not(debug_assertions)) and the non-debug arm of generate_handler! — is
-  # never checked there. The signed release-macos workflow is manual-dispatch
-  # and needs Apple secrets, so it never runs on PRs. This job is the only
-  # PR-time guard that a release build still compiles.
-  release-build:
+  package-smoke:
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.22.1
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            src-tauri
       - run: pnpm install --frozen-lockfile
-      # Compiles the frontend (../dist for generate_context!) then release-builds
-      # the Rust shell. Mirrors `make verify-release`.
-      - run: make verify-release
+      - run: bash scripts/package-dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-macos-package
+          path: src-tauri/target/package.*/release/bundle/dmg/*.dmg
+          if-no-files-found: error

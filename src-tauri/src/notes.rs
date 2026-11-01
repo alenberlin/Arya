@@ -29,6 +29,7 @@ pub struct NoteSummary {
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteDetail {
+    pub revision: i64,
     pub id: String,
     pub title: String,
     pub body_md: String,
@@ -46,6 +47,8 @@ pub struct NoteDetail {
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptTurn {
+    #[sqlx(default)]
+    pub session_id: Option<String>,
     pub turn_index: i64,
     pub source: String,
     pub start_ms: i64,
@@ -257,7 +260,7 @@ pub async fn search_notes(
 /// Fetch the full note payload for the editor.
 pub async fn fetch_note_detail(pool: &SqlitePool, id: &str) -> Result<NoteDetail, sqlx::Error> {
     sqlx::query_as::<_, NoteDetail>(
-        "SELECT id, title, body_md, document_json, manual_notes, processing_status,
+        "SELECT id, revision, title, body_md, document_json, manual_notes, processing_status,
                 processing_error, folder_id, calendar_context, created_at
          FROM notes WHERE id = ?1",
     )
@@ -284,8 +287,8 @@ pub async fn get_note_turns(
     id: String,
 ) -> crate::error::AryaResult<Vec<TranscriptTurn>> {
     sqlx::query_as::<_, TranscriptTurn>(
-        "SELECT turn_index, source, start_ms, end_ms, speaker, text
-         FROM transcript_turns WHERE note_id = ?1 ORDER BY turn_index",
+        "SELECT t.session_id, t.turn_index, t.source, t.start_ms, t.end_ms, t.speaker, t.text
+         FROM transcript_turns t LEFT JOIN recording_sessions s ON s.id = t.session_id WHERE t.note_id = ?1 ORDER BY s.started_at, t.session_id, t.turn_index",
     )
     .bind(id)
     .fetch_all(&*pool)
@@ -324,6 +327,28 @@ pub async fn update_note_fields(
     .map(|_| ())
 }
 
+/// Atomically save an editor snapshot if its base revision is still current.
+/// A conflict preserves the newer row; callers retain their recovery draft.
+pub async fn save_note_revision(
+    pool: &SqlitePool,
+    id: &str,
+    title: Option<&str>,
+    body_md: Option<&str>,
+    manual_notes: Option<&str>,
+    document_json: Option<&str>,
+    expected_revision: Option<i64>,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE notes SET title = COALESCE(?2, title), body_md = COALESCE(?3, body_md),
+         manual_notes = COALESCE(?4, manual_notes), document_json = COALESCE(?5, document_json),
+         revision = revision + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?1 AND (?6 IS NULL OR revision = ?6) RETURNING revision",
+    )
+    .bind(id).bind(title).bind(body_md).bind(manual_notes).bind(document_json)
+    .bind(expected_revision).fetch_optional(pool).await?
+    .ok_or_else(|| sqlx::Error::Protocol("This note changed elsewhere or was deleted. Your draft is retained; save it as a new note or review the latest version.".into()))
+}
+
 #[specta::specta]
 #[tauri::command]
 pub async fn update_note(
@@ -333,11 +358,8 @@ pub async fn update_note(
     body_md: Option<String>,
     manual_notes: Option<String>,
     document_json: Option<String>,
-) -> crate::error::AryaResult<()> {
-    // The keystroke hot-path: a debounced update from BlockNote. Wrap the
-    // SQL in `write_with_retry` so a transient lock (RAG reindex, parallel
-    // recording finalization) becomes a small backoff instead of a
-    // user-visible error.
+    expected_revision: Option<i64>,
+) -> crate::error::AryaResult<i64> {
     crate::db_retry::write_with_retry(pool.inner().clone(), |p| {
         let id = id.clone();
         let title = title.clone();
@@ -345,13 +367,14 @@ pub async fn update_note(
         let manual_notes = manual_notes.clone();
         let document_json = document_json.clone();
         Box::pin(async move {
-            update_note_fields(
+            save_note_revision(
                 &p,
                 &id,
                 title.as_deref(),
                 body_md.as_deref(),
                 manual_notes.as_deref(),
                 document_json.as_deref(),
+                expected_revision,
             )
             .await
         })
@@ -617,6 +640,54 @@ pub async fn assign_notes_to_folders(
 mod tests {
     use super::*;
     use crate::db::test_pool;
+
+    #[tokio::test]
+    async fn stale_editor_revision_cannot_overwrite_a_newer_note() {
+        let pool = test_pool().await;
+        let note = insert_note(&pool, "Initial").await.unwrap();
+        let revision = fetch_note_detail(&pool, &note.id).await.unwrap().revision;
+        let next = save_note_revision(
+            &pool,
+            &note.id,
+            Some("Newer"),
+            None,
+            None,
+            None,
+            Some(revision),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next, revision + 1);
+        assert!(save_note_revision(
+            &pool,
+            &note.id,
+            Some("Stale"),
+            None,
+            None,
+            None,
+            Some(revision)
+        )
+        .await
+        .is_err());
+        update_note_fields(&pool, &note.id, Some("Generator"), None, None, None)
+            .await
+            .unwrap();
+        assert!(save_note_revision(
+            &pool,
+            &note.id,
+            Some("Stale again"),
+            None,
+            None,
+            None,
+            Some(next)
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            fetch_note_detail(&pool, &note.id).await.unwrap().title,
+            "Generator"
+        );
+    }
 
     #[test]
     fn title_from_text_uses_first_line_capped() {

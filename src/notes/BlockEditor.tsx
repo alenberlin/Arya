@@ -3,9 +3,8 @@ import "@blocknote/ariakit/style.css";
 import { BlockNoteView } from "@blocknote/ariakit";
 import { filterSuggestionItems } from "@blocknote/core";
 import { SuggestionMenuController, useCreateBlockNote } from "@blocknote/react";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DICTATION_INSERT_EVENT } from "../lib/dictationInsert";
+import { registerDictationEditor } from "../lib/dictationInsert";
 import {
   extractInlineCommand,
   extractMentionTargets,
@@ -191,29 +190,53 @@ export function BlockEditor({
     compute();
   }, [appendRequest, editor, compute]);
 
-  // In-app dictation: when this editor holds focus, insert the completed text at
-  // the caret through BlockNote's own API. The OS clipboard/AX path can't be used
-  // here — ProseMirror reverts the foreign DOM mutation — so the Rust side routes
-  // in-app dictation to this event instead. Focus-gated so exactly one target
-  // acts (a focused form field is handled by `useFormFieldDictation`).
-  useEffect(() => {
-    let unlisten: UnlistenFn | undefined;
-    void listen<string>(DICTATION_INSERT_EVENT, (event) => {
-      const text = event.payload;
-      const active = document.activeElement;
-      const container = containerRef.current;
-      // Require the caret to be in the editor's own contenteditable — not a
-      // transient input inside it (a slash/mention menu field), which the
-      // form-field path owns. This keeps the two insert targets exclusive.
-      if (!text || !container?.contains(active)) return;
-      if (!(active instanceof HTMLElement) || !active.isContentEditable) return;
-      editor.insertInlineContent([text]);
-      compute();
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => unlisten?.();
-  }, [editor, compute]);
+  // Register once for this mounted editor. A changing onChange callback must
+  // not invalidate a capture; actual document/selection changes are validated.
+  const computeRef = useRef(compute);
+  computeRef.current = compute;
+  useEffect(
+    () =>
+      registerDictationEditor((active) => {
+        const container = containerRef.current;
+        if (
+          !container?.contains(active) ||
+          !(active instanceof HTMLElement) ||
+          !active.isContentEditable
+        )
+          return null;
+        const captured = editor.transact((tr) => ({
+          doc: tr.doc,
+          from: tr.selection.from,
+          to: tr.selection.to,
+        }));
+        return {
+          isCurrent: () =>
+            editor.transact(
+              (tr) =>
+                tr.doc.eq(captured.doc) &&
+                tr.selection.from === captured.from &&
+                tr.selection.to === captured.to,
+            ),
+          insert: (text) => {
+            // Public BlockNote transactions update the editor model, preserve marks,
+            // and expose the exact resulting document for acknowledgement.
+            const expected = editor.transact((tr) => {
+              tr.insertText(text, captured.from, captured.to);
+              return tr.doc;
+            });
+            computeRef.current();
+            const confirmed = editor.transact((tr) => tr.doc.eq(expected));
+            return {
+              outcome: confirmed ? "confirmed" : "unconfirmed",
+              message: confirmed
+                ? null
+                : "The editor changed while dictation was inserted. Check the saved text before retrying.",
+            };
+          },
+        };
+      }),
+    [editor],
+  );
 
   const getMentionItems = useCallback(
     (query: string) =>

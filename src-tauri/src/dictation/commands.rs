@@ -25,6 +25,12 @@ pub struct HistoryItem {
     pub duration_ms: i64,
     pub asr_ms: i64,
     pub created_at: String,
+    pub delivery_status: String,
+    /// The precise delivery verdict, e.g. "inserted" or "anchor_mismatch".
+    pub delivery_verdict: Option<String>,
+    /// Which mechanism delivered the text, when one did.
+    pub delivery_mechanism: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow, specta::Type)]
@@ -39,6 +45,22 @@ pub struct DictionaryItem {
 #[serde(rename_all = "camelCase")]
 pub struct DictationStatus {
     pub accessibility_trusted: bool,
+    pub input_monitoring_granted: bool,
+    /// `"authorized"`, `"denied"` or `"not-determined"`.
+    ///
+    /// The three-state vocabulary is what lets the panel distinguish "you have
+    /// not been asked yet" from "you refused" instead of collapsing both into
+    /// a single false and sending the user to System Settings again.
+    pub input_monitoring_state: String,
+    /// Whether macOS considers this build's code signature valid and trusted.
+    ///
+    /// A build signed with an untrusted certificate can never hold a privacy
+    /// grant, so the panel says exactly that rather than repeating a request
+    /// the user has already satisfied.
+    pub signature_trusted: bool,
+    /// Runtime truth about the Right-Shift trigger: was the event tap created,
+    /// and has it ever delivered a transition.
+    pub trigger: super::keytap::TapHealth,
     pub recording: bool,
     pub input_devices: Vec<String>,
 }
@@ -135,19 +157,69 @@ pub fn set_dictation_settings(
     app: AppHandle,
     service: State<'_, Arc<DictationService>>,
     settings: DictationSettings,
+    replace_corrupt: Option<bool>,
 ) -> crate::error::AryaResult<()> {
+    // Serializes concurrent settings edits across filesystem and OS registration.
+    let _guard = settings::CONFIG_UPDATE
+        .lock()
+        .map_err(|_| "Settings update unavailable")?;
     let config_dir = app
         .path()
         .app_config_dir()
         .map_err(crate::error::AryaError::from_display)?;
-    let previous = service.settings();
-    settings::save(&config_dir, &settings).map_err(crate::error::AryaError::from_display)?;
-    service.update_settings(settings.clone());
-    // Keep the shared Ollama URL in sync so non-dictation AI features honor it.
-    crate::provider::set_ollama_url(settings.ollama_url.clone());
-    if previous.shortcut != settings.shortcut || previous.mode != settings.mode {
-        super::hotkey::register(&app, &settings).map_err(crate::error::AryaError::from_display)?;
+    if service.is_recording() {
+        return Err("Finish the current dictation before changing settings".into());
     }
+    let previous = service.settings();
+    let next = if replace_corrupt == Some(true) {
+        DictationSettings::default()
+    } else {
+        settings
+    };
+    let next = settings::validate(&next).map_err(crate::error::AryaError::from_display)?;
+    if replace_corrupt == Some(true) {
+        profiles::restore_corrupt(&config_dir)?;
+        service.restore_profiles(profiles::load_checked(&config_dir)?);
+    } else if profiles::load_checked(&config_dir).is_err() {
+        return Err("Saved app profiles are unreadable. Use Restore default settings before making changes.".into());
+    }
+    // Preserve exact prior bytes for rollback, including an unreadable original.
+    let prior_bytes = match std::fs::read(settings::settings_path(&config_dir)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    super::hotkey::replace(
+        &app,
+        &previous,
+        &next,
+        || {
+            match settings::save_with_recovery(&config_dir, &next, replace_corrupt.unwrap_or(false))
+            {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    // Directory fsync can fail after rename. Restore the prior bytes if replacement occurred.
+                    if std::fs::read(settings::settings_path(&config_dir)).ok() != prior_bytes {
+                        settings::restore_bytes(&config_dir, prior_bytes.as_deref()).map_err(
+                            |rollback| {
+                                format!(
+                                    "Settings save failed: {error}; rollback failed: {rollback}"
+                                )
+                            },
+                        )?;
+                    }
+                    Err(error.to_string())
+                }
+            }
+        },
+        || {
+            settings::restore_bytes(&config_dir, prior_bytes.as_deref())
+                .map_err(|error| error.to_string())
+        },
+    )
+    .map_err(crate::error::AryaError::from_display)?;
+    service.update_settings(next.clone());
+    crate::provider::set_ollama_url(next.ollama_url);
     Ok(())
 }
 
@@ -156,6 +228,37 @@ pub fn set_dictation_settings(
 pub fn dictation_status(service: State<'_, Arc<DictationService>>) -> DictationStatus {
     DictationStatus {
         accessibility_trusted: paste::accessibility_trusted(),
+        input_monitoring_granted: {
+            #[cfg(target_os = "macos")]
+            {
+                super::keytap::input_monitoring_granted()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        },
+        input_monitoring_state: {
+            #[cfg(target_os = "macos")]
+            {
+                super::keytap::input_monitoring_state().to_string()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                "not-determined".to_string()
+            }
+        },
+        signature_trusted: paste::signature_trusted(),
+        trigger: {
+            #[cfg(target_os = "macos")]
+            {
+                super::keytap::health()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Default::default()
+            }
+        },
         recording: service.is_recording(),
         input_devices: crate::audio::input_device_names(),
     }
@@ -166,6 +269,20 @@ pub fn dictation_status(service: State<'_, Arc<DictationService>>) -> DictationS
 pub fn open_accessibility_settings() {
     #[cfg(target_os = "macos")]
     paste::prompt_accessibility();
+}
+
+/// Opens macOS Input Monitoring settings for the modifier-key trigger.
+#[specta::specta]
+#[tauri::command]
+pub fn open_input_monitoring_settings() -> crate::error::AryaResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+            .spawn()
+            .map_err(crate::error::AryaError::from_display)?;
+    }
+    Ok(())
 }
 
 /// An on-demand translation of a saved dictation (F8/M9).
@@ -290,33 +407,59 @@ pub async fn list_all_dictation_translations(
     .map_err(crate::error::AryaError::from_display)
 }
 
+/// Committed history stays accessible even when an individual recovery file is damaged.
+#[derive(Debug, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPage {
+    pub items: Vec<HistoryItem>,
+    pub recovery_warning: Option<String>,
+}
+
 #[specta::specta]
 #[tauri::command]
 pub async fn list_dictation_history(
+    app: AppHandle,
     pool: State<'_, SqlitePool>,
-) -> crate::error::AryaResult<Vec<HistoryItem>> {
-    sqlx::query_as::<_, HistoryItem>(
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> crate::error::AryaResult<HistoryPage> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(crate::error::AryaError::from_display)?;
+    let recovery_warning = super::history::recover(&dir, &pool)
+        .await
+        .err()
+        .map(|error| error.to_string());
+    let items = sqlx::query_as::<_, HistoryItem>(
         "SELECT id, raw_text, clean_text, translated_text, target_lang, app_bundle_id,
-                duration_ms, asr_ms, created_at
-         FROM dictation_history ORDER BY created_at DESC LIMIT 200",
+                duration_ms, asr_ms, created_at, delivery_status, delivery_verdict,
+                delivery_mechanism, error
+         FROM dictation_history ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
     )
+    .bind(limit.unwrap_or(200).clamp(1, 200))
+    .bind(offset.unwrap_or(0).max(0))
     .fetch_all(&*pool)
     .await
-    .map_err(crate::error::AryaError::from_display)
+    .map_err(crate::error::AryaError::from_display)?;
+    Ok(HistoryPage {
+        items,
+        recovery_warning,
+    })
 }
 
 #[specta::specta]
 #[tauri::command]
 pub async fn delete_dictation_history_item(
+    app: AppHandle,
     pool: State<'_, SqlitePool>,
     id: String,
 ) -> crate::error::AryaResult<()> {
-    sqlx::query("DELETE FROM dictation_history WHERE id = ?1")
-        .bind(&id)
-        .execute(&*pool)
-        .await
-        .map(|_| ())
+    let dir = app
+        .path()
+        .app_data_dir()
         .map_err(crate::error::AryaError::from_display)?;
+    super::history::delete(&dir, &pool, Some(&id)).await?;
     // The privacy guarantee: deleting a dictation also deletes its semantic
     // index rows, so its text and embedding stop being searchable.
     crate::rag::commands::delete_for_node(&pool, "dictation", &id).await
@@ -324,12 +467,15 @@ pub async fn delete_dictation_history_item(
 
 #[specta::specta]
 #[tauri::command]
-pub async fn clear_dictation_history(pool: State<'_, SqlitePool>) -> crate::error::AryaResult<()> {
-    sqlx::query("DELETE FROM dictation_history")
-        .execute(&*pool)
-        .await
-        .map(|_| ())
+pub async fn clear_dictation_history(
+    app: AppHandle,
+    pool: State<'_, SqlitePool>,
+) -> crate::error::AryaResult<()> {
+    let dir = app
+        .path()
+        .app_data_dir()
         .map_err(crate::error::AryaError::from_display)?;
+    super::history::delete(&dir, &pool, None).await?;
     crate::rag::commands::delete_for_kind(&pool, "dictation").await
 }
 
@@ -481,6 +627,30 @@ pub fn dictation_cancel(
     let _ = app.emit("dictation:hands-free", false);
 }
 
+/// Correlates an editor acknowledgement with its pending native dictation attempt.
+#[specta::specta]
+#[tauri::command]
+pub fn ack_dictation_delivery(
+    service: State<'_, Arc<DictationService>>,
+    attempt_id: String,
+    outcome: String,
+    message: Option<String>,
+) {
+    service.acknowledge(
+        &attempt_id,
+        super::service::DeliveryAck { outcome, message },
+    );
+}
+
+/// Dismisses the recovery HUD after the user has inspected or copied its text.
+#[specta::specta]
+#[tauri::command]
+pub fn dictation_dismiss(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("hud") {
+        let _ = window.hide();
+    }
+}
+
 /// Sets a one-off polish level for the current dictation (the pill's polish
 /// chip). Not persisted; consumed by the next transcription.
 #[specta::specta]
@@ -498,12 +668,19 @@ pub fn dictation_pin_app(
     service: State<'_, Arc<DictationService>>,
     polish: Polish,
 ) -> crate::error::AryaResult<()> {
+    let _guard = settings::CONFIG_UPDATE
+        .lock()
+        .map_err(|_| "Settings update unavailable")?;
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(crate::error::AryaError::from_display)?;
+    let previous = service.profiles_snapshot();
     if let Some(overrides) = service.pin_current_app(polish) {
-        let config_dir = app
-            .path()
-            .app_config_dir()
-            .map_err(crate::error::AryaError::from_display)?;
-        profiles::save(&config_dir, &overrides).map_err(crate::error::AryaError::from_display)?;
+        if let Err(error) = profiles::save(&config_dir, &overrides) {
+            service.restore_profiles(previous);
+            return Err(error.into());
+        }
     }
     Ok(())
 }
@@ -515,12 +692,19 @@ pub fn dictation_unpin_app(
     app: AppHandle,
     service: State<'_, Arc<DictationService>>,
 ) -> crate::error::AryaResult<()> {
+    let _guard = settings::CONFIG_UPDATE
+        .lock()
+        .map_err(|_| "Settings update unavailable")?;
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(crate::error::AryaError::from_display)?;
+    let previous = service.profiles_snapshot();
     if let Some(overrides) = service.unpin_current_app() {
-        let config_dir = app
-            .path()
-            .app_config_dir()
-            .map_err(crate::error::AryaError::from_display)?;
-        profiles::save(&config_dir, &overrides).map_err(crate::error::AryaError::from_display)?;
+        if let Err(error) = profiles::save(&config_dir, &overrides) {
+            service.restore_profiles(previous);
+            return Err(error.into());
+        }
     }
     Ok(())
 }

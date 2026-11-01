@@ -6,7 +6,7 @@
 import { createInterface } from "node:readline";
 import { McpManager, type McpServerSpec } from "./mcp.js";
 import type { AgentEvent, ApprovalDecision, RpcRequest, SessionConfig } from "./protocol.js";
-import { listCloudModels, listOllamaModels } from "./providers.js";
+import { configureProviders, listCloudModels, listOllamaModels } from "./providers.js";
 import { Session } from "./session.js";
 
 const sessions = new Map<string, Session>();
@@ -72,6 +72,11 @@ async function dispatch(request: RpcRequest): Promise<void> {
   const params = (request.params ?? {}) as Record<string, unknown>;
   try {
     switch (request.method) {
+      case "providers.configure": {
+        configureProviders({ ollamaUrl: String(params.ollamaUrl) });
+        if (id !== null) ok(id, { configured: true });
+        return;
+      }
       case "runtime.ping": {
         if (id !== null) ok(id, { pid: process.pid, version: "0.1.0" });
         return;
@@ -89,7 +94,7 @@ async function dispatch(request: RpcRequest): Promise<void> {
         // Replacing an existing session id: cancel the old one first so its
         // streamText, MCP connections, and parked approvals don't live on
         // untracked.
-        sessions.get(config.sessionId)?.cancel();
+        await sessions.get(config.sessionId)?.stop();
         sessions.set(
           config.sessionId,
           new Session(
@@ -105,19 +110,23 @@ async function dispatch(request: RpcRequest): Promise<void> {
       case "session.message": {
         const session = sessions.get(String(params.sessionId));
         if (!session) throw new Error("unknown session");
+        if (session.running) throw new Error("session is already running");
         if (id !== null) ok(id, { accepted: true });
         // Fire and stream; completion arrives as turn-finished. Guard the
         // dropped promise so a rejection before run()'s try/catch (e.g. MCP
         // buildTools) surfaces as an error event instead of an unhandled
         // rejection that could take down the whole sidecar.
-        void session.run(String(params.text)).catch((error) => {
-          notifyEvent(String(params.sessionId), { kind: "error", message: String(error) });
+        void session.run(String(params.text)).catch(() => {
+          notifyEvent(String(params.sessionId), {
+            kind: "error",
+            message: "Agent turn could not start",
+          });
         });
         return;
       }
       case "session.end": {
         const session = sessions.get(String(params.sessionId));
-        session?.cancel();
+        await session?.stop();
         sessions.delete(String(params.sessionId));
         if (id !== null) ok(id, { ended: true });
         return;
@@ -132,7 +141,7 @@ async function dispatch(request: RpcRequest): Promise<void> {
       case "session.cancel": {
         const session = sessions.get(String(params.sessionId));
         session?.cancel();
-        if (id !== null) ok(id, { cancelled: true });
+        if (id !== null) ok(id, { cancellationRequested: true });
         return;
       }
       case "approval.resolve": {
@@ -157,8 +166,8 @@ async function dispatch(request: RpcRequest): Promise<void> {
         return;
       }
       case "runtime.shutdown": {
+        await Promise.all([...sessions.values()].map((session) => session.stop()));
         await mcp.closeAll();
-        for (const session of sessions.values()) session.cancel();
         if (id !== null) ok(id, { bye: true });
         process.exit(0);
         return;
@@ -167,18 +176,26 @@ async function dispatch(request: RpcRequest): Promise<void> {
         if (id !== null) fail(id, `unknown method ${request.method}`);
     }
   } catch (error) {
-    if (id !== null) fail(id, String(error));
+    if (id !== null) {
+      const message = error instanceof Error ? error.message : "";
+      fail(
+        id,
+        ["unknown session", "session is already running"].includes(message)
+          ? message
+          : "Agent request failed; check configuration and retry",
+      );
+    }
   }
 }
 
 // A single failing session must not take down the sidecar for every other
 // session and mode. Log and keep running; the Rust shell respawns the process
 // on demand if it does die.
-process.on("unhandledRejection", (reason) => {
-  process.stderr.write(`sidecar unhandledRejection: ${String(reason)}\n`);
+process.on("unhandledRejection", () => {
+  process.stderr.write("sidecar unhandled rejection\n");
 });
-process.on("uncaughtException", (error) => {
-  process.stderr.write(`sidecar uncaughtException: ${String(error)}\n`);
+process.on("uncaughtException", () => {
+  process.stderr.write("sidecar uncaught exception\n");
 });
 
 const reader = createInterface({ input: process.stdin });

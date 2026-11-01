@@ -1,10 +1,12 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NotesWorkspace } from "../notes/NotesWorkspace";
 
 const noteDetail = {
   id: "note-1",
+  revision: 0,
   title: "Saved note",
   bodyMd: "Persisted body",
   documentJson: "",
@@ -14,6 +16,14 @@ const noteDetail = {
   folderId: null,
   calendarContext: null,
   createdAt: "2026-07-03T00:00:00Z",
+};
+
+const state = {
+  fail: true,
+  extra: false,
+  summaries: false,
+  writes: [] as Record<string, unknown>[],
+  pendingDetail: null as Promise<typeof noteDetail> | null,
 };
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -32,7 +42,7 @@ vi.mock("@tauri-apps/api/webview", () => ({
 vi.mock("../notes/BlockEditor", () => ({ BlockEditor: () => null }));
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(async (cmd: string) => {
+  invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
     switch (cmd) {
       case "list_notes":
         return [
@@ -44,7 +54,25 @@ vi.mock("@tauri-apps/api/core", () => ({
             folderId: null,
             createdAt: noteDetail.createdAt,
           },
+          ...(state.extra ? [{ ...noteDetail, id: "note-b", title: "Second note" }] : []),
         ];
+      case "list_recording_results":
+        return state.summaries
+          ? [
+              {
+                sessionId: "session-2",
+                title: "Second recording",
+                bodyMd: "Preserved generation",
+                applied: false,
+                summaryNoteId: null,
+                createdAt: "2026-10-24T12:00:00Z",
+              },
+            ]
+          : [];
+      case "create_note":
+        return { id: "recovered-note", title: args?.title, createdAt: "" };
+      case "create_recording_summary_note":
+        return "summary-note";
       case "list_folders":
       case "get_note_turns":
       case "list_attachments":
@@ -54,9 +82,16 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "recording_status":
         return { state: "idle", elapsedMs: 0, level: 0, sessionId: null, noteId: null };
       case "get_note":
-        return { ...noteDetail };
+        if (state.pendingDetail) return state.pendingDetail;
+        if (args?.id === "recovered-note")
+          return { ...noteDetail, id: "recovered-note", documentJson: "" };
+        return args?.id === "note-b"
+          ? { ...noteDetail, id: "note-b", title: "Second note" }
+          : { ...noteDetail };
       case "update_note":
-        throw new Error("disk full");
+        state.writes.push(args ?? {});
+        if (state.fail) throw new Error("disk full");
+        return Number(args?.expectedRevision ?? 0) + 1;
       default:
         return null;
     }
@@ -64,15 +99,104 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 describe("NotesWorkspace", () => {
-  it("rolls back optimistic note edits when the save fails", async () => {
+  beforeEach(() => {
+    noteDetail.id = "note-1";
+    noteDetail.documentJson = "";
+    state.fail = true;
+    state.extra = false;
+    state.summaries = false;
+    state.writes = [];
+    state.pendingDetail = null;
+    localStorage.clear();
+  });
+
+  it("blocks corrupt canonical blocks and recovers Markdown only into a new note", async () => {
+    noteDetail.id = "corrupt-note";
+    noteDetail.documentJson = "{broken canonical document";
+    state.fail = false;
+    render(<NotesWorkspace />);
+    const list = await screen.findByRole("list", { name: "notes" });
+    fireEvent.click(within(list).getAllByRole("button", { name: /Saved note/ })[0]);
+    expect(await screen.findByRole("alert")).toHaveTextContent("original");
+    expect(screen.queryByLabelText("note title")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Preserved note data")).toHaveValue(noteDetail.documentJson);
+    expect(state.writes).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Recover Markdown as new note" }));
+    await waitFor(() =>
+      expect(state.writes).toEqual([
+        expect.objectContaining({
+          id: "recovered-note",
+          bodyMd: "Persisted body",
+          documentJson: "",
+        }),
+      ]),
+    );
+  });
+
+  it("does not reopen an editor after its pending tab is closed", async () => {
+    noteDetail.id = "closing-note";
+    let resolve!: (detail: typeof noteDetail) => void;
+    state.pendingDetail = new Promise((done) => {
+      resolve = done;
+    });
+    render(<NotesWorkspace />);
+    const list = await screen.findByRole("list", { name: "notes" });
+    fireEvent.click(within(list).getAllByRole("button", { name: /Saved note/ })[0]);
+    fireEvent.click(await screen.findByRole("button", { name: "close Saved note" }));
+    await act(async () => resolve({ ...noteDetail }));
+    expect(screen.queryByLabelText("note title")).not.toBeInTheDocument();
+  });
+
+  it("shows preserved recording generation beside an authored note and creates a separate summary", async () => {
+    state.summaries = true;
+    state.fail = false;
+    render(<NotesWorkspace />);
+    const list = await screen.findByRole("list", { name: "notes" });
+    fireEvent.click(within(list).getAllByRole("button", { name: /Saved note/ })[0]);
+    expect(await screen.findByText("Preserved generation")).toBeInTheDocument();
+    expect(screen.getByLabelText("note title")).toHaveValue("Saved note");
+    fireEvent.click(screen.getByText(/Second recording ·/));
+    fireEvent.click(screen.getByRole("button", { name: "Create summary note" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("create_recording_summary_note", {
+        sessionId: "session-2",
+      }),
+    );
+    expect(state.writes).toHaveLength(0);
+  });
+
+  it("saves A and B independently across a switch and flushes pending B on unmount", async () => {
+    noteDetail.id = "switch-a";
+    state.fail = false;
+    state.extra = true;
+    const view = render(<NotesWorkspace />);
+    const list = await screen.findByRole("list", { name: "notes" });
+    fireEvent.click(within(list).getAllByRole("button", { name: /Saved note/ })[0]);
+    fireEvent.change(await screen.findByLabelText("note title"), { target: { value: "Edited A" } });
+    fireEvent.click(within(list).getAllByRole("button", { name: /Second note/ })[0]);
+    await waitFor(() => expect(screen.getByLabelText("note title")).toHaveValue("Second note"));
+    fireEvent.change(screen.getByLabelText("note title"), { target: { value: "Edited B" } });
+    await act(async () => {
+      view.unmount();
+    });
+    await waitFor(() =>
+      expect(state.writes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "switch-a", title: "Edited A", expectedRevision: 0 }),
+          expect.objectContaining({ id: "note-b", title: "Edited B", expectedRevision: 0 }),
+        ]),
+      ),
+    );
+  });
+
+  it("retains a failed draft and provides retry/recovery instead of rolling back", async () => {
+    noteDetail.id = "note-1";
     const user = userEvent.setup();
     render(<NotesWorkspace />);
 
     const notesList = await screen.findByRole("list", { name: "notes" });
     await user.click(within(notesList).getAllByRole("button", { name: /Saved note/ })[0]);
-    // Rollback is shared across every edited field (editDetail); assert it via
-    // the title, which is always present (the manual-notes capture now only
-    // shows while recording, and the body moved to the block editor).
+    // The title exercises the same queue used by body and manual-note edits.
     const title = await screen.findByLabelText("note title");
     expect(title).toHaveValue("Saved note");
 
@@ -81,6 +205,8 @@ describe("NotesWorkspace", () => {
     expect(title).toHaveValue("Unsaved title");
 
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("disk full"));
-    expect(title).toHaveValue("Saved note");
+    expect(title).toHaveValue("Unsaved title");
+    expect(screen.getByRole("button", { name: "Retry save" })).toBeInTheDocument();
+    expect(localStorage.getItem("arya:draft:v1:note:note-1")).toContain("Unsaved title");
   });
 });

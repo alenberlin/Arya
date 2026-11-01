@@ -1,8 +1,6 @@
 name: release-macos
 
-# Builds, signs, and notarizes the macOS DMG and publishes it plus the
-# signed update manifest to the public releases repo. Manual dispatch; the
-# secrets below must be configured before the first real release.
+# Distribution is explicit. Both modes use the same verified packaging pipeline.
 on:
   workflow_dispatch:
     inputs:
@@ -11,50 +9,110 @@ on:
         type: choice
         options: [stable, rc]
         default: rc
-
+      distribute:
+        description: "Sign with Developer ID, notarize and publish the verified DMG"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: release-macos-${{ inputs.channel }}
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: macos-14
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.22.1
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter arya-sidecar build
-
-      # Guard: no provider key may ship in the desktop bundle.
-      - run: node scripts/scan-keys.mjs
-
-      # Guard: the rc channel overlays an extra Tauri config via --config; fail
-      # early with a clear message if it is missing rather than deep in the build.
-      - name: Validate channel config
-        run: |
-          if [ "${{ github.event.inputs.channel }}" = "rc" ] && [ ! -f src-tauri/tauri.rc.conf.json ]; then
-            echo "::error::rc channel requires src-tauri/tauri.rc.conf.json (missing)"; exit 1
-          fi
-
-      - name: Build, sign, notarize
-        uses: tauri-apps/tauri-action@v0
+      - run: cargo install cargo-audit --locked
+      - run: node scripts/security-audit.mjs
+      - run: make verify
+      - name: Provision ephemeral distribution keychain
+        if: inputs.distribute
         env:
-          # Apple Developer ID signing + notarization.
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          ARYA_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          # Ed25519 key for signing the auto-update manifest.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD ARYA_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            [ -n "${!name}" ] || { echo "::error::Missing required $name"; exit 1; }
+          done
+          export ARYA_DISTRIBUTION=1 ARYA_NOTARY_PROFILE=arya-release
+          export ARYA_SIGNING_KEYCHAIN="$RUNNER_TEMP/arya-release.keychain-db"
+          node scripts/validate-release.mjs
+          umask 077
+          python3 - <<'PY'
+          import base64, os
+          from pathlib import Path
+          Path(os.environ['RUNNER_TEMP'], 'arya-release.p12').write_bytes(base64.b64decode(os.environ['APPLE_CERTIFICATE'], validate=True))
+          PY
+          keychain_password="$(openssl rand -hex 32)"
+          echo "::add-mask::$keychain_password"
+          security create-keychain -p "$keychain_password" "$ARYA_SIGNING_KEYCHAIN"
+          security set-keychain-settings -lut 7200 "$ARYA_SIGNING_KEYCHAIN"
+          security unlock-keychain -p "$keychain_password" "$ARYA_SIGNING_KEYCHAIN"
+          security import "$RUNNER_TEMP/arya-release.p12" -k "$ARYA_SIGNING_KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign >/dev/null
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$ARYA_SIGNING_KEYCHAIN" >/dev/null
+          xcrun notarytool store-credentials "$ARYA_NOTARY_PROFILE" --keychain "$ARYA_SIGNING_KEYCHAIN" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" >/dev/null
+          printf 'ARYA_DISTRIBUTION=1\nARYA_NOTARY_PROFILE=%s\nARYA_SIGNING_KEYCHAIN=%s\n' "$ARYA_NOTARY_PROFILE" "$ARYA_SIGNING_KEYCHAIN" >> "$GITHUB_ENV"
+      - name: Build and verify exact final artifact
+        id: package
+        env:
+          PACKAGE_CHANNEL: ${{ inputs.channel }}
+          ARYA_SIGNING_IDENTITY: ${{ inputs.distribute && secrets.APPLE_SIGNING_IDENTITY || '-' }}
+        run: bash scripts/package-dmg.sh "$PACKAGE_CHANNEL"
+      - uses: actions/upload-artifact@v4
         with:
-          # The releases repo is separate and public so the unauthenticated
-          # updater GET succeeds even while this repo is private.
-          releaseDraft: false
-          tagName: ${{ github.event.inputs.channel == 'stable' && 'v__VERSION__' || 'rc' }}
-          args: ${{ github.event.inputs.channel == 'stable' && '' || '--config src-tauri/tauri.rc.conf.json' }}
+          name: arya-macos-${{ inputs.channel }}
+          path: |
+            ${{ steps.package.outputs.dmg }}
+            ${{ steps.package.outputs.checksum }}
+          if-no-files-found: error
+      - name: Publish only the verified final DMG
+        if: inputs.distribute
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GH_REPO: ${{ vars.RELEASE_REPOSITORY || github.repository }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ steps.package.outputs.version }}
+          DMG: ${{ steps.package.outputs.dmg }}
+          CHECKSUM: ${{ steps.package.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          (cd "$(dirname "$CHECKSUM")" && shasum -a 256 -c "$(basename "$CHECKSUM")")
+          xcrun stapler validate "$DMG"
+          spctl --assess --type open --context context:primary-signature "$DMG"
+          tag="v$VERSION"
+          [ "$CHANNEL" = stable ] || tag=rc
+          printf 'Verified macOS artifact. Source: https://github.com/%s/commit/%s\n' "$SOURCE_REPO" "$SOURCE_SHA" > "$RUNNER_TEMP/release-notes.md"
+          target_args=()
+          [ "$GH_REPO" != "$SOURCE_REPO" ] || target_args=(--target "$SOURCE_SHA")
+          if gh release view "$tag" >/dev/null 2>&1; then
+            [ "$CHANNEL" = rc ] || { echo 'Stable release already exists; refusing overwrite'; exit 1; }
+            gh release upload "$tag" "$DMG" "$CHECKSUM" --clobber
+            gh release edit "$tag" --prerelease --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            prerelease_args=()
+            [ "$CHANNEL" = stable ] || prerelease_args=(--prerelease)
+            gh release create "$tag" "$DMG" "$CHECKSUM" "${target_args[@]}" "${prerelease_args[@]}" --title "Arya $VERSION ($CHANNEL)" --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+      - name: Remove ephemeral signing material
+        if: always() && inputs.distribute
+        run: |
+          security delete-keychain "$RUNNER_TEMP/arya-release.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/arya-release.p12"

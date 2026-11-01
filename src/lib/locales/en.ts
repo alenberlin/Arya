@@ -45,7 +45,8 @@ export const en: Catalog = {
 
   // Agent pane
   "agent.empty.title": "Create a session to chat with the agent.",
-  "agent.empty.subtitle": "Local models are free and private.",
+  "agent.empty.subtitle":
+    "Ollama uses your configured endpoint; cloud models send context to the selected provider.",
   "agent.cloudNote": "Cloud model — your prompt is sent to the provider via Arya",
   "agent.localNote": "Running locally — nothing leaves your Mac",
   "agent.model.label": "Model",

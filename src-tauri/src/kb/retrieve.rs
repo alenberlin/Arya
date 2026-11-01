@@ -8,7 +8,6 @@
 //! document, page, and quote so the grounded chat can cite it.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -63,16 +62,42 @@ pub async fn search(
     query: &str,
     limit: usize,
 ) -> crate::error::AryaResult<Vec<KbHit>> {
+    search_at(
+        pool,
+        collection_id,
+        query,
+        limit,
+        crate::provider::ollama_url(),
+        std::time::Duration::from_secs(120),
+    )
+    .await
+}
+
+async fn search_at(
+    pool: &SqlitePool,
+    collection_id: &str,
+    query: &str,
+    limit: usize,
+    endpoint: String,
+    timeout: std::time::Duration,
+) -> crate::error::AryaResult<Vec<KbHit>> {
+    let limit = limit.clamp(1, 50);
     let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let embedder = OllamaEmbedder::new(crate::provider::ollama_url());
-    let query_vec = embedder
-        .embed(&[query.to_string()])?
-        .into_iter()
-        .next()
-        .ok_or("no embedding for query")?;
+    let owned_query = query.to_string();
+    // Construct, use and drop the blocking HTTP client entirely outside Tokio.
+    let query_vec = tauri::async_runtime::spawn_blocking(move || {
+        OllamaEmbedder::new(endpoint)
+            .with_timeout(timeout)
+            .embed(&[owned_query])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| crate::error::AryaError::message("no embedding for query"))
+    })
+    .await
+    .map_err(crate::error::AryaError::from_display)??;
 
     let rows = load_chunks(pool, collection_id).await?;
     if rows.is_empty() {
@@ -102,6 +127,9 @@ fn rank(
         .iter()
         .map(|r| cosine(query_vec, &r.embedding))
         .collect();
+    // Abstain on weak dense matches unless a literal FTS match supplies evidence.
+    // This conservative floor is an explicit policy, not a claim of entailment.
+    vector_scored.retain(|&i| cosines[i] >= 0.35 || fts_ranked_ids.contains(&rows[i].chunk_id));
     vector_scored.sort_by(|&a, &b| {
         cosines[b]
             .partial_cmp(&cosines[a])
@@ -168,49 +196,10 @@ fn rank(
         .collect()
 }
 
-/// In-memory cache of a collection's decoded chunks, keyed by database +
-/// collection so one database's chunks are never served to another (the app has
-/// one DB, but tests use distinct in-memory DBs). Cleared wholesale on any KB
-/// mutation — mutations are rare, queries are frequent.
-fn chunk_cache() -> &'static Mutex<HashMap<String, Vec<ChunkRow>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Vec<ChunkRow>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Drop cached chunks for one database. Call after ingest/delete/reindex so a
-/// stale cache can never serve deleted or outdated chunks. Scoped to the
-/// database (not a global clear) so concurrent tests — each on its own in-memory
-/// DB — or a future multi-DB setup can't clear each other's caches.
-pub fn invalidate_chunk_cache(pool: &SqlitePool) {
-    let db = pool
-        .connect_options()
-        .get_filename()
-        .to_string_lossy()
-        .into_owned();
-    let prefix = format!("{db}:");
-    chunk_cache()
-        .lock()
-        .expect("chunk cache lock")
-        .retain(|key, _| !key.starts_with(&prefix));
-}
-
-fn cache_key(pool: &SqlitePool, collection_id: &str) -> String {
-    let db = pool
-        .connect_options()
-        .get_filename()
-        .to_string_lossy()
-        .into_owned();
-    format!("{db}:{collection_id}")
-}
-
 async fn load_chunks(
     pool: &SqlitePool,
     collection_id: &str,
 ) -> crate::error::AryaResult<Vec<ChunkRow>> {
-    let key = cache_key(pool, collection_id);
-    if let Some(cached) = chunk_cache().lock().expect("chunk cache lock").get(&key) {
-        return Ok(cached.clone());
-    }
     let rows = sqlx::query_as::<_, (String, String, String, Option<i64>, String, Vec<u8>)>(
         "SELECT c.id, c.document_id, d.filename, c.page, c.content, c.embedding \
          FROM kb_chunks c JOIN kb_documents d ON d.id = c.document_id \
@@ -233,10 +222,6 @@ async fn load_chunks(
             },
         )
         .collect();
-    chunk_cache()
-        .lock()
-        .expect("chunk cache lock")
-        .insert(key, chunks.clone());
     Ok(chunks)
 }
 
@@ -292,6 +277,54 @@ mod tests {
             page: None,
             content: format!("content {id}"),
             embedding,
+        }
+    }
+
+    #[test]
+    fn unrelated_vectors_without_lexical_evidence_abstain() {
+        assert!(rank(&[row("unrelated", vec![0.0, 1.0])], &[1.0, 0.0], &[], 20, 5).is_empty());
+    }
+
+    #[tokio::test]
+    async fn real_http_search_is_safe_inside_async_runtime_and_times_out() {
+        use std::io::{Read, Write};
+        let pool = crate::db::test_pool().await;
+        for slow in [false, false, true] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", server.local_addr().unwrap());
+            let thread = std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut request = [0; 8192];
+                let _ = stream.read(&mut request);
+                if slow {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    return;
+                }
+                let body = serde_json::json!({"embeddings": [vec![0.1_f32; crate::rag::embed::EMBED_DIM]]}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let result = search_at(
+                &pool,
+                "empty",
+                "question",
+                5,
+                endpoint,
+                if slow {
+                    std::time::Duration::from_millis(80)
+                } else {
+                    std::time::Duration::from_secs(2)
+                },
+            )
+            .await;
+            if slow {
+                assert!(
+                    result.is_err(),
+                    "a stalled HTTP response must meet its deadline"
+                );
+            } else {
+                assert!(result.unwrap().is_empty());
+            }
+            thread.join().unwrap();
         }
     }
 
@@ -390,11 +423,9 @@ mod tests {
         assert_eq!(hits[0].chunk_id, "c1");
     }
 
-    /// The cache must serve a pre-invalidation view and then reload after
-    /// invalidation — and, because the key includes the database, two distinct
-    /// in-memory test DBs can't leak chunks into each other.
+    /// Each request receives committed rows, independent of invalidation calls.
     #[test]
-    fn chunk_cache_is_invalidated_and_reloaded() {
+    fn request_snapshots_observe_committed_changes() {
         let pool = tauri::async_runtime::block_on(crate::db::test_pool());
         tauri::async_runtime::block_on(async {
             sqlx::query("INSERT INTO kb_collections (id, name) VALUES ('c1', 'C')")
@@ -421,7 +452,7 @@ mod tests {
         let first = tauri::async_runtime::block_on(load_chunks(&pool, "c1")).unwrap();
         assert_eq!(first.len(), 1);
 
-        // Add a second chunk behind the cache's back — it must still see one.
+        // A later request sees committed additions without explicit invalidation.
         tauri::async_runtime::block_on(async {
             sqlx::query(
                 "INSERT INTO kb_chunks (id, collection_id, document_id, ordinal, content, embedding, model) \
@@ -433,9 +464,12 @@ mod tests {
             .unwrap();
         });
         let stale = tauri::async_runtime::block_on(load_chunks(&pool, "c1")).unwrap();
-        assert_eq!(stale.len(), 1, "cache serves the pre-invalidation view");
+        assert_eq!(
+            stale.len(),
+            2,
+            "each search must read current committed rows"
+        );
 
-        invalidate_chunk_cache(&pool);
         let fresh = tauri::async_runtime::block_on(load_chunks(&pool, "c1")).unwrap();
         assert_eq!(fresh.len(), 2, "invalidation must force a reload");
     }

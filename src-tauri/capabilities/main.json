@@ -7,7 +7,6 @@
   ],
   "permissions": [
     "core:default",
-    "updater:default",
     "process:default",
     "autostart:default",
     "dialog:default"

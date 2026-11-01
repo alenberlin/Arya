@@ -1,7 +1,7 @@
 # Arya development targets. `make verify` is the full local gate and must be
 # green before any milestone closes.
 
-.PHONY: verify verify-front verify-rust verify-sidecar verify-release asr-bench e2e help
+.PHONY: verify verify-front verify-rust verify-sidecar verify-native verify-release asr-bench e2e help
 
 # On macOS, the active MacOSX27.0 SDK ships a libSystem.B.tbd referencing the
 # arm64e.x1 slice. whisper-rs-sys's CMake C-compiler probe can't consume that
@@ -12,7 +12,7 @@
 ifeq ($(shell uname),Darwin)
   ACTIVE_SDK_VERSION := $(shell xcrun --sdk macosx --show-sdk-version 2>/dev/null)
   ifeq ($(ACTIVE_SDK_VERSION),27.0)
-    FALLBACK_SDK := $(shell ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX2*.sdk 2>/dev/null | grep -v 'MacOSX27\.0\.sdk' | sort -V | tail -1)
+    FALLBACK_SDK := $(shell ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX2*.sdk 2>/dev/null | grep -v 'MacOSX27[^/]*\.sdk' | sort -V | tail -1)
     ifneq ($(FALLBACK_SDK),)
       export SDKROOT := $(FALLBACK_SDK)
       $(info verify: SDKROOT=$(SDKROOT) (auto-pinned; active 27.0 SDK has arm64e TBD breakage))
@@ -29,7 +29,13 @@ help:
 	@echo "asr-bench      run the ignored ASR acceptance gates (downloads ~148 MB models; CI gate)"
 	@echo "e2e            run the dev_hooks E2E runner (requires a built debug binary; macOS only)"
 
-verify: verify-front verify-rust verify-sidecar
+verify: verify-front verify-rust verify-sidecar verify-native
+
+# Synthetic native audio fixtures exercise the real Swift writer/ring without TCC access.
+verify-native:
+ifeq ($(shell uname),Darwin)
+	python3 src-tauri/native/system-audio-helper/test-writer.py
+endif
 
 verify-sidecar:
 	pnpm --filter arya-sidecar typecheck
@@ -38,6 +44,7 @@ verify-sidecar:
 verify-front:
 	pnpm brand:check
 	node scripts/scan-keys.mjs
+	node --test scripts/*.test.mjs
 	pnpm check
 	pnpm typecheck
 	pnpm test

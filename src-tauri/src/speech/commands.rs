@@ -1,7 +1,7 @@
 //! Speech-model management for the setup UI.
 //!
 //! Whisper *weights* aren't bundled (they're 78–574 MB); only the engine is.
-//! They download from Hugging Face — lazily on first dictation, or explicitly
+//! They download from Hugging Face explicitly
 //! from the "Speech models" card via [`download_speech_model`], which streams
 //! `speech:download-progress` events so the card can show a real progress bar
 //! instead of a spinner that looks frozen for a 574 MB file.
@@ -86,6 +86,15 @@ pub async fn download_speech_model(app: AppHandle, id: String) -> crate::error::
     .await
     .map_err(crate::error::AryaError::from_display)?;
     emit_done();
+    Ok(())
+}
+
+/// Cancels an in-flight model download; a cancelled partial is never installed.
+#[specta::specta]
+#[tauri::command]
+pub fn cancel_speech_download(app: AppHandle, id: String) -> crate::error::AryaResult<()> {
+    let spec = models::find(&id).ok_or_else(|| format!("unknown model: {id}"))?;
+    models::cancel_download(&models_dir(&app)?.join(spec.file_name));
     Ok(())
 }
 

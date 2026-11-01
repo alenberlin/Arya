@@ -77,7 +77,7 @@ describe("withDepths", () => {
     const sticky = result.find((n) => n.id === "sticky-1");
     expect(sticky?.type).toBe("sticky");
     expect(sticky?.data).toEqual({ text: "reminder", color: "#f3dfa3" });
-    expect((sticky?.data as { depth?: number }).depth).toBeUndefined();
+    expect((sticky?.data as { depth?: number } | undefined)?.depth).toBeUndefined();
   });
 
   it("doesn't let a sticky note's id collide with the tree's parent/child bookkeeping", () => {

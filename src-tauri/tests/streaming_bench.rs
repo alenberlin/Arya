@@ -9,19 +9,12 @@
 //! This verifies the ASR core (the FFI binding + decoding + reset). Wiring into
 //! the live capture path and the pill is verified on-device with a microphone.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use arya_lib::speech::streaming::{SherpaStreamingEngine, StreamingSpeechEngine};
 use arya_lib::speech::wer::word_error_rate;
 use arya_lib::speech::{models, wav, AudioClip};
-
-const REPO: &str =
-    "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/resolve/main";
-const ENCODER: &str = "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx";
-const DECODER: &str = "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx";
-const JOINER: &str = "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx";
-const TOKENS: &str = "tokens.txt";
 
 const JFK_URL: &str = "https://github.com/ggml-org/whisper.cpp/raw/master/samples/jfk.wav";
 const JFK_SHA256: &str = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e";
@@ -33,26 +26,13 @@ fn bench_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/streaming-bench")
 }
 
-/// Fetch a model artifact into `dir` (checksum unpinned — dev-only bench).
-async fn fetch(dir: &Path, file: &str) -> PathBuf {
-    let target = dir.join(file);
-    if !target.exists() {
-        let url = format!("{REPO}/{file}");
-        models::download_verified(&url, &target, "", file)
-            .await
-            .expect("model artifact download");
-    }
-    target
-}
-
 /// Download the model + fixture, load the engine, and return both.
 async fn prepared_engine() -> (SherpaStreamingEngine, AudioClip) {
     let dir = bench_dir();
     tokio::fs::create_dir_all(&dir).await.unwrap();
-    let encoder = fetch(&dir, ENCODER).await;
-    let decoder = fetch(&dir, DECODER).await;
-    let joiner = fetch(&dir, JOINER).await;
-    let tokens = fetch(&dir, TOKENS).await;
+    let paths = models::ensure_streaming_model(&dir)
+        .await
+        .expect("verified streaming model bundle");
 
     let fixture = dir.join("jfk.wav");
     if !fixture.exists() {
@@ -66,8 +46,9 @@ async fn prepared_engine() -> (SherpaStreamingEngine, AudioClip) {
         clip.duration_secs() > 5.0,
         "fixture should be several seconds"
     );
-    let engine = SherpaStreamingEngine::load(&encoder, &decoder, &joiner, &tokens)
-        .expect("streaming engine loads");
+    let engine =
+        SherpaStreamingEngine::load(&paths.encoder, &paths.decoder, &paths.joiner, &paths.tokens)
+            .expect("streaming engine loads");
     (engine, clip)
 }
 

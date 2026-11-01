@@ -1,36 +1,30 @@
 name: security-audit
-
-# Dependency vulnerability scan. Advisory database changes daily, so this runs
-# on a schedule in addition to pushes. Ignored advisories below have been
-# reviewed and confirmed unreachable from Arya's actual dependency graph.
 on:
   push:
     branches: [main]
-    paths: ["**/Cargo.lock", "pnpm-lock.yaml"]
+    paths: ["**/Cargo.lock", "pnpm-lock.yaml", "scripts/security-audit.mjs"]
+  pull_request:
   schedule:
-    - cron: "0 7 * * 1" # Mondays
+    - cron: "0 7 * * 1"
   workflow_dispatch:
-
+permissions:
+  contents: read
 jobs:
-  cargo-audit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-audit --locked
-      # Ignores below are unreachable transitive advisories, reviewed per release.
-      - run: >
-          cargo audit --file src-tauri/Cargo.lock
-          --ignore RUSTSEC-2023-0071
-          --ignore RUSTSEC-2026-0194
-          --ignore RUSTSEC-2026-0195
-
-  pnpm-audit:
-    runs-on: ubuntu-latest
+  audit:
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-      - run: pnpm audit --prod
+          node-version: 24.22.1
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pnpm install --frozen-lockfile
+      - run: cargo install cargo-audit --locked
+      - run: node scripts/security-audit.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dependency-audit
+          path: src-tauri/target/security-audit/
+          if-no-files-found: error

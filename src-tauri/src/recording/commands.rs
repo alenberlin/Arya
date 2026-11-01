@@ -8,7 +8,9 @@ use std::sync::Mutex;
 
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Manager, State};
-use tracing::{debug, warn};
+#[cfg(debug_assertions)]
+use tracing::debug;
+use tracing::warn;
 
 use super::recorder::{Recorder, RecorderState, RecorderStatus, StartSpec};
 use super::settings::{save_generation_settings, GenerationSettings};
@@ -187,6 +189,29 @@ pub async fn start_recording_inner(
         .await;
     }
     spawn_live_preview(app.clone(), recorder.clone(), note_id.clone());
+    if system_started {
+        let app = app.clone();
+        let recorder = recorder.clone();
+        let session = session_id.clone();
+        tauri::async_runtime::spawn(async move {
+            while recorder.status().session_id.as_deref() == Some(&session) {
+                let events = app
+                    .state::<SystemCaptureSlot>()
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                    .map(|capture| capture.poll_events())
+                    .unwrap_or_default();
+                for event in events {
+                    if let crate::audio::system_capture::HelperEvent::Error { message } = event {
+                        let _ = app.emit("recording:system-audio-unavailable", message);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        });
+    }
 
     sqlx::query(
         "UPDATE notes SET processing_status = 'recording',
@@ -268,8 +293,18 @@ pub async fn finish_recording_inner(
         _ => return Err("not recording".into()),
     };
     let elapsed = recorder.elapsed_ms();
-    let final_path = recorder.finish()?;
+    let microphone_finish = recorder.finish();
 
+    // Stop all capture before persistence can fail. Recovery reconciles either
+    // filename if the process exits between rename and database update.
+    let capture = app
+        .state::<SystemCaptureSlot>()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let system_stop = capture.map(|capture| capture.stop());
+    let final_path = microphone_finish?;
     // Mark the microphone artifact final immediately: recorder.finish() already
     // renamed its partial to final on disk, so a crash during the (slower)
     // system-audio stop below must not leave a final file with a 'partial' DB
@@ -289,15 +324,8 @@ pub async fn finish_recording_inner(
     .await
     .map_err(crate::error::AryaError::from_display)?;
 
-    // Stop the system helper (if running) and promote its file.
-    let capture = app
-        .state::<SystemCaptureSlot>()
-        .0
-        .lock()
-        .expect("slot")
-        .take();
-    if let Some(capture) = capture {
-        match capture.stop() {
+    if let Some(result) = system_stop {
+        match result {
             Ok(partial) => {
                 let system_final = partial.with_file_name("system.wav");
                 if std::fs::rename(&partial, &system_final).is_ok() {
@@ -332,7 +360,7 @@ pub async fn finish_recording_inner(
 
     update_session_status(pool, &session_id, "finished", elapsed).await?;
 
-    spawn_processing(app.clone(), pool.clone(), note_id.clone());
+    spawn_session_processing(app.clone(), pool.clone(), session_id)?;
     Ok(note_id)
 }
 
@@ -427,6 +455,18 @@ fn system_artifact_has_audio(size_bytes: u64) -> bool {
 }
 
 async fn cleanup_failed_start(pool: &SqlitePool, session_id: &str, dir: &std::path::Path) {
+    let has_audio = [
+        "microphone.partial.wav",
+        "microphone.wav",
+        "system.partial.wav",
+        "system.wav",
+    ]
+    .iter()
+    .any(|name| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.len() > wav_file::HEADER_LEN));
+    if has_audio {
+        return;
+    } // startup recovery owns already-captured audio
+
     let _ = sqlx::query("DELETE FROM recording_sessions WHERE id = ?1")
         .bind(session_id)
         .execute(pool)
@@ -448,8 +488,7 @@ pub fn retry_processing(
     pool: State<'_, SqlitePool>,
     note_id: String,
 ) -> crate::error::AryaResult<()> {
-    spawn_processing(app, pool.inner().clone(), note_id);
-    Ok(())
+    spawn_processing(app, pool.inner().clone(), note_id)
 }
 
 #[specta::specta]
@@ -467,13 +506,92 @@ pub fn set_generation_settings(
     save_generation_settings(&app, &settings)
 }
 
-pub(super) fn spawn_processing(app: AppHandle, pool: SqlitePool, note_id: String) {
+pub(super) fn spawn_processing(
+    app: AppHandle,
+    pool: SqlitePool,
+    note_id: String,
+) -> crate::error::AryaResult<()> {
     std::thread::Builder::new()
         .name("arya-note-processing".into())
         .spawn(move || {
             let _ = super::processing::process_note(&app, &pool, &note_id);
         })
-        .expect("spawn processing thread");
+        .map_err(crate::error::AryaError::from_display)?;
+    Ok(())
+}
+
+/// Durable generated content retained separately from an actively edited note.
+#[derive(Debug, serde::Serialize, sqlx::FromRow, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingResult {
+    pub session_id: String,
+    pub title: String,
+    pub body_md: String,
+    pub applied: bool,
+    pub summary_note_id: Option<String>,
+    pub created_at: String,
+}
+
+/// List every saved summary for this note's recording sessions.
+#[specta::specta]
+#[tauri::command]
+pub async fn list_recording_results(
+    pool: State<'_, SqlitePool>,
+    note_id: String,
+) -> crate::error::AryaResult<Vec<RecordingResult>> {
+    Ok(sqlx::query_as("SELECT session_id, title, body_md, applied, summary_note_id, created_at FROM recording_results WHERE note_id = ?1 ORDER BY created_at, session_id").bind(note_id).fetch_all(&*pool).await?)
+}
+
+/// Materialize a preserved summary as its own note without replacing authored blocks.
+#[specta::specta]
+#[tauri::command]
+pub async fn create_recording_summary_note(
+    pool: State<'_, SqlitePool>,
+    session_id: String,
+) -> crate::error::AryaResult<String> {
+    create_summary_note(&pool, &session_id).await
+}
+
+async fn create_summary_note(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> crate::error::AryaResult<String> {
+    let mut tx = pool.begin().await?;
+    // Acquire the write reservation before reading the idempotency marker.
+    sqlx::query("UPDATE recording_results SET session_id = session_id WHERE session_id = ?1")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+    let (note_id, title, body, existing): (String, String, String, Option<String>) = sqlx::query_as("SELECT note_id, title, body_md, summary_note_id FROM recording_results WHERE session_id = ?1").bind(session_id).fetch_one(&mut *tx).await?;
+    if let Some(id) = existing {
+        tx.commit().await?;
+        return Ok(id);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO notes (id, title, body_md, parent_note_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))").bind(&id).bind(title).bind(body).bind(note_id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE recording_results SET summary_note_id = ?2 WHERE session_id = ?1")
+        .bind(session_id)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub(super) fn spawn_session_processing(
+    app: AppHandle,
+    pool: SqlitePool,
+    session_id: String,
+) -> crate::error::AryaResult<()> {
+    std::thread::Builder::new()
+        .name("arya-session-processing".into())
+        .spawn(move || {
+            if let Err(error) = super::processing::process_session(&app, &pool, &session_id) {
+                warn!(%error, "recording processing failed");
+            }
+        })
+        .map_err(crate::error::AryaError::from_display)?;
+    Ok(())
 }
 
 #[specta::specta]
@@ -608,6 +726,35 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn preserved_summary_creates_one_canonical_child_note() {
+        let pool = crate::db::test_pool().await;
+        let note = crate::notes::insert_note(&pool, "Authored original")
+            .await
+            .unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO recording_sessions (id,note_id,status,source_mode,sample_rate,channels,started_at,updated_at) VALUES (?1,?2,'finished','microphone',16000,1,'2026-01-01','2026-01-01')").bind(&session).bind(&note.id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO recording_results (session_id,note_id,title,body_md,base_revision) VALUES (?1,?2,'Summary','Saved generation',0)").bind(&session).bind(&note.id).execute(&pool).await.unwrap();
+        let id = create_summary_note(&pool, &session).await.unwrap();
+        assert_eq!(id, create_summary_note(&pool, &session).await.unwrap());
+        let summary = crate::notes::fetch_note_detail(&pool, &id).await.unwrap();
+        assert_eq!(summary.body_md, "Saved generation");
+        assert_eq!(summary.document_json, "");
+        assert_eq!(
+            crate::notes::fetch_note_detail(&pool, &note.id)
+                .await
+                .unwrap()
+                .title,
+            "Authored original"
+        );
+        let parent: String = sqlx::query_scalar("SELECT parent_note_id FROM notes WHERE id = ?1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(parent, note.id);
     }
 
     #[test]

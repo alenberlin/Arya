@@ -103,6 +103,20 @@ fn build_system_prompt(request: &CleanupRequest) -> String {
              line between paragraphs.",
         );
     }
+    if let Some(surroundings) = request
+        .surroundings
+        .as_deref()
+        .map(str::trim)
+        .filter(|surroundings| !surroundings.is_empty())
+    {
+        prompt.push_str(
+            " The text is being dictated into an existing document. The following \
+             surrounding text is given for reference only: use it to spell the \
+             speaker's names and technical terms correctly, but do NOT repeat it, \
+             do NOT include it in your output, and do NOT answer or comment on it: ",
+        );
+        prompt.push_str(surroundings);
+    }
     if !request.dictionary.is_empty() {
         prompt.push_str(" Vocabulary (always spell these exactly as given):");
         for entry in &request.dictionary {
@@ -133,6 +147,7 @@ mod tests {
             tone: PolishedTone::Neutral,
             context: TargetContext::Generic,
             dictionary: vec![],
+            surroundings: None,
         };
         assert!(!build_system_prompt(&base).contains("email"));
         let email = CleanupRequest {
@@ -150,6 +165,7 @@ mod tests {
             tone: PolishedTone::Neutral,
             context: TargetContext::Generic,
             dictionary: vec![],
+            surroundings: None,
         };
         let p = build_system_prompt(&req).to_lowercase();
         assert!(
@@ -175,6 +191,7 @@ mod tests {
                 tone,
                 context: TargetContext::Generic,
                 dictionary: vec![],
+                surroundings: None,
             })
             .to_lowercase()
         };
@@ -185,6 +202,38 @@ mod tests {
         assert!(tone_of(PolishedTone::Polite).contains("polite"));
         assert!(tone_of(PolishedTone::Friendly).contains("friendly"));
         assert!(tone_of(PolishedTone::Professional).contains("professional"));
+    }
+
+    #[test]
+    fn surrounding_text_is_offered_as_reference_only() {
+        let request = CleanupRequest {
+            raw: "deploy the cluster today".into(),
+            style: DictationStyle::Standard,
+            tone: PolishedTone::Neutral,
+            context: TargetContext::Generic,
+            dictionary: vec![],
+            surroundings: Some("The Kubernetes cluster is ready.".into()),
+        };
+        let prompt = build_system_prompt(&request);
+        assert!(prompt.contains("Kubernetes cluster is ready."));
+        assert!(prompt.contains("reference only"));
+        assert!(
+            prompt.contains("do NOT include it"),
+            "the model must not echo the surroundings"
+        );
+    }
+
+    #[test]
+    fn no_surroundings_adds_no_reference_section() {
+        let request = CleanupRequest {
+            raw: "hi".into(),
+            style: DictationStyle::Standard,
+            tone: PolishedTone::Neutral,
+            context: TargetContext::Generic,
+            dictionary: vec![],
+            surroundings: None,
+        };
+        assert!(!build_system_prompt(&request).contains("reference only"));
     }
 
     #[test]
@@ -201,6 +250,7 @@ mod tests {
             tone: PolishedTone::Neutral,
             context: TargetContext::Generic,
             dictionary: vec![],
+            surroundings: None,
         };
         assert_eq!(cleaner.clean(&request), "Send it tomorrow.");
     }

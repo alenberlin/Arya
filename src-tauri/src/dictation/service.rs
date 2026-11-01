@@ -2,15 +2,17 @@
 //! paste, and history.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Manager};
-use tracing::{debug, warn};
+use tracing::debug;
+use tracing::warn;
 
 use super::capture_worker::CaptureWorker;
+use super::history::{self, Attempt};
 use super::profiles::{self, AppProfile};
 use super::settings::DictationSettings;
 use super::{DictationEvent, DictationState, MIN_HOLD_MS};
@@ -22,7 +24,7 @@ use crate::cleanup::{
 use crate::paste::{self, TargetApp};
 use crate::speech::streaming::{self, SherpaStreamingEngine, StreamingSpeechEngine};
 use crate::speech::whisper::WhisperEngine;
-use crate::speech::{engine_cache, models, AudioClip, SpeechEngine, TranscribeOptions};
+use crate::speech::{engine_cache, models, AudioClip, TranscribeOptions};
 use crate::translate;
 
 /// Emitted to the pill at `begin`: where the text will land and the resolved
@@ -35,6 +37,13 @@ struct TargetEvent {
     polish: Polish,
     style: DictationStyle,
     pinned: bool,
+}
+
+/// Acknowledgement from Arya's original focused editor, correlated with one attempt.
+#[derive(Debug)]
+pub struct DeliveryAck {
+    pub outcome: String,
+    pub message: Option<String>,
 }
 
 /// Locking discipline: every `Mutex` below is acquired independently and
@@ -50,7 +59,11 @@ pub struct DictationService {
     recording_since: Mutex<Option<Instant>>,
     /// Captured at hotkey-down: the app the user was in, i.e. the paste target.
     target_app: Mutex<Option<TargetApp>>,
+    attempt_id: Mutex<Option<String>>,
+    delivery_ack: Mutex<Option<(String, std::sync::mpsc::SyncSender<DeliveryAck>)>>,
     busy: AtomicBool,
+    preview_cancel: Arc<AtomicBool>,
+    delivery_cancel: Arc<AtomicBool>,
     /// Bumped on every `begin`; the live-transcription ticker exits when the
     /// generation it was spawned for is superseded, so a stale ticker can't
     /// stream partials into a later recording.
@@ -72,8 +85,6 @@ pub struct DictationService {
 const PARTIAL_INTERVAL_MS: u64 = 1200;
 /// Don't attempt a partial until there's at least this much audio.
 const PARTIAL_MIN_SECS: f64 = 0.4;
-
-static LEVEL_TICKER: OnceLock<()> = OnceLock::new();
 
 /// Bumped on every `show_hud`. A scheduled hide only fires if the epoch is
 /// unchanged when it wakes — so a rapid abort→show (the first half of a
@@ -97,12 +108,26 @@ impl DictationService {
             settings: Mutex::new(settings),
             recording_since: Mutex::new(None),
             target_app: Mutex::new(None),
+            attempt_id: Mutex::new(None),
+            delivery_ack: Mutex::new(None),
             busy: AtomicBool::new(false),
+            preview_cancel: Arc::new(AtomicBool::new(false)),
+            delivery_cancel: Arc::new(AtomicBool::new(false)),
             recording_gen: AtomicU64::new(0),
             session_polish: Mutex::new(None),
             app_profiles: Mutex::new(app_profiles),
             active_stream: Mutex::new(None),
             partial_handle: Mutex::new(None),
+        }
+    }
+
+    /// Accepts one matching acknowledgement; late or duplicate replies cannot affect another attempt.
+    pub fn acknowledge(&self, attempt_id: &str, ack: DeliveryAck) {
+        let mut pending = self.delivery_ack.lock().expect("ack lock");
+        if pending.as_ref().is_some_and(|(id, _)| id == attempt_id) {
+            if let Some((_, sender)) = pending.take() {
+                let _ = sender.try_send(ack);
+            }
         }
     }
 
@@ -125,6 +150,16 @@ impl DictationService {
         let settings = self.settings();
         let pinned = self.app_profiles.lock().expect("profiles lock");
         profiles::resolve(bundle_id, &settings, &pinned)
+    }
+
+    /// Snapshots overrides so a failed persistence operation can restore runtime state.
+    pub fn profiles_snapshot(&self) -> profiles::Overrides {
+        self.app_profiles.lock().expect("profiles lock").clone()
+    }
+
+    /// Restores the previous overrides when a file write did not commit.
+    pub fn restore_profiles(&self, previous: profiles::Overrides) {
+        *self.app_profiles.lock().expect("profiles lock") = previous;
     }
 
     /// Pin `polish` (with the current resolved tone) as the default for the
@@ -162,14 +197,65 @@ impl DictationService {
 
     /// Hotkey down (or toggle on): begin capturing.
     pub fn begin(self: &Arc<Self>, app: &AppHandle) {
-        if self.is_recording() || self.busy.load(Ordering::SeqCst) {
+        if self.is_recording() {
             return;
         }
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // The previous dictation is still being delivered. Returning
+            // silently would discard the user's words with no pill, no error
+            // and no history row, so say what happened instead.
+            emit_state(
+                app,
+                DictationState::Error,
+                Some(
+                    "The previous dictation is still being delivered. Wait a moment, then dictate again."
+                        .into(),
+                ),
+                None,
+            );
+            show_hud(app);
+            hide_hud_soon(app, 1800);
+            return;
+        }
+        // Admission remains exclusive until recording_since is published, including failed starts.
+        let _admission = BusyReset(Arc::clone(self));
         // A prior streaming dictation's feed ticker must be fully stopped before
         // we reset the shared engine for this one.
         self.join_partial_ticker();
         let settings = self.settings();
+        let installed = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| {
+                models::find(&settings.speech_model)
+                    .map(|spec| dir.join("models").join(spec.file_name).exists())
+            })
+            .unwrap_or(false);
+        if !(installed || settings.streaming && streaming::current().is_some()) {
+            report_start_failure(
+                app,
+                "Download the selected speech model in Account → Models before dictating.".into(),
+            );
+            return;
+        }
+        self.preview_cancel.store(false, Ordering::SeqCst);
+        self.delivery_cancel.store(false, Ordering::SeqCst);
         let target = paste::frontmost_app();
+        let attempt_id = uuid::Uuid::new_v4().to_string();
+        *self.attempt_id.lock().expect("attempt lock") = Some(attempt_id.clone());
+        if target.bundle_id.as_deref() == Some(app.config().identifier.as_str()) {
+            let _ = app.emit_to(
+                "main",
+                "dictation:capture-target",
+                serde_json::json!({"attemptId": attempt_id}),
+            );
+        }
+
         // Resolve the per-app profile and tell the pill where the text will land
         // and how it'll be written (polish + tone), plus whether it's pinned.
         let profile = self.resolve_for(target.bundle_id.as_deref());
@@ -198,11 +284,11 @@ impl DictationService {
                 *self.recording_since.lock().expect("since lock") = Some(Instant::now());
                 emit_state(app, DictationState::Recording, None, None);
                 show_hud(app);
-                self.spawn_level_ticker(app.clone());
+                self.spawn_level_ticker(app.clone(), gen);
                 self.spawn_partials(app, gen, &settings);
             }
             Err(message) => {
-                emit_state(app, DictationState::Error, Some(message.to_string()), None);
+                report_start_failure(app, message.to_string());
             }
         }
     }
@@ -269,6 +355,7 @@ impl DictationService {
     /// Join and clear the feed ticker (streaming or whisper) so nothing is still
     /// touching the shared engine before finalize.
     fn join_partial_ticker(&self) {
+        self.preview_cancel.store(true, Ordering::SeqCst);
         let handle = self.partial_handle.lock().expect("handle lock").take();
         if let Some(handle) = handle {
             let _ = handle.join();
@@ -305,7 +392,13 @@ impl DictationService {
 
     /// Live preview via whisper: re-transcribe the audio-so-far on an interval.
     fn run_whisper_partials(&self, app: &AppHandle, generation: u64, settings: &DictationSettings) {
-        let Ok(engine) = self.ensure_engine(app, settings) else {
+        let Some(path) = app.path().app_data_dir().ok().and_then(|dir| {
+            models::find(&settings.speech_model).map(|spec| dir.join("models").join(spec.file_name))
+        }) else {
+            return;
+        };
+        // Preview never loads or downloads a model. First-use finalization owns that work.
+        let Some(engine) = engine_cache::get_cached(&path) else {
             return;
         };
         let options = TranscribeOptions {
@@ -322,7 +415,9 @@ impl DictationService {
             if clip.duration_secs() < PARTIAL_MIN_SECS {
                 continue;
             }
-            if let Ok(transcript) = engine.transcribe(&clip, &options) {
+            if let Ok(transcript) =
+                engine.transcribe_preview(&clip, &options, self.preview_cancel.clone())
+            {
                 let text = transcript.text.trim().to_string();
                 if !text.is_empty() && self.recording_gen.load(Ordering::SeqCst) == generation {
                     let _ = app.emit("dictation:partial", text);
@@ -333,6 +428,22 @@ impl DictationService {
 
     /// Discard the current capture without transcribing (a too-short tap).
     pub fn abort_recording(&self, app: &AppHandle) {
+        self.delivery_cancel.store(true, Ordering::SeqCst);
+        self.preview_cancel.store(true, Ordering::SeqCst);
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _release = Release(&self.busy);
         if self
             .recording_since
             .lock()
@@ -357,10 +468,21 @@ impl DictationService {
     /// transcription/cleanup/paste) onto a pipeline thread so the key release
     /// returns immediately.
     pub fn finish(self: &Arc<Self>, app: &AppHandle, pool: SqlitePool) {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
         let started = match self.recording_since.lock().expect("since lock").take() {
             Some(instant) => instant,
-            None => return,
+            None => {
+                self.busy.store(false, Ordering::SeqCst);
+                return;
+            }
         };
+        self.preview_cancel.store(true, Ordering::SeqCst);
         // Take the backend chosen at `begin` and the feed ticker's handle; every
         // exit path below releases them so the shared engine is left idle.
         let stream = self.active_stream.lock().expect("stream lock").take();
@@ -369,7 +491,13 @@ impl DictationService {
         // the row (history + bundle_id) regardless of which exit branch runs
         // (success, no-recognition, engine failure, …). A graze below still
         // skips history.
-        let target_for_history = self.target_app.lock().expect("target lock").clone();
+        let target_for_history = self
+            .target_app
+            .lock()
+            .expect("target lock")
+            .clone()
+            .unwrap_or_default();
+        let attempt_id = self.attempt_id.lock().expect("attempt lock").take();
 
         if started.elapsed().as_millis() < MIN_HOLD_MS {
             // Graze: too short to be intentional. Cheap — stays on this thread.
@@ -382,6 +510,7 @@ impl DictationService {
             join_ticker(handle);
             emit_state(app, DictationState::Idle, None, None);
             hide_hud_soon(app, 400);
+            self.busy.store(false, Ordering::SeqCst);
             return;
         }
 
@@ -395,25 +524,19 @@ impl DictationService {
             .spawn(move || {
                 // Clears `busy` on every exit, including a panic in the pipeline.
                 let _busy = BusyReset(Arc::clone(&service));
-                // The feed ticker must be fully stopped before we touch the
-                // shared engine to finalize.
+                // Stop the microphone before waiting for cancelled inference;
+                // the capture worker serializes any already queued snapshot.
+                let stopped = service.worker.stop();
                 join_ticker(handle);
-                let bundle_id_str = target_for_history
-                    .as_ref()
-                    .and_then(|t| t.bundle_id.clone());
-                let clip = match service.worker.stop() {
+                let bundle_id_str = target_for_history.bundle_id.clone();
+                let mut attempt = Attempt::new(bundle_id_str.clone());
+                if let Some(id) = attempt_id { attempt.id = id; }
+                let clip = match stopped {
                     Ok(clip) => clip,
                     Err(message) => {
                         warn!(error = %message, held_ms = held_for_ms, "dictation: capture stop failed");
-                        // Even a capture failure is recorded: every dictation
-                        // attempt the user made gets a row, so the history list
-                        // is the source of truth for what they tried to say.
-                        insert_history_blocking(
-                            &pool, "", "(capture failed)", None, None,
-                            bundle_id_str.as_deref(), 0, 0,
-                        ).ok();
-                        emit_state(&app, DictationState::Error, Some(message.to_string()), None);
-                        hide_hud_soon(&app, 1500);
+                        attempt.clean_text = "(capture failed)".into();
+                        report_failed_attempt(&app, &pool, &mut attempt, message.to_string());
                         return;
                     }
                 };
@@ -433,47 +556,46 @@ impl DictationService {
                         "dictation: clip dropped — less than 0.3s after worker.stop"
                     );
                     let placeholder = format!("(very short — {:.2}s of audio)", secs);
-                    insert_history_blocking(
-                        &pool, "", &placeholder, None, None,
-                        bundle_id_str.as_deref(), duration_ms, 0,
-                    ).ok();
-                    emit_state(
-                        &app,
-                        DictationState::Error,
-                        Some("nothing recognized — hold the key while speaking".into()),
-                        None,
-                    );
-                    hide_hud_soon(&app, 2000);
+                    attempt.clean_text = placeholder;
+                    attempt.duration_ms = duration_ms;
+                    report_failed_attempt(&app, &pool, &mut attempt, "Nothing recognized — hold the key while speaking".into());
                     return;
                 }
-                // Run ASR + cleanup + paste. `deliver()` saves the success row
-                // when it runs; the Err branch below writes a placeholder so
-                // the user always sees their attempt in history, even when
-                // nothing got recognized.
-                let clip_secs = clip.duration_secs();
+                attempt.duration_ms = duration_ms;
                 let pipeline_result = match stream {
-                    Some(engine) => service.run_streaming_pipeline(&app, &pool, clip, &engine),
-                    None => service.run_pipeline(&app, &pool, clip),
+                    Some(engine) => service.run_streaming_pipeline(&app, &pool, clip, &engine, &mut attempt, &target_for_history),
+                    None => service.run_pipeline(&app, &pool, clip, &mut attempt, &target_for_history),
                 };
                 match pipeline_result {
-                    Ok(text) => {
+                    Ok(text) if attempt.delivery_status == "confirmed" && attempt.database_saved && !service.worker.limit_reached() => {
                         emit_state(&app, DictationState::Idle, None, Some(text));
                         hide_hud_soon(&app, 900);
                     }
-                    Err(message) => {
-                        warn!(error = %message, duration_ms, "dictation: pipeline returned error");
-                        let placeholder = format!(
-                            "(couldn't recognize — {:.2}s of audio)",
-                            clip_secs
-                        );
-                        insert_history_blocking(
-                            &pool, "", &placeholder, None, None,
-                            bundle_id_str.as_deref(), duration_ms, 0,
-                        ).ok();
-                        emit_state(&app, DictationState::Error, Some(message.to_string()), None);
-                        hide_hud_soon(&app, 2500);
+                    Ok(text) => {
+                        let message = if !attempt.database_saved {
+                            "Text saved to local recovery. History is temporarily unavailable and will retry. Check the target before pasting again.".to_string()
+                        } else if service.worker.limit_reached() && attempt.delivery_status == "confirmed" {
+                            "Recording reached its limit and stopped. Captured text was saved and inserted. Start a new dictation to continue.".to_string()
+                        } else if service.worker.limit_reached() {
+                            format!(
+                                "Recording reached its limit and stopped. {}",
+                                delivery_verdict_hint(attempt.delivery_verdict.as_deref())
+                            )
+                        } else {
+                            delivery_verdict_hint(attempt.delivery_verdict.as_deref()).to_string()
+                        };
+                        emit_state(&app, DictationState::Error, Some(message), Some(text));
+                        if let Some(delay) = saved_notice_timeout(
+                            &attempt.delivery_status,
+                            attempt.database_saved,
+                            service.worker.limit_reached(),
+                        ) {
+                            hide_hud_soon(&app, delay);
+                        }
                     }
+                    Err(message) => report_failed_attempt(&app, &pool, &mut attempt, message.to_string()),
                 }
+
             })
             .expect("spawn dictation pipeline");
     }
@@ -502,7 +624,7 @@ impl DictationService {
         };
         let started = Instant::now();
         let transcript = engine
-            .transcribe(clip, &options)
+            .transcribe_cancellable(clip, &options, self.delivery_cancel.clone())
             .map_err(crate::error::AryaError::from_display)?;
         let asr_ms = started.elapsed().as_millis() as i64;
         Ok((transcript.text.trim().to_string(), asr_ms))
@@ -550,19 +672,25 @@ impl DictationService {
         pool: &SqlitePool,
         clip: &AudioClip,
         raw: String,
-        asr_ms: i64,
+        attempt: &mut Attempt,
+        target: &TargetApp,
     ) -> crate::error::AryaResult<String> {
+        attempt.raw_text = raw.clone();
+        attempt.clean_text = raw.clone();
+        attempt.delivery_status = "saved".into();
+        save_attempt(app, pool, attempt)?;
+        if self.delivery_cancel.load(Ordering::SeqCst) {
+            return Err("Dictation cancelled before insertion".into());
+        }
         let settings = self.settings();
-        let dictionary = fetch_dictionary_blocking(pool)?;
-        let target = self
-            .target_app
-            .lock()
-            .expect("target lock")
-            .clone()
-            .unwrap_or(TargetApp {
-                bundle_id: None,
-                name: None,
-            });
+        // Optional alternate decoding and dictionary lookups cannot precede the raw checkpoint.
+        let (raw, asr_ms) =
+            self.guard_suspicious_transcript(app, &settings, clip, raw, attempt.asr_ms);
+        attempt.asr_ms = asr_ms;
+        let dictionary = fetch_dictionary_blocking(pool).unwrap_or_else(|error| {
+            warn!(%error, "dictation dictionary unavailable; preserving recognized text");
+            Vec::new()
+        });
         // Per-app profile (pin → email default → global) sets the tone; a one-off
         // pill change overrides the polish for just this dictation.
         let profile = self.resolve_for(target.bundle_id.as_deref());
@@ -583,6 +711,9 @@ impl DictationService {
             tone: settings.tone,
             context,
             dictionary,
+            // The text around the caret: context for the rewrite, and the
+            // speaker's own spelling of their names and technical terms.
+            surroundings: target.surroundings.clone(),
         };
         let clean = match polish {
             Polish::Raw => RawCleaner.clean(&request),
@@ -627,18 +758,17 @@ impl DictationService {
             None => (clean.clone(), None, None),
         };
 
-        insert_history_blocking(
-            pool,
-            &raw,
-            &clean,
-            translated.as_deref(),
-            target_lang.as_deref(),
-            target.bundle_id.as_deref(),
-            (clip.duration_secs() * 1000.0) as i64,
-            asr_ms,
-        )
-        .ok();
+        attempt.clean_text = clean;
+        attempt.translated_text = translated;
+        attempt.target_lang = target_lang;
+        save_attempt(app, pool, attempt)?;
 
+        if self.delivery_cancel.load(Ordering::SeqCst) {
+            return Err("Dictation cancelled before insertion".into());
+        }
+        if self.worker.has_capture_gap() {
+            return Err("Audio capture was interrupted or lost samples. The partial transcript was preserved; review it before copying".into());
+        }
         emit_state(app, DictationState::Pasting, None, None);
         // In-app dictation (the target is Arya's own window) cannot go through the
         // OS clipboard/Accessibility path: the note body is a ProseMirror
@@ -648,11 +778,58 @@ impl DictationService {
         // text to the focused editor in the main window instead — it inserts
         // through its own API and integrates with undo. History is already saved
         // above, so if no field is focused the words are still never lost.
-        if target.bundle_id.as_deref() == Some(app.config().identifier.as_str()) {
-            let _ = app.emit("dictation:insert", &final_text);
+        let report = if target.bundle_id.as_deref() == Some(app.config().identifier.as_str()) {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            *self.delivery_ack.lock().expect("ack lock") = Some((attempt.id.clone(), sender));
+            let sent = app.emit_to(
+                "main",
+                "dictation:insert",
+                serde_json::json!({"attemptId": attempt.id, "text": final_text}),
+            );
+            let ack = if sent.is_ok() {
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .ok()
+            } else {
+                None
+            };
+            *self.delivery_ack.lock().expect("ack lock") = None;
+            match ack {
+                Some(DeliveryAck { outcome, message }) if outcome == "failed" => {
+                    return Err(message
+                        .unwrap_or_else(|| "The original editor is no longer available".into())
+                        .into())
+                }
+                Some(DeliveryAck { outcome, .. }) if outcome == "confirmed" => {
+                    paste::DeliveryReport {
+                        verdict: paste::DeliveryVerdict::Inserted,
+                        mechanism: None,
+                    }
+                }
+                _ => paste::DeliveryReport {
+                    verdict: paste::DeliveryVerdict::Unverified,
+                    mechanism: None,
+                },
+            }
         } else {
-            paste::paste_text(&final_text).map_err(crate::error::AryaError::from_display)?;
-        }
+            paste::paste_text(target, &final_text).map_err(crate::error::AryaError::from_display)?
+        };
+        attempt.delivery_status = report.verdict.status().into();
+        attempt.delivery_verdict = Some(report.verdict.as_str().into());
+        attempt.delivery_mechanism = report.mechanism.map(|mechanism| mechanism.as_str().into());
+        // Not debug-gated: this is the delivery summary we need when diagnosing a
+        // release build that fails to insert. `tracing`'s release filter decides
+        // whether it is emitted.
+        debug!(
+            verdict = report.verdict.as_str(),
+            mechanism = report
+                .mechanism
+                .map(|mechanism| mechanism.as_str())
+                .unwrap_or("-"),
+            landed = report.verdict.landed(),
+            "dictation: delivery finished"
+        );
+        save_attempt(app, pool, attempt)?;
         Ok(final_text)
     }
 
@@ -662,6 +839,8 @@ impl DictationService {
         app: &AppHandle,
         pool: &SqlitePool,
         clip: AudioClip,
+        attempt: &mut Attempt,
+        target: &TargetApp,
     ) -> crate::error::AryaResult<String> {
         let settings = self.settings();
         let (raw, asr_ms) = self.transcribe_whisper(app, &settings, &clip)?;
@@ -673,8 +852,8 @@ impl DictationService {
             );
             return Err("nothing recognized — is the microphone picking up audio?".into());
         }
-        let (raw, asr_ms) = self.guard_suspicious_transcript(app, &settings, &clip, raw, asr_ms);
-        self.deliver(app, pool, &clip, raw, asr_ms)
+        attempt.asr_ms = asr_ms;
+        self.deliver(app, pool, &clip, raw, attempt, target)
     }
 
     /// The streaming pipeline: the live ticker has already fed most of the audio,
@@ -686,6 +865,8 @@ impl DictationService {
         pool: &SqlitePool,
         clip: AudioClip,
         engine: &SherpaStreamingEngine,
+        attempt: &mut Attempt,
+        target: &TargetApp,
     ) -> crate::error::AryaResult<String> {
         let started = Instant::now();
         engine.feed_up_to(&clip.samples);
@@ -693,10 +874,8 @@ impl DictationService {
         let streaming_ms = started.elapsed().as_millis() as i64;
         let raw = raw.trim().to_string();
         if !raw.is_empty() {
-            let settings = self.settings();
-            let (raw, asr_ms) =
-                self.guard_suspicious_transcript(app, &settings, &clip, raw, streaming_ms);
-            return self.deliver(app, pool, &clip, raw, asr_ms);
+            attempt.asr_ms = streaming_ms;
+            return self.deliver(app, pool, &clip, raw, attempt, target);
         }
         // Streaming produced nothing (silence or a transient) — fall back to the
         // proven whisper path. This used to silently swallow a recognized-failure
@@ -716,16 +895,8 @@ impl DictationService {
             );
             return Err("nothing recognized — is the microphone picking up audio?".into());
         }
-        let (raw, asr_ms) = self.guard_suspicious_transcript(app, &settings, &clip, raw, asr_ms);
-        self.deliver(app, pool, &clip, raw, asr_ms)
-    }
-
-    fn ensure_engine(
-        &self,
-        app: &AppHandle,
-        settings: &DictationSettings,
-    ) -> crate::error::AryaResult<Arc<WhisperEngine>> {
-        self.ensure_engine_for_model(app, &settings.speech_model)
+        attempt.asr_ms = asr_ms;
+        self.deliver(app, pool, &clip, raw, attempt, target)
     }
 
     fn ensure_engine_for_model(
@@ -742,33 +913,48 @@ impl DictationService {
             .join("models");
         let target = models_dir.join(spec.file_name);
         if !target.exists() {
-            emit_state(app, DictationState::PreparingModel, None, None);
-            tauri::async_runtime::block_on(models::ensure_model(spec, &models_dir))
-                .map_err(crate::error::AryaError::from_display)?;
+            return Err("Speech model unavailable. Download it in Account → Models.".into());
         }
         // Share the process-wide engine cache with note transcription so a
         // model used by both is loaded into memory only once.
         engine_cache::get_or_load(&target).map_err(crate::error::AryaError::from_display)
     }
 
-    /// One global ticker publishes live levels to the HUD. It only emits while
-    /// recording; when idle it polls slowly instead of pushing 20 Hz events for
-    /// the whole life of the app.
-    fn spawn_level_ticker(self: &Arc<Self>, app: AppHandle) {
+    /// Spawn a fresh per-dictation level ticker. Mirrors the `spawn_partials`
+    /// pattern (re)spawned on every `begin`, instead of being a process-global
+    /// one-shot — previously a single panicked `OnceLock`-guarded thread left
+    /// the audio meter frozen at the floor for the rest of the process, with
+    /// no recovery without an app restart. The thread exits when its recording
+    /// generation is superseded or `is_recording()` becomes false; the next
+    /// `begin()` spawns its own. Brief overlaps between an outgoing and an
+    /// incoming ticker are harmless — the HUD's level handler is a pure
+    /// `Math.max` and just takes whichever value is freshest.
+    fn spawn_level_ticker(self: &Arc<Self>, app: AppHandle, generation: u64) {
         let service = Arc::clone(self);
-        LEVEL_TICKER.get_or_init(move || {
-            std::thread::Builder::new()
-                .name("arya-level-ticker".into())
-                .spawn(move || loop {
-                    if service.is_recording() {
-                        let _ = app.emit("dictation:level", service.worker.level());
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::Builder::new()
+            .name("arya-level-ticker".into())
+            .spawn(move || {
+                while service.is_recording()
+                    && service.recording_gen.load(Ordering::SeqCst) == generation
+                {
+                    if service.worker.limit_reached() || service.worker.has_capture_gap() {
+                        if let Some(state) = app.try_state::<Arc<Mutex<super::keytap::TapState>>>()
+                        {
+                            if let Ok(mut state) = state.lock() {
+                                state.reset();
+                            }
+                        }
+                        let _ = app.emit("dictation:hands-free", false);
+                        if let Some(pool) = app.try_state::<SqlitePool>() {
+                            service.finish(&app, pool.inner().clone());
+                        }
+                        break;
                     }
-                })
-                .expect("spawn level ticker");
-        });
+                    let _ = app.emit("dictation:level", service.worker.level());
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            })
+            .expect("spawn level ticker");
     }
 }
 
@@ -811,8 +997,8 @@ fn spawn_streaming_prepare(app: AppHandle) {
         .expect("spawn streaming prepare");
 }
 
-fn emit_state(
-    app: &AppHandle,
+fn emit_state<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     state: DictationState,
     message: Option<String>,
     text: Option<String>,
@@ -829,7 +1015,14 @@ fn emit_state(
     );
 }
 
-fn show_hud(app: &AppHandle) {
+fn report_start_failure<R: tauri::Runtime>(app: &AppHandle<R>, message: String) {
+    // A failed start still owns a new notice: invalidate an older delayed hide
+    // and surface the error even when the previous HUD was already dismissed.
+    show_hud(app);
+    emit_state(app, DictationState::Error, Some(message), None);
+}
+
+fn show_hud<R: tauri::Runtime>(app: &AppHandle<R>) {
     HUD_EPOCH.fetch_add(1, Ordering::SeqCst);
     if let Some(hud) = app.get_webview_window("hud") {
         let _ = hud.set_always_on_top(true);
@@ -844,11 +1037,21 @@ fn hide_hud_soon(app: &AppHandle, delay_ms: u64) {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             // A newer show since we were scheduled means the pill is wanted again
             // (double-tap, or a fresh dictation) — leave it up.
-            if HUD_EPOCH.load(Ordering::SeqCst) == epoch {
-                let _ = hud.hide();
-            }
+            let handle = hud.app_handle().clone();
+            let _ = handle.run_on_main_thread(move || {
+                if HUD_EPOCH.load(Ordering::SeqCst) == epoch {
+                    let _ = hud.hide();
+                }
+            });
         });
     }
+}
+
+// A successfully saved but unverifiable paste should not obstruct the target
+// indefinitely. Failures, truncated captures and recovery-only writes still
+// require acknowledgement; history retains the unconfirmed delivery status.
+fn saved_notice_timeout(status: &str, database_saved: bool, capture_limited: bool) -> Option<u64> {
+    (status == "unconfirmed" && database_saved && !capture_limited).then_some(8_000)
 }
 
 fn fetch_dictionary_blocking(pool: &SqlitePool) -> crate::error::AryaResult<Vec<DictionaryEntry>> {
@@ -870,37 +1073,63 @@ fn fetch_dictionary_blocking(pool: &SqlitePool) -> crate::error::AryaResult<Vec<
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn insert_history_blocking(
+fn save_attempt(
+    app: &AppHandle,
     pool: &SqlitePool,
-    raw: &str,
-    clean: &str,
-    translated: Option<&str>,
-    target_lang: Option<&str>,
-    bundle_id: Option<&str>,
-    duration_ms: i64,
-    asr_ms: i64,
-) -> crate::error::AryaResult<()> {
-    tauri::async_runtime::block_on(async {
-        sqlx::query(
-            "INSERT INTO dictation_history
-                 (id, raw_text, clean_text, translated_text, target_lang, app_bundle_id,
-                  duration_ms, asr_ms, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(raw)
-        .bind(clean)
-        .bind(translated)
-        .bind(target_lang)
-        .bind(bundle_id)
-        .bind(duration_ms)
-        .bind(asr_ms)
-        .execute(pool)
-        .await
-        .map(|_| ())
-        .map_err(crate::error::AryaError::from_display)
-    })
+    attempt: &mut Attempt,
+) -> crate::error::AryaResult<bool> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(crate::error::AryaError::from_display)?;
+    let stored = tauri::async_runtime::block_on(history::persist(&dir, pool, attempt))?;
+    attempt.database_saved = stored;
+    let _ = app.emit("dictation:history-changed", &attempt.id);
+    Ok(stored)
+}
+
+/// What a delivery verdict means for the user, in plain language.
+fn delivery_verdict_hint(verdict: Option<&str>) -> &'static str {
+    match verdict {
+        Some("inserted") => "Text was inserted.",
+        Some("anchor_mismatch") => "Text was inserted, but its exact position could not be confirmed. Check the target before pasting again.",
+        Some("unverified") => "The text was sent, but this app does not report what it received. Check the target before pasting again.",
+        Some("transcript_region_removed") => "This app accepted the text and then discarded it. Copy the transcript below.",
+        Some("blocked") => "This app does not accept pasted text. Copy the transcript below.",
+        Some("failed") => "The text could not be delivered to the target. Copy the transcript below.",
+        _ => "Saved in history. Check the target before pasting again; insertion could not be confirmed.",
+    }
+}
+
+fn report_failed_attempt(
+    app: &AppHandle,
+    pool: &SqlitePool,
+    attempt: &mut Attempt,
+    message: String,
+) {
+    let message = match attempt.delivery_status.as_str() {
+        "confirmed" => format!("Text was inserted. {message}. Do not paste it again"),
+        "unconfirmed" => format!(
+            "{message}. Text may already be inserted; check the target before pasting again"
+        ),
+        _ => {
+            attempt.delivery_status = "failed".into();
+            attempt.delivery_verdict = Some("failed".into());
+            message
+        }
+    };
+    attempt.error = Some(message.clone());
+    let text = attempt
+        .translated_text
+        .as_ref()
+        .unwrap_or(&attempt.clean_text)
+        .clone();
+    let message = match save_attempt(app, pool, attempt) {
+        Ok(true) => format!("{message}. Saved in dictation history."),
+        Ok(false) => format!("{message}. Saved in local recovery; history will retry."),
+        Err(error) => format!("{message}. {error}. Copy the text below before closing."),
+    };
+    emit_state(app, DictationState::Error, Some(message), Some(text));
 }
 
 fn should_replace_suspicious_transcript(primary: &str, alternate: &str) -> bool {
@@ -935,6 +1164,48 @@ fn normalized_tokens(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_start_invalidates_old_notice_and_emits_no_prior_text() {
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+        use tauri::Listener;
+        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+        let _hud = tauri::WebviewWindowBuilder::new(&app, "hud", Default::default())
+            .build()
+            .unwrap();
+        // MockRuntime's visibility methods are no-ops and is_visible always
+        // returns true. This test covers notice ownership and event payload;
+        // native visibility requires a separate running-app check.
+        let prior_epoch = HUD_EPOCH.load(Ordering::SeqCst);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = events.clone();
+        app.listen("dictation:state", move |event| {
+            received
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
+        });
+        report_start_failure(app.handle(), "Microphone unavailable".into());
+        assert!(HUD_EPOCH.load(Ordering::SeqCst) > prior_epoch);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["state"], "error");
+        assert_eq!(events[0]["message"], "Microphone unavailable");
+        assert!(events[0]["text"].is_null());
+    }
+
+    #[test]
+    fn only_saved_unconfirmed_delivery_notices_expire() {
+        assert_eq!(
+            saved_notice_timeout("unconfirmed", true, false),
+            Some(8_000)
+        );
+        assert_eq!(saved_notice_timeout("unconfirmed", false, false), None);
+        assert_eq!(saved_notice_timeout("unconfirmed", true, true), None);
+        for status in ["failed", "saved", "confirmed", "pending"] {
+            assert_eq!(saved_notice_timeout(status, true, false), None);
+        }
+    }
 
     #[test]
     fn busy_reset_clears_busy_during_unwind() {
@@ -976,5 +1247,33 @@ mod tests {
             "I want you to be fucked.",
             "I want you to be fucking serious.",
         ));
+    }
+
+    #[test]
+    fn every_delivery_verdict_has_a_user_facing_hint() {
+        for verdict in [
+            "inserted",
+            "anchor_mismatch",
+            "transcript_region_removed",
+            "unverified",
+            "blocked",
+            "failed",
+        ] {
+            let hint = delivery_verdict_hint(Some(verdict));
+            assert!(!hint.is_empty(), "{verdict} needs a hint");
+            assert_ne!(hint, delivery_verdict_hint(None));
+        }
+    }
+
+    #[test]
+    fn verdicts_that_landed_the_text_say_so() {
+        assert!(delivery_verdict_hint(Some("inserted")).contains("inserted"));
+        assert!(delivery_verdict_hint(Some("anchor_mismatch")).contains("inserted"));
+        for verdict in ["transcript_region_removed", "blocked", "failed"] {
+            assert!(
+                delivery_verdict_hint(Some(verdict)).contains("Copy the transcript"),
+                "{verdict} must offer the transcript"
+            );
+        }
     }
 }

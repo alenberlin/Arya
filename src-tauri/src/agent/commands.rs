@@ -97,8 +97,11 @@ pub async fn agent_create_session_inner(
 #[specta::specta]
 #[tauri::command]
 pub async fn agent_list_sessions(
+    app: AppHandle,
+    runtime: State<'_, AgentRuntime>,
     pool: State<'_, SqlitePool>,
 ) -> crate::error::AryaResult<Vec<AgentSession>> {
+    runtime.recover_pending(&app, &pool).await?;
     sqlx::query_as::<_, AgentSession>(
         "SELECT id, title, model, mode, created_at, updated_at
          FROM agent_sessions ORDER BY updated_at DESC",
@@ -111,9 +114,12 @@ pub async fn agent_list_sessions(
 #[specta::specta]
 #[tauri::command]
 pub async fn agent_get_messages(
+    app: AppHandle,
+    runtime: State<'_, AgentRuntime>,
     pool: State<'_, SqlitePool>,
     session_id: String,
 ) -> crate::error::AryaResult<Vec<AgentMessage>> {
+    runtime.recover_pending(&app, &pool).await?;
     sqlx::query_as::<_, AgentMessage>(
         "SELECT id, role, content_json, created_at
          FROM agent_messages WHERE session_id = ?1 ORDER BY created_at",
@@ -222,6 +228,7 @@ pub async fn agent_send_inner(
     session_id: String,
     text: String,
 ) -> crate::error::AryaResult<()> {
+    runtime.recover_pending(app, pool).await?;
     let session = sqlx::query_as::<_, AgentSession>(
         "SELECT id, title, model, mode, created_at, updated_at FROM agent_sessions WHERE id = ?1",
     )
@@ -469,8 +476,8 @@ mod tests {
             session_id.clone(),
             super::super::TurnAccumulator {
                 text: "partial".into(),
-                reasoning: String::new(),
                 tools: vec![],
+                ..Default::default()
             },
         );
 

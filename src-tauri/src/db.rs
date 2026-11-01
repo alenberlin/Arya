@@ -29,12 +29,8 @@ pub async fn init_pool(path: &Path) -> Result<SqlitePool, DbError> {
         // status, RAG reindex) can write concurrently under WAL.
         .busy_timeout(std::time::Duration::from_secs(5))
         .foreign_keys(true)
-        // WAL already gives crash safety, so NORMAL synchronous avoids an fsync
-        // on every commit (FULL is redundant with WAL). A modest page cache and
-        // memory-mapped I/O — both caps, not reservations — keep KB/RAG scans
-        // fast without a fixed memory tax. TEMP store in MEMORY keeps RAG/KB
-        // scratch tables off disk for short-lived aggregations.
-        .pragma("synchronous", "NORMAL")
+        // FULL syncs each WAL commit rather than deferring acknowledged writes to a checkpoint.
+        .pragma("synchronous", "FULL")
         .pragma("cache_size", "-64000")
         .pragma("mmap_size", "268435456")
         .pragma("temp_store", "MEMORY");

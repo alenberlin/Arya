@@ -50,17 +50,37 @@ fn profiles_path(config_dir: &Path) -> PathBuf {
     config_dir.join("dictation-app-profiles.json")
 }
 
-pub fn load(config_dir: &Path) -> Overrides {
-    std::fs::read_to_string(profiles_path(config_dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+/// Loads explicit app overrides; malformed files are reported rather than overwritten.
+pub fn load_checked(config_dir: &Path) -> std::io::Result<Overrides> {
+    let raw = match std::fs::read(profiles_path(config_dir)) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Overrides::default())
+        }
+        Err(error) => return Err(error),
+    };
+    serde_json::from_slice(&raw).map_err(std::io::Error::other)
 }
 
+/// Saves all overrides atomically and refuses to replace unreadable originals implicitly.
 pub fn save(config_dir: &Path, overrides: &Overrides) -> std::io::Result<()> {
-    std::fs::create_dir_all(config_dir)?;
-    let raw = serde_json::to_string_pretty(overrides).expect("profiles serialize");
-    std::fs::write(profiles_path(config_dir), raw)
+    load_checked(config_dir)?;
+    let raw = serde_json::to_vec_pretty(overrides).map_err(std::io::Error::other)?;
+    super::settings::atomic_write(&profiles_path(config_dir), &raw)
+}
+
+/// Explicit recovery preserves corrupt profile bytes before replacing them with an empty map.
+pub fn restore_corrupt(config_dir: &Path) -> std::io::Result<()> {
+    if load_checked(config_dir).is_ok() {
+        return Ok(());
+    }
+    let raw = std::fs::read(profiles_path(config_dir))?;
+    let backup = config_dir.join(format!(
+        "dictation-app-profiles.corrupt-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    super::settings::atomic_write(&backup, &raw)?;
+    super::settings::atomic_write(&profiles_path(config_dir), b"{}")
 }
 
 #[cfg(test)]
@@ -122,7 +142,7 @@ mod tests {
             },
         );
         save(&dir, &o).unwrap();
-        let loaded = load(&dir);
+        let loaded = load_checked(&dir).unwrap();
         assert_eq!(
             loaded.get("com.tinyspeck.slackmacgap").unwrap().polish,
             Polish::Clean

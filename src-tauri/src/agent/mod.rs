@@ -3,7 +3,9 @@
 
 pub mod commands;
 pub mod ecosystem;
+mod persistence;
 pub mod sidecar;
+pub use sidecar::run_bundle_smoke_if_requested;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,6 +23,7 @@ use sidecar::{Sidecar, WriteMode};
 pub struct AgentRuntime {
     sidecars: Mutex<HashMap<WriteMode, Arc<Sidecar>>>,
     accumulators: Mutex<HashMap<String, TurnAccumulator>>,
+    persistence_lock: tokio::sync::Mutex<()>,
     /// Bumped whenever a sidecar is (re)spawned; the scheduler watches it to
     /// reconnect MCP servers into a freshly spawned sidecar.
     spawn_generation: AtomicU64,
@@ -35,8 +38,9 @@ pub struct AgentRuntime {
 #[derive(Default, Clone)]
 struct TurnAccumulator {
     text: String,
-    reasoning: String,
     tools: Vec<Value>,
+    id: String,
+    terminal: Option<Value>,
 }
 
 impl AgentRuntime {
@@ -139,6 +143,10 @@ impl AgentRuntime {
         let sidecar = self.get_or_spawn(app, mode)?;
         // No map lock held here — the blocking round-trip can't serialize
         // other commands (cancel/steer) for this mode.
+        sidecar.request(
+            "providers.configure",
+            serde_json::json!({ "ollamaUrl": crate::provider::ollama_url() }),
+        )?;
         sidecar.request(method, params)
     }
 
@@ -164,6 +172,59 @@ impl AgentRuntime {
         self.clear_session_state(session_id);
     }
 
+    /// Flush failed completions and replay interrupted turns before exposing history.
+    pub async fn recover_pending(
+        &self,
+        app: &AppHandle,
+        pool: &SqlitePool,
+    ) -> crate::error::AryaResult<()> {
+        let dir = agent_pending_dir(app)?;
+        self.recover_pending_at(&dir, pool).await
+    }
+
+    async fn recover_pending_at(
+        &self,
+        dir: &std::path::Path,
+        pool: &SqlitePool,
+    ) -> crate::error::AryaResult<()> {
+        let _persistence = self.persistence_lock.lock().await;
+        let sidecar_alive = self.sidecar_alive(WriteMode::Sandboxed);
+        let snapshots: Vec<(String, TurnAccumulator)> = self
+            .accumulators
+            .lock()
+            .expect("acc lock")
+            .iter()
+            .map(|(id, acc)| (id.clone(), acc.clone()))
+            .collect();
+        for (session_id, acc) in &snapshots {
+            if acc.terminal.is_some() || !sidecar_alive {
+                let turn = pending_turn(session_id, acc);
+                persistence::journal(dir, &turn)?;
+                persistence::commit(pool, &turn).await?;
+                persistence::remove_journal(dir, &turn.id)?;
+                self.remove_completed_accumulator(session_id, &turn.id);
+            }
+        }
+        let active = self
+            .accumulators
+            .lock()
+            .expect("acc lock")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        persistence::recover(pool, dir, &active).await
+    }
+
+    fn remove_completed_accumulator(&self, session_id: &str, turn_id: &str) {
+        let mut accumulators = self.accumulators.lock().expect("acc lock");
+        if accumulators
+            .get(session_id)
+            .is_some_and(|acc| acc.id == turn_id)
+        {
+            accumulators.remove(session_id);
+        }
+    }
+
     pub fn clear_session_state(&self, session_id: &str) {
         self.accumulators
             .lock()
@@ -185,111 +246,113 @@ pub fn agent_workspace(app: &AppHandle) -> crate::error::AryaResult<std::path::P
 const MAX_ACC_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ACC_TOOLS: usize = 2000;
 
-/// Routes a sidecar event: forward to the UI, accumulate, and persist the
-/// assistant message when the turn finishes.
+fn agent_pending_dir(app: &AppHandle) -> crate::error::AryaResult<std::path::PathBuf> {
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(crate::error::AryaError::from_display)?
+        .join("agent/pending"))
+}
+
+fn pending_turn(session_id: &str, acc: &TurnAccumulator) -> persistence::PendingTurn {
+    persistence::PendingTurn {
+        id: acc.id.clone(),
+        session_id: session_id.to_string(),
+        content: serde_json::json!({"text":acc.text, "reasoning":Value::Null, "tools":acc.tools}),
+        finish_reason: acc
+            .terminal
+            .as_ref()
+            .and_then(|event| event.get("finishReason"))
+            .and_then(Value::as_str)
+            .unwrap_or("interrupted")
+            .to_string(),
+    }
+}
+
+/// Journals sanitized output before display and acknowledges completion only after commit.
 fn handle_event(app: &AppHandle, params: &Value) {
-    let Some(session_id) = params.get("sessionId").and_then(|v| v.as_str()) else {
+    let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
         return;
     };
     let Some(event) = params.get("event") else {
         return;
     };
-    let kind = event.get("kind").and_then(|k| k.as_str()).unwrap_or("");
-
-    // Streaming events (text-delta / reasoning-delta / tool-call / tool-result)
-    // are emitted immediately so the UI can render them in real time. The
-    // `turn-finished` event is special — it must NOT be emitted until the
-    // assistant message has been committed to the DB, otherwise the UI's
-    // post-turn `agentGetMessages` refetch races the INSERT and returns a
-    // session with no assistant row, which then looks like the answer
-    // vanished for a split second.
-    let emit_after = kind == "turn-finished";
-    if !emit_after {
-        let _ = app.emit("agent:event", params.clone());
-    }
-
+    let kind = event.get("kind").and_then(Value::as_str).unwrap_or("");
     let runtime = app.state::<AgentRuntime>();
+    // Serialize complete journal/commit/removal transitions with retry and restart recovery.
+    let _persistence = tauri::async_runtime::block_on(runtime.persistence_lock.lock());
     let mut accumulators = runtime.accumulators.lock().expect("acc lock");
-    let acc = accumulators.entry(session_id.to_string()).or_default();
+    let acc = accumulators
+        .entry(session_id.to_string())
+        .or_insert_with(|| TurnAccumulator {
+            id: uuid::Uuid::new_v4().to_string(),
+            ..Default::default()
+        });
     match kind {
         "text-delta" => {
-            if let Some(delta) = event.get("delta").and_then(|d| d.as_str()) {
-                if acc.text.len() < MAX_ACC_BYTES {
+            if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                if acc.text.len() + delta.len() <= MAX_ACC_BYTES {
                     acc.text.push_str(delta);
                 }
             }
         }
-        "reasoning-delta" => {
-            if let Some(delta) = event.get("delta").and_then(|d| d.as_str()) {
-                if acc.reasoning.len() < MAX_ACC_BYTES {
-                    acc.reasoning.push_str(delta);
-                }
-            }
-        }
+        // Reasoning and raw tool payloads are not retained, even from an old sidecar.
+        "reasoning-delta" => return,
         "tool-call" => {
             if acc.tools.len() < MAX_ACC_TOOLS {
-                acc.tools.push(event.clone());
+                let mut tool = event.clone();
+                tool["args"] = Value::String("[arguments omitted from history]".into());
+                acc.tools.push(tool);
             }
         }
         "tool-result" => {
-            // Attach the result to its call entry when present.
-            let call_id = event.get("callId").cloned();
-            if let (Some(call_id), Some(result)) = (call_id, event.get("result")) {
-                for tool in acc.tools.iter_mut() {
-                    if tool.get("callId") == Some(&call_id) {
-                        tool["result"] = result.clone();
-                    }
+            for tool in &mut acc.tools {
+                if tool.get("callId") == event.get("callId") {
+                    tool["result"] = Value::String("[output omitted from history]".into());
                 }
             }
         }
-        "turn-finished" => {
-            let finished = std::mem::take(acc);
-            accumulators.remove(session_id);
+        "turn-finished" => acc.terminal = Some(event.clone()),
+        _ => {
             drop(accumulators);
-            let content = serde_json::json!({
-                "text": finished.text,
-                "reasoning": if finished.reasoning.is_empty() { Value::Null } else { Value::String(finished.reasoning.clone()) },
-                "tools": finished.tools,
-            });
-            let pool = app.state::<SqlitePool>().inner().clone();
-            let session_id = session_id.to_string();
-            // Persist synchronously: this runs on the sidecar's reader thread
-            // (not the async runtime), so the row commits before the UI's
-            // post-turn re-fetch. A detached spawn could lose that race and the
-            // assistant message would appear only on the next refresh.
-            let _ = tauri::async_runtime::block_on(async {
-                sqlx::query(
-                    "INSERT INTO agent_messages (id, session_id, role, content_json, created_at)
-                     VALUES (?1, ?2, 'assistant', ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-                )
-                .bind(uuid::Uuid::new_v4().to_string())
-                .bind(&session_id)
-                .bind(content.to_string())
-                .execute(&pool)
-                .await?;
-                sqlx::query(
-                    "UPDATE agent_sessions SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
-                )
-                .bind(&session_id)
-                .execute(&pool)
-                .await?;
-                // The turn actually finished — complete any routine run tied to
-                // this session (its status is no longer just "message accepted").
-                sqlx::query(
-                    "UPDATE routine_runs SET status = 'done', detail = NULL
-                     WHERE session_id = ?1 AND status = 'running'",
-                )
-                .bind(&session_id)
-                .execute(&pool)
-                .await
-            });
-            // Now that the row is committed, the UI's post-turn refetch will
-            // see it. Emit the event AFTER the INSERT so we never lose the
-            // race against `agentGetMessages`.
             let _ = app.emit("agent:event", params.clone());
+            return;
         }
-        _ => {}
     }
+    let snapshot = acc.clone();
+    drop(accumulators);
+    let result = (|| -> crate::error::AryaResult<()> {
+        let dir = agent_pending_dir(app)?;
+        let turn = pending_turn(session_id, &snapshot);
+        persistence::journal(&dir, &turn)?;
+        if kind == "turn-finished" {
+            let pool = app.state::<SqlitePool>().inner().clone();
+            tauri::async_runtime::block_on(persistence::commit(&pool, &turn))?;
+            // A leftover journal is safe: replay uses the stable message UUID.
+            if let Err(error) = persistence::remove_journal(&dir, &turn.id) {
+                tracing::warn!(%error, "could not remove committed agent journal");
+            }
+            runtime.remove_completed_accumulator(session_id, &turn.id);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = app.emit("agent:event", serde_json::json!({"sessionId":session_id,"event":{
+            "kind":"persistence-failed", "message":"Agent output could not be saved. Keep this window open, copy the response, and retry saving.",
+            "text":snapshot.text, "finished":kind == "turn-finished"
+        }}));
+        if kind == "turn-finished" {
+            return;
+        }
+    }
+    let mut safe_params = params.clone();
+    if kind == "tool-call" {
+        safe_params["event"]["args"] = Value::String("[arguments omitted from history]".into());
+    }
+    if kind == "tool-result" {
+        safe_params["event"]["result"] = Value::String("[output omitted from history]".into());
+    }
+    let _ = app.emit("agent:event", safe_params);
 }
 
 #[cfg(test)]
@@ -303,8 +366,8 @@ mod tests {
             "session-1".to_string(),
             TurnAccumulator {
                 text: "partial".to_string(),
-                reasoning: String::new(),
                 tools: vec![],
+                ..Default::default()
             },
         );
 
@@ -318,5 +381,58 @@ mod tests {
                 .contains_key("session-1"),
             "deleting a session must drop any unfinished assistant-turn buffer"
         );
+    }
+}
+
+#[cfg(test)]
+mod persistence_concurrency_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn simultaneous_recovery_preserves_one_complete_turn() {
+        let runtime = AgentRuntime::default();
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO agent_sessions VALUES ('s','Session','ollama:test','sandboxed','now','now')").execute(&pool).await.unwrap();
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        runtime.accumulators.lock().unwrap().insert(
+            "s".into(),
+            TurnAccumulator {
+                id: turn_id,
+                text: "recover this complete response".into(),
+                terminal: Some(serde_json::json!({"finishReason":"stop"})),
+                ..Default::default()
+            },
+        );
+        let dir =
+            std::env::temp_dir().join(format!("arya-concurrent-recovery-{}", uuid::Uuid::new_v4()));
+        let (first, second) = tokio::join!(
+            runtime.recover_pending_at(&dir, &pool),
+            runtime.recover_pending_at(&dir, &pool)
+        );
+        first.unwrap();
+        second.unwrap();
+        let rows: Vec<(String,)> = sqlx::query_as("SELECT content_json FROM agent_messages")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].0.contains("recover this complete response"));
+        assert!(runtime.accumulators.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn older_completion_cannot_remove_a_newer_turn() {
+        let runtime = AgentRuntime::default();
+        runtime.accumulators.lock().unwrap().insert(
+            "s".into(),
+            TurnAccumulator {
+                id: "new".into(),
+                ..Default::default()
+            },
+        );
+        runtime.remove_completed_accumulator("s", "old");
+        assert_eq!(runtime.accumulators.lock().unwrap()["s"].id, "new");
     }
 }

@@ -1,5 +1,6 @@
+import { invoke } from "@tauri-apps/api/core";
 import { act, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HudApp } from "../hud/HudApp";
 
 type Handler = (event: { payload: unknown }) => void;
@@ -30,6 +31,110 @@ const targetPayload = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("dictation HUD", () => {
+  beforeEach(() => {
+    invoked.length = 0;
+    vi.clearAllMocks();
+  });
+
+  it("separates long recovery detail from the compact header and retains it after copying", async () => {
+    render(<HudApp />);
+    await act(async () => {});
+    const detail =
+      "Text saved. Insertion into Hermes could not be confirmed. Check the target before pasting again. ".repeat(
+        8,
+      );
+    act(() =>
+      handlers.get("dictation:state")?.({
+        payload: { state: "error", message: detail, text: "These words must remain available." },
+      }),
+    );
+    expect(screen.getByText("Dictation needs attention")).toHaveClass("hud-label");
+    expect(screen.getByRole("alert")).toHaveTextContent(detail.trim());
+    expect(screen.getByRole("region", { name: "Transcript to recover" })).toHaveTextContent(
+      "These words must remain available.",
+    );
+    await act(async () => screen.getByRole("button", { name: "Copy transcript" }).click());
+    expect(screen.getByRole("status")).toHaveTextContent("Transcript copied");
+    expect(screen.getByRole("alert")).toHaveTextContent(detail.trim());
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+    expect(invoked.some(({ cmd }) => cmd === "dictation_dismiss")).toBe(false);
+  });
+
+  it("keeps the original recovery detail and transcript when a recovery action fails", async () => {
+    render(<HudApp />);
+    await act(async () => {});
+    act(() =>
+      handlers.get("dictation:state")?.({
+        payload: {
+          state: "error",
+          message: "Delivery unconfirmed; check Hermes",
+          text: "Retained transcript",
+        },
+      }),
+    );
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("Clipboard unavailable"));
+    await act(async () => screen.getByRole("button", { name: "Copy transcript" }).click());
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Copy failed: Error: Clipboard unavailable",
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Delivery unconfirmed; check Hermes");
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("Dismiss unavailable"));
+    await act(async () => screen.getByRole("button", { name: "Dismiss" }).click());
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Dismiss failed: Error: Dismiss unavailable",
+    );
+    expect(screen.getByRole("region", { name: "Transcript to recover" })).toHaveTextContent(
+      "Retained transcript",
+    );
+    expect(screen.queryByText("Done")).not.toBeInTheDocument();
+  });
+  it.each(["idle", "error"])(
+    "clears a previous %s transcript when a new preflight error has no text",
+    async (previousState) => {
+      render(<HudApp />);
+      await act(async () => {});
+      act(() =>
+        handlers.get("dictation:state")?.({
+          payload: { state: previousState, message: null, text: "Words from the previous attempt" },
+        }),
+      );
+      expect(screen.getByText("Words from the previous attempt")).toBeInTheDocument();
+      act(() =>
+        handlers.get("dictation:state")?.({
+          payload: {
+            state: "error",
+            message: "Microphone unavailable before recording",
+            text: null,
+          },
+        }),
+      );
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Microphone unavailable before recording",
+      );
+      expect(screen.queryByText("Words from the previous attempt")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Copy transcript" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+    },
+  );
+
+  it("retains failed delivery text and offers explicit copy and dismissal", async () => {
+    render(<HudApp />);
+    await act(async () => {});
+    act(() =>
+      handlers.get("dictation:state")?.({
+        payload: { state: "error", message: "History unavailable", text: "recover my words" },
+      }),
+    );
+    expect(screen.getByText("recover my words")).toBeInTheDocument();
+    await act(async () => screen.getByRole("button", { name: "Copy transcript" }).click());
+    expect(invoked.at(-1)).toMatchObject({
+      cmd: "copy_to_clipboard",
+      args: { text: "recover my words" },
+    });
+    await act(async () => screen.getByRole("button", { name: "Dismiss" }).click());
+    expect(invoked.at(-1)).toMatchObject({ cmd: "dictation_dismiss" });
+  });
+
   it("shows recording state, destination, and error label from events", async () => {
     render(<HudApp />);
     // Wait for listeners to attach.

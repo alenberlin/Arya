@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isLoopbackEndpoint } from "../lib/modelDestination";
 import {
+  cancelSpeechDownload,
   deleteSpeechModel,
   downloadSpeechModel,
   formatBytes,
@@ -203,8 +205,14 @@ function OllamaCard() {
         </span>
       </div>
       <div className="muted" style={{ fontSize: 12, marginBottom: 12 }}>
-        Free, private, and offline — the agent, dictation cleanup, and translation all run on models
-        you install with Ollama.
+        {status?.url && isLoopbackEndpoint(status.url)
+          ? "Configured on this Mac. Ollama receives prompts and selected context; offline use requires installed models and tools that do not access the network."
+          : "Configured endpoint may be remote. Prompts and selected context are sent to that endpoint."}
+        {status?.url ? (
+          <div>
+            Endpoint: <code>{status.url}</code>
+          </div>
+        ) : null}
       </div>
 
       {!reachable ? (
@@ -254,6 +262,7 @@ const SPEECH_LABELS: Record<string, string> = {
 };
 
 function SpeechModelsCard() {
+  const [error, setError] = useState<string | null>(null);
   const [models, setModels] = useState<SpeechModelStatus[]>([]);
   const [progress, setProgress] = useState<Record<string, number>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -265,7 +274,7 @@ function SpeechModelsCard() {
   }, []);
 
   useEffect(() => {
-    void refresh();
+    void refresh().catch((error: unknown) => setError(String(error)));
     const unlisten = onSpeechDownloadProgress((p) => {
       setProgress((prev) => ({
         ...prev,
@@ -279,13 +288,14 @@ function SpeechModelsCard() {
   }, [refresh]);
 
   const download = async (id: string) => {
+    setError(null);
     setBusy(id);
     setProgress((prev) => ({ ...prev, [id]: 0 }));
     try {
       await downloadSpeechModel(id);
       await refresh();
-    } catch {
-      // Leave the row as "not downloaded"; the user can retry.
+    } catch (error) {
+      setError(String(error));
     } finally {
       setBusy(null);
       setProgress((prev) => {
@@ -297,10 +307,13 @@ function SpeechModelsCard() {
   };
 
   const remove = async (id: string) => {
+    setError(null);
     setBusy(id);
     try {
       await deleteSpeechModel(id);
       await refresh();
+    } catch (error) {
+      setError(String(error));
     } finally {
       setBusy(null);
     }
@@ -310,9 +323,10 @@ function SpeechModelsCard() {
     <div className="card" style={{ marginBottom: 14 }}>
       <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 4 }}>Speech models (Whisper)</div>
       <div className="muted" style={{ fontSize: 12, marginBottom: 14 }}>
-        On-device transcription for dictation and meeting notes. Download one ahead of time, or Arya
-        fetches your selected model automatically on first use.
+        On-device transcription for dictation and meeting notes. Download your selected model before
+        dictating. Downloads can be cancelled and retried.
       </div>
+      {error ? <p role="alert">{error}</p> : null}
       {models.map((m) => {
         const downloading = busy === m.id && m.id in progress;
         const pct = progress[m.id] ?? 0;
@@ -350,6 +364,17 @@ function SpeechModelsCard() {
                   <div className="mono muted" style={{ fontSize: 11, marginTop: 4 }}>
                     Downloading… {pct}%
                   </div>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    onClick={() =>
+                      void cancelSpeechDownload(m.id).catch((error: unknown) =>
+                        setError(String(error)),
+                      )
+                    }
+                  >
+                    Cancel download
+                  </button>
                 </div>
               ) : (
                 <button
