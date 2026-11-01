@@ -12,7 +12,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use arya_lib::speech::{
-    models, wav, wer::word_error_rate, whisper::WhisperEngine, SpeechEngine, TranscribeOptions,
+    models, wav,
+    wer::word_error_rate,
+    whisper::{DecodePlan, WhisperEngine},
+    SpeechEngine, TranscribeOptions,
 };
 
 const JFK_URL: &str = "https://github.com/ggml-org/whisper.cpp/raw/master/samples/jfk.wav";
@@ -82,7 +85,12 @@ async fn transcribes_reference_within_accuracy_and_speed_budget() {
         });
         assert!(
             engine
-                .transcribe_cancellable(&long_clip, &options, cancellation)
+                .transcribe_cancellable(
+                    &long_clip,
+                    &options,
+                    DecodePlan::final_pass(),
+                    cancellation
+                )
                 .is_err(),
             "cancel must interrupt native inference"
         );

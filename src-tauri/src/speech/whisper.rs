@@ -44,8 +44,69 @@ impl SpeechEngine for WhisperEngine {
         audio: &AudioClip,
         options: &TranscribeOptions,
     ) -> Result<Transcript, SpeechError> {
-        self.transcribe_inner(audio, options, None)
+        self.transcribe_inner(audio, options, DecodePlan::final_pass(), None)
     }
+}
+
+/// How whisper searches for tokens. Mirrors [`SamplingStrategy`], whose
+/// values cannot be inspected once inside [`FullParams`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DecodeStrategy {
+    Greedy { best_of: i32 },
+    BeamSearch { beam_size: i32, patience: f32 },
+}
+
+/// The decoding choices for one request. [`FullParams`] cannot be read back,
+/// so this plan is what callers choose and tests assert; [`full_params`] is
+/// the only place it becomes native parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecodePlan {
+    pub strategy: DecodeStrategy,
+}
+
+impl DecodePlan {
+    /// Live previews re-decode while the user speaks and compete with the
+    /// final pass for the inference lock, so they take the cheapest search.
+    pub fn preview() -> Self {
+        Self {
+            strategy: DecodeStrategy::Greedy { best_of: 1 },
+        }
+    }
+
+    /// The transcript that is delivered or stored keeps the accurate search.
+    pub fn final_pass() -> Self {
+        Self {
+            strategy: DecodeStrategy::BeamSearch {
+                beam_size: 5,
+                patience: -1.0,
+            },
+        }
+    }
+}
+
+fn full_params<'a>(plan: DecodePlan, language: Option<&'a str>) -> FullParams<'a, 'static> {
+    let strategy = match plan.strategy {
+        DecodeStrategy::Greedy { best_of } => SamplingStrategy::Greedy { best_of },
+        DecodeStrategy::BeamSearch {
+            beam_size,
+            patience,
+        } => SamplingStrategy::BeamSearch {
+            beam_size,
+            patience,
+        },
+    };
+    let mut params = FullParams::new(strategy);
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_no_context(true);
+    params.set_temperature(0.0);
+    params.set_temperature_inc(0.0);
+    if let Some(language) = language {
+        params.set_language(Some(language));
+    }
+    params
 }
 
 struct PreviewAbort {
@@ -67,11 +128,13 @@ impl WhisperEngine {
         &self,
         audio: &AudioClip,
         options: &TranscribeOptions,
+        plan: DecodePlan,
         cancel: Arc<AtomicBool>,
     ) -> Result<Transcript, SpeechError> {
         self.transcribe_inner(
             audio,
             options,
+            plan,
             Some(PreviewAbort {
                 cancel,
                 deadline: Some(Instant::now() + Duration::from_secs(5)),
@@ -84,11 +147,13 @@ impl WhisperEngine {
         &self,
         audio: &AudioClip,
         options: &TranscribeOptions,
+        plan: DecodePlan,
         cancel: Arc<AtomicBool>,
     ) -> Result<Transcript, SpeechError> {
         self.transcribe_inner(
             audio,
             options,
+            plan,
             Some(PreviewAbort {
                 cancel,
                 deadline: None,
@@ -100,26 +165,14 @@ impl WhisperEngine {
         &self,
         audio: &AudioClip,
         options: &TranscribeOptions,
+        plan: DecodePlan,
         abort: Option<PreviewAbort>,
     ) -> Result<Transcript, SpeechError> {
         if audio.samples.is_empty() {
             return Err(SpeechError::InvalidAudio("empty audio clip".into()));
         }
 
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: 5,
-            patience: -1.0,
-        });
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-        params.set_no_context(true);
-        params.set_temperature(0.0);
-        params.set_temperature_inc(0.0);
-        if let Some(language) = options.language.as_deref() {
-            params.set_language(Some(language));
-        }
+        let mut params = full_params(plan, options.language.as_deref());
 
         let _inference = if let Some(control) = &abort {
             loop {
@@ -202,5 +255,82 @@ impl WhisperEngine {
             });
         }
         Ok(Transcript { text, segments })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_decode_greedily() {
+        assert_eq!(
+            DecodePlan::preview().strategy,
+            DecodeStrategy::Greedy { best_of: 1 }
+        );
+    }
+
+    #[test]
+    fn final_passes_keep_beam_search() {
+        assert_eq!(
+            DecodePlan::final_pass().strategy,
+            DecodeStrategy::BeamSearch {
+                beam_size: 5,
+                patience: -1.0
+            }
+        );
+    }
+
+    /// Real-model check: previews must be strictly faster than finals.
+    /// Run with ARYA_WHISPER_MODEL (ggml model) and ARYA_SPEECH_FIXTURE
+    /// (~22 s 16 kHz mono WAV of speech) set, plus `-- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a downloaded model and speech fixtures"]
+    fn greedy_previews_are_faster_than_beam_finals_on_a_real_model() {
+        let path = |name: &str| {
+            std::path::PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("{name} unset")))
+        };
+        let engine = WhisperEngine::load(&path("ARYA_WHISPER_MODEL")).unwrap();
+        let speech = crate::speech::wav::load_16k_mono(&path("ARYA_SPEECH_FIXTURE")).unwrap();
+        let options = TranscribeOptions::default();
+        let cancel = || Arc::new(AtomicBool::new(false));
+        let preview = || {
+            engine
+                .transcribe_preview(&speech, &options, DecodePlan::preview(), cancel())
+                .unwrap()
+        };
+        let final_pass = |clip: &AudioClip| {
+            engine
+                .transcribe_cancellable(clip, &options, DecodePlan::final_pass(), cancel())
+                .unwrap()
+        };
+        let median_ms = |run: &dyn Fn() -> Transcript| {
+            let mut runs: Vec<(u128, String)> = (0..3)
+                .map(|_| {
+                    let started = Instant::now();
+                    let text = run().text;
+                    (started.elapsed().as_millis(), text)
+                })
+                .collect();
+            runs.sort_by_key(|(ms, _)| *ms);
+            println!(
+                "runs (ms): {:?}",
+                runs.iter().map(|(ms, _)| ms).collect::<Vec<_>>()
+            );
+            runs.swap_remove(1)
+        };
+        // Warm the GPU pipeline so neither side pays first-call setup.
+        preview();
+
+        println!("clip: {:.1} s", speech.duration_secs());
+        let (greedy_ms, greedy_text) = median_ms(&preview);
+        println!("greedy preview median {greedy_ms} ms: {greedy_text}");
+        let (beam_ms, beam_text) = median_ms(&|| final_pass(&speech));
+        println!("beam final median {beam_ms} ms: {beam_text}");
+        assert!(!greedy_text.is_empty() && !beam_text.is_empty());
+        assert!(
+            greedy_ms < beam_ms,
+            "greedy {greedy_ms} ms vs beam {beam_ms} ms"
+        );
     }
 }

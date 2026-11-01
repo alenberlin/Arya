@@ -25,7 +25,7 @@ use crate::cleanup::{
 };
 use crate::paste::{self, TargetApp};
 use crate::speech::streaming::{self, SherpaStreamingEngine, StreamingSpeechEngine};
-use crate::speech::whisper::WhisperEngine;
+use crate::speech::whisper::{DecodePlan, WhisperEngine};
 use crate::speech::{engine_cache, models, AudioClip, TranscribeOptions};
 use crate::translate;
 
@@ -87,6 +87,19 @@ pub struct DictationService {
 const PARTIAL_INTERVAL_MS: u64 = 1200;
 /// Don't attempt a partial until there's at least this much audio.
 const PARTIAL_MIN_SECS: f64 = 0.4;
+/// Seconds of the most recent audio a live preview decodes: one whisper
+/// context, so a preview costs a single encoder pass however long the
+/// dictation runs. Finals still decode the whole clip.
+const PREVIEW_WINDOW_SECS: usize = 30;
+const _: () = assert!(PREVIEW_WINDOW_SECS <= 30);
+
+/// The tail of a live snapshot that a preview decodes.
+fn preview_window(mut clip: AudioClip) -> AudioClip {
+    let window = PREVIEW_WINDOW_SECS * AudioClip::SAMPLE_RATE as usize;
+    let start = clip.samples.len().saturating_sub(window);
+    clip.samples.drain(..start);
+    clip
+}
 
 /// Bumped on every `show_hud`. A scheduled hide only fires if the epoch is
 /// unchanged when it wakes — so a rapid abort→show (the first half of a
@@ -414,9 +427,13 @@ impl DictationService {
             if clip.duration_secs() < PARTIAL_MIN_SECS {
                 continue;
             }
-            if let Ok(transcript) =
-                engine.transcribe_preview(&clip, &options, self.preview_cancel.clone())
-            {
+            let clip = preview_window(clip);
+            if let Ok(transcript) = engine.transcribe_preview(
+                &clip,
+                &options,
+                DecodePlan::preview(),
+                self.preview_cancel.clone(),
+            ) {
                 let text = transcript.text.trim().to_string();
                 if !text.is_empty() && self.recording_gen.load(Ordering::SeqCst) == generation {
                     let _ = app.emit("dictation:partial", text);
@@ -640,7 +657,12 @@ impl DictationService {
         };
         let started = Instant::now();
         let transcript = engine
-            .transcribe_cancellable(clip, &options, self.delivery_cancel.clone())
+            .transcribe_cancellable(
+                clip,
+                &options,
+                DecodePlan::final_pass(),
+                self.delivery_cancel.clone(),
+            )
             .map_err(crate::error::AryaError::from_display)?;
         let asr_ms = started.elapsed().as_millis() as i64;
         Ok((transcript.text.trim().to_string(), asr_ms))
@@ -1923,6 +1945,29 @@ mod tests {
         assert_eq!(events[0]["state"], "error");
         assert_eq!(events[0]["message"], "Microphone unavailable");
         assert!(events[0]["text"].is_null());
+    }
+
+    fn clip_of_secs(secs: usize) -> AudioClip {
+        let rate = AudioClip::SAMPLE_RATE as usize;
+        // Each sample records its own second so the kept range is checkable.
+        AudioClip {
+            samples: (0..secs * rate).map(|i| (i / rate) as f32).collect(),
+        }
+    }
+
+    #[test]
+    fn a_long_preview_decodes_only_the_most_recent_window() {
+        let window = preview_window(clip_of_secs(45));
+        assert_eq!(window.duration_secs(), PREVIEW_WINDOW_SECS as f64);
+        assert_eq!(window.samples.first(), Some(&15.0));
+        assert_eq!(window.samples.last(), Some(&44.0));
+    }
+
+    #[test]
+    fn a_short_preview_decodes_everything() {
+        let clip = clip_of_secs(10);
+        let window = preview_window(clip.clone());
+        assert_eq!(window.samples, clip.samples);
     }
 
     #[test]
