@@ -58,7 +58,9 @@ impl OllamaCleaner {
         if text.split_whitespace().count() > raw_words * 3 + 12 {
             return None;
         }
-        Some(text)
+        // Small models also repeat the transcript or recite the vocabulary
+        // list; repair or reject those so they are never pasted.
+        super::guard::accept_rewrite(&request.raw, &text, &request.dictionary)
     }
 }
 

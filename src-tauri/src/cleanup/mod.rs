@@ -10,6 +10,7 @@
 //!   - [`OllamaCleaner`]: local-LLM grammatical rewrite for Polished; falls
 //!     back to the mechanical output on any error so dictation never blocks.
 
+pub mod guard;
 pub mod mechanical;
 pub mod ollama;
 
