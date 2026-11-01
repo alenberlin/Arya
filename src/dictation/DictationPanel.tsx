@@ -25,6 +25,7 @@ import {
   listSpeakerProfiles,
   openAccessibilitySettings,
   openInputMonitoringSettings,
+  retranscribeDictation,
   type SpeakerProfile,
   setDictationSettings,
   translateDictation,
@@ -59,6 +60,7 @@ export function DictationPanel({ active = true }: { active?: boolean } = {}) {
   const [notice, setNotice] = useState<string | null>(null);
   const [menuFor, setMenuFor] = useState<{ id: string; x: number; y: number } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [retranscribingId, setRetranscribingId] = useState<string | null>(null);
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -177,6 +179,22 @@ export function DictationPanel({ active = true }: { active?: boolean } = {}) {
     ]);
   }, [refreshHistory]);
 
+  /** Transcribe a saved dictation's stored audio again and refresh its row. */
+  const retranscribe = (id: string) => {
+    setRetranscribingId(id);
+    setNotice("Transcribing again…");
+    void retranscribeDictation(id)
+      .then(() => {
+        setNotice("Transcribed again — the history text was replaced.");
+        return refreshHistory();
+      })
+      .catch((e) => {
+        setNotice(null);
+        setError(String(e));
+      })
+      .finally(() => setRetranscribingId(null));
+  };
+
   /** Translate a saved dictation into `lang` and show it below the original. */
   const translateTo = (id: string, lang: string) => {
     setMenuFor(null);
@@ -290,6 +308,8 @@ export function DictationPanel({ active = true }: { active?: boolean } = {}) {
       onClearAll={() => setClearOpen(true)}
       onOpenMenu={openMenu}
       onCopy={copyText}
+      onRetranscribe={retranscribe}
+      retranscribingId={retranscribingId}
     />
   );
 

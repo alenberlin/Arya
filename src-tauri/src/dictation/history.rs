@@ -338,6 +338,65 @@ mod tests {
         assert_eq!(count.0, 0);
     }
     #[tokio::test]
+    async fn a_retranscription_replaces_the_text_but_keeps_the_delivery_outcome() {
+        let dir = std::env::temp_dir().join(format!("arya-retranscribe-{}", uuid::Uuid::new_v4()));
+        let pool = crate::db::test_pool().await;
+        let mut original = Attempt::new(Some("com.example.app".into()));
+        original.raw_text = "teh wrong words".into();
+        original.clean_text = "teh wrong words".into();
+        original.delivery_status = "unconfirmed".into();
+        original.delivery_verdict = Some("unverified".into());
+        original.delivery_mechanism = Some("command_v".into());
+        original.error = Some("could not confirm".into());
+        persist(&dir, &pool, &mut original).await.unwrap();
+
+        // Rebuild the attempt from its stored row, as `retranscribe` does.
+        let (checkpoint, status, verdict, mechanism, created): (
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT checkpoint, delivery_status, delivery_verdict, delivery_mechanism,
+                    strftime('%s', created_at) FROM dictation_history WHERE id=?",
+        )
+        .bind(&original.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut again = Attempt::new(Some("com.example.app".into()));
+        again.id = original.id.clone();
+        again.checkpoint = checkpoint;
+        again.raw_text = "the right words".into();
+        again.clean_text = "The right words.".into();
+        again.delivery_status = status;
+        again.delivery_verdict = verdict;
+        again.delivery_mechanism = mechanism;
+        again.created_at = created;
+        persist(&dir, &pool, &mut again).await.unwrap();
+
+        let stored: (String, String, String, Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT raw_text, clean_text, delivery_status, delivery_verdict, error, checkpoint
+             FROM dictation_history WHERE id=?",
+        )
+        .bind(&original.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored.0, "the right words");
+        assert_eq!(stored.1, "The right words.");
+        assert_eq!(stored.2, "unconfirmed");
+        assert_eq!(stored.3.as_deref(), Some("unverified"));
+        assert_eq!(stored.4, None, "the old delivery error no longer applies");
+        assert!(stored.5 > checkpoint);
+        let rows: (i64,) = sqlx::query_as("SELECT count(*) FROM dictation_history")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows.0, 1, "re-transcribing must not create a second row");
+    }
+    #[tokio::test]
     async fn failed_replay_keeps_original_checkpoint() {
         let dir = std::env::temp_dir().join(format!("arya-history-{}", uuid::Uuid::new_v4()));
         let pool = crate::db::test_pool().await;

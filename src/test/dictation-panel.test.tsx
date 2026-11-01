@@ -37,6 +37,9 @@ const state = {
   recovery: [] as boolean[],
   failProfiles: false,
   failSettings: false,
+  hasAudio: true,
+  retranscribe: null as null | (() => Promise<string>),
+  retranscribed: [] as string[],
   history: null as null | ((offset: number) => Promise<unknown[]>),
   status: {
     accessibilityTrusted: false,
@@ -78,10 +81,15 @@ vi.mock("@tauri-apps/api/core", () => ({
               durationMs: 1800,
               asrMs: 120,
               createdAt: "2026-07-03T00:00:00Z",
+              hasAudio: state.hasAudio,
             },
           ],
           recoveryWarning: state.recoveryWarning,
         };
+      case "retranscribe_dictation":
+        state.retranscribed.push(String(args?.id));
+        if (state.retranscribe) return state.retranscribe();
+        return "Hello there, again.";
       case "list_dictionary_entries":
         return [{ id: "d1", pattern: "k8s", replacement: "Kubernetes" }];
       case "list_speaker_profiles":
@@ -102,6 +110,9 @@ describe("dictation panel", () => {
     state.settings.loadWarning = null;
     state.failProfiles = false;
     state.failSettings = false;
+    state.hasAudio = true;
+    state.retranscribe = null;
+    state.retranscribed = [];
     state.history = null;
     state.recoveryWarning = null;
     state.status = {
@@ -121,6 +132,35 @@ describe("dictation panel", () => {
     render(<DictationPanel />);
     expect(await screen.findByText("Hello there.")).toBeVisible();
     expect(await screen.findByText(state.recoveryWarning)).toBeVisible();
+  });
+
+  it("re-transcribes a row that still has its audio and says it is working", async () => {
+    let finish: (text: string) => void = () => undefined;
+    state.retranscribe = () => new Promise<string>((resolve) => (finish = resolve));
+    render(<DictationPanel />);
+    await userEvent.click(await screen.findByRole("button", { name: "Re-transcribe" }));
+    expect(await screen.findByRole("button", { name: "Transcribing…" })).toBeDisabled();
+    expect(state.retranscribed).toEqual(["h1"]);
+    await act(async () => finish("Hello there, again."));
+    expect(await screen.findByRole("button", { name: "Re-transcribe" })).toBeEnabled();
+    expect(screen.getByText(/history text was replaced/)).toBeVisible();
+  });
+
+  it("shows why a re-transcription failed and lets the user retry", async () => {
+    state.retranscribe = async () => {
+      throw new Error("No speech was recognized in this recording.");
+    };
+    render(<DictationPanel />);
+    await userEvent.click(await screen.findByRole("button", { name: "Re-transcribe" }));
+    expect(await screen.findByText(/No speech was recognized/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Re-transcribe" })).toBeEnabled();
+  });
+
+  it("offers no re-transcribe button once the audio is gone", async () => {
+    state.hasAudio = false;
+    render(<DictationPanel />);
+    await screen.findByText("Hello there.");
+    expect(screen.queryByRole("button", { name: "Re-transcribe" })).toBeNull();
   });
 
   it("renders settings, history, dictionary, and the accessibility warning", async () => {

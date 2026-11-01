@@ -265,6 +265,11 @@ export const commands = {
 	listDictationTranslations: (id: string) => typedError<DictationTranslation[], AryaError>(__TAURI_INVOKE("list_dictation_translations", { id })),
 	/**  Every on-demand dictation translation, so the history renders in one load. */
 	listAllDictationTranslations: () => typedError<DictationTranslation[], AryaError>(__TAURI_INVOKE("list_all_dictation_translations")),
+	/**
+	 *  Transcribes a dictation's stored audio again and replaces its history text.
+	 *  Returns the new cleaned text. Nothing is pasted anywhere.
+	 */
+	retranscribeDictation: (id: string) => typedError<string, AryaError>(__TAURI_INVOKE("retranscribe_dictation", { id })),
 	deleteDictationHistoryItem: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("delete_dictation_history_item", { id })),
 	clearDictationHistory: () => typedError<null, AryaError>(__TAURI_INVOKE("clear_dictation_history")),
 	/**
@@ -581,6 +586,8 @@ export type HistoryItem = {
 	/**  Which mechanism delivered the text, when one did. */
 	deliveryMechanism: string | null,
 	error: string | null,
+	/**  Whether the dictation's audio is still stored, so it can be re-transcribed. */
+	hasAudio: boolean,
 };
 
 /**  Committed history stays accessible even when an individual recovery file is damaged. */

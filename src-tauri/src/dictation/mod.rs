@@ -6,6 +6,7 @@
 //! Recognition runs locally after model download. Optional cleanup and translation
 //! use the configured provider endpoint.
 
+pub mod audio_store;
 pub mod capture_worker;
 pub mod commands;
 pub mod history;

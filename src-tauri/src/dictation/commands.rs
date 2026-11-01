@@ -31,6 +31,9 @@ pub struct HistoryItem {
     /// Which mechanism delivered the text, when one did.
     pub delivery_mechanism: Option<String>,
     pub error: Option<String>,
+    /// Whether the dictation's audio is still stored, so it can be re-transcribed.
+    #[sqlx(skip)]
+    pub has_audio: bool,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow, specta::Type)]
@@ -442,6 +445,14 @@ pub async fn list_dictation_history(
     .fetch_all(&*pool)
     .await
     .map_err(crate::error::AryaError::from_display)?;
+    let audio_dir = super::audio_store::dir(&dir);
+    let items = items
+        .into_iter()
+        .map(|item| HistoryItem {
+            has_audio: super::audio_store::exists(&audio_dir, &item.id),
+            ..item
+        })
+        .collect();
     Ok(HistoryPage {
         items,
         recovery_warning,
@@ -460,6 +471,7 @@ pub async fn delete_dictation_history_item(
         .app_data_dir()
         .map_err(crate::error::AryaError::from_display)?;
     super::history::delete(&dir, &pool, Some(&id)).await?;
+    super::audio_store::remove(&super::audio_store::dir(&dir), &id);
     // The privacy guarantee: deleting a dictation also deletes its semantic
     // index rows, so its text and embedding stop being searchable.
     crate::rag::commands::delete_for_node(&pool, "dictation", &id).await
@@ -476,7 +488,25 @@ pub async fn clear_dictation_history(
         .app_data_dir()
         .map_err(crate::error::AryaError::from_display)?;
     super::history::delete(&dir, &pool, None).await?;
+    super::audio_store::remove_all(&super::audio_store::dir(&dir));
     crate::rag::commands::delete_for_kind(&pool, "dictation").await
+}
+
+/// Transcribes a dictation's stored audio again and replaces its history text.
+/// Returns the new cleaned text. Nothing is pasted anywhere.
+#[specta::specta]
+#[tauri::command]
+pub async fn retranscribe_dictation(
+    app: AppHandle,
+    service: State<'_, Arc<DictationService>>,
+    pool: State<'_, SqlitePool>,
+    id: String,
+) -> crate::error::AryaResult<String> {
+    let service = service.inner().clone();
+    let pool = pool.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.retranscribe(&app, &pool, &id))
+        .await
+        .map_err(crate::error::AryaError::from_display)?
 }
 
 /// Turns a dictation into a meeting-minutes note: creates a note whose

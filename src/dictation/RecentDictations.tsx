@@ -48,6 +48,10 @@ interface Props {
   onClearAll: () => void;
   onOpenMenu: (id: string, x: number, y: number) => void;
   onCopy: (id: string, text: string) => void;
+  /** Transcribe a row's stored audio again. */
+  onRetranscribe: (id: string) => void;
+  /** The row being re-transcribed right now, if any. */
+  retranscribingId: string | null;
 }
 
 /** The right-hand column of the Dictation screen: the recent-dictation history
@@ -65,6 +69,8 @@ export function RecentDictations({
   onClearAll,
   onOpenMenu,
   onCopy,
+  onRetranscribe,
+  retranscribingId,
 }: Props) {
   return (
     <div className="panel" style={{ width: 300, flex: "0 0 300px" }}>
@@ -133,6 +139,16 @@ export function RecentDictations({
                   {item.appBundleId ? ` · ${item.appBundleId}` : ""}
                 </span>
                 <span className="hstack" style={{ gap: 2 }}>
+                  {item.hasAudio ? (
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      disabled={retranscribingId !== null}
+                      onClick={() => onRetranscribe(item.id)}
+                    >
+                      {retranscribingId === item.id ? "Transcribing…" : "Re-transcribe"}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="tab-close bare"

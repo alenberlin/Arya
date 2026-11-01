@@ -94,6 +94,8 @@ export interface HistoryItem {
   /** Which mechanism delivered the text, when one did. */
   deliveryMechanism?: string | null;
   error?: string | null;
+  /** Whether the dictation's audio is still stored, so it can be re-transcribed. */
+  hasAudio?: boolean;
   id: string;
   rawText: string;
   cleanText: string;
@@ -127,6 +129,10 @@ export const listDictationHistory = (limit = 200, offset = 0) =>
     limit,
     offset,
   });
+
+/** Transcribe a saved dictation's stored audio again; resolves to the new text. */
+export const retranscribeDictation = (id: string) =>
+  invoke<string>("retranscribe_dictation", { id });
 
 /** An on-demand translation of a saved dictation (F8), stored non-destructively. */
 export interface DictationTranslation {

@@ -12,6 +12,7 @@ use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
+use super::audio_store;
 use super::capture_worker::CaptureWorker;
 use super::history::{self, Attempt};
 use super::profiles::{self, AppProfile};
@@ -595,6 +596,14 @@ impl DictationService {
                     report_failed_attempt(&app, &pool, &mut attempt, message);
                     return;
                 }
+                // Keep the audio before ASR so a wrong or undelivered transcript
+                // (or a crash mid-decode) can be transcribed again later.
+                let audio_dir = app.path().app_data_dir().ok().map(|dir| audio_store::dir(&dir));
+                if let Some(dir) = &audio_dir {
+                    if let Err(error) = audio_store::save(dir, &attempt.id, &clip) {
+                        warn!(%error, "dictation: audio could not be kept for re-transcription");
+                    }
+                }
                 let pipeline_result = match stream {
                     Some(engine) => service.run_streaming_pipeline(&app, &pool, clip, &engine, &mut attempt, &target_for_history),
                     None => service.run_pipeline(&app, &pool, clip, &mut attempt, &target_for_history),
@@ -615,7 +624,11 @@ impl DictationService {
                     }
                     Err(message) => report_failed_attempt(&app, &pool, &mut attempt, message.to_string()),
                 }
-
+                if let Some(dir) = audio_dir {
+                    if let Err(error) = tauri::async_runtime::block_on(audio_store::prune(&dir, &pool)) {
+                        warn!(%error, "dictation: stored audio could not be pruned");
+                    }
+                }
             })
             .expect("spawn dictation pipeline");
     }
@@ -744,21 +757,7 @@ impl DictationService {
             // speaker's own spelling of their names and technical terms.
             surroundings: target.surroundings.clone(),
         };
-        let clean = match polish {
-            Polish::Raw => RawCleaner.clean(&request),
-            Polish::Clean => MechanicalCleaner.clean(&request),
-            Polish::Polished => match settings.cleanup_model.as_deref() {
-                Some(model) => OllamaCleaner::new(
-                    settings.ollama_url.clone(),
-                    model,
-                    std::time::Duration::from_secs(20),
-                )
-                .clean(&request),
-                // Polished needs a configured local model; without one, fall
-                // back to deterministic cleanup rather than silently no-op.
-                None => MechanicalCleaner.clean(&request),
-            },
-        };
+        let clean = clean_with(polish, &settings, &request);
 
         // Optionally translate the cleaned text; on any failure keep the source
         // so a dictation is never lost.
@@ -905,6 +904,99 @@ impl DictationService {
             &settings.speech_model,
         )?;
         self.deliver(app, pool, &clip, raw, attempt, target)
+    }
+
+    /// Transcribes a dictation's stored audio again and replaces its history
+    /// text. Nothing is pasted; the delivery outcome of the original attempt is
+    /// left as it was. Blocking: call from a blocking thread.
+    pub fn retranscribe(
+        &self,
+        app: &AppHandle,
+        pool: &SqlitePool,
+        id: &str,
+    ) -> crate::error::AryaResult<String> {
+        if self.is_recording() || self.busy.load(Ordering::SeqCst) {
+            return Err("Finish the current dictation before re-transcribing.".into());
+        }
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(crate::error::AryaError::from_display)?;
+        let audio_dir = audio_store::dir(&data_dir);
+        if !audio_store::exists(&audio_dir, id) {
+            return Err("The audio for this dictation is no longer stored.".into());
+        }
+        let clip = audio_store::load(&audio_dir, id)?;
+        type Row = (
+            i64,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            String,
+        );
+        let row: Row = tauri::async_runtime::block_on(
+            sqlx::query_as(
+                "SELECT checkpoint, app_bundle_id, delivery_status, delivery_verdict,
+                        delivery_mechanism, duration_ms, strftime('%s', created_at)
+                 FROM dictation_history WHERE id = ?1",
+            )
+            .bind(id)
+            .fetch_optional(pool),
+        )
+        .map_err(crate::error::AryaError::from_display)?
+        .ok_or_else(|| crate::error::AryaError::message("dictation not found"))?;
+
+        let settings = self.settings();
+        let engine = self.ensure_engine_for_model(app, &settings.speech_model)?;
+        let options = TranscribeOptions {
+            language: settings.language.clone(),
+        };
+        let started = Instant::now();
+        // A private flag: a cancelled live dictation must not abort this decode.
+        let transcript = engine
+            .transcribe_cancellable(
+                &clip,
+                &options,
+                DecodePlan::final_pass(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .map_err(crate::error::AryaError::from_display)?;
+        let asr_ms = started.elapsed().as_millis() as i64;
+        let DictatedText::Speech(raw) = dictated_text(&transcript.text) else {
+            return Err("No speech was recognized in this recording.".into());
+        };
+
+        let dictionary = fetch_dictionary_blocking(pool).unwrap_or_default();
+        let profile = self.resolve_for(row.1.as_deref());
+        let request = CleanupRequest {
+            raw: raw.clone(),
+            style: profile.style,
+            tone: settings.tone,
+            context: if paste::is_email_app(row.1.as_deref()) {
+                TargetContext::Email
+            } else {
+                TargetContext::Generic
+            },
+            dictionary,
+            surroundings: None,
+        };
+        let clean = clean_with(profile.polish, &settings, &request);
+
+        let mut attempt = Attempt::new(row.1.clone());
+        attempt.id = id.to_string();
+        attempt.checkpoint = row.0;
+        attempt.raw_text = raw;
+        attempt.clean_text = clean.clone();
+        attempt.delivery_status = row.2;
+        attempt.delivery_verdict = row.3;
+        attempt.delivery_mechanism = row.4;
+        attempt.duration_ms = row.5;
+        attempt.asr_ms = asr_ms;
+        attempt.created_at = row.6;
+        save_attempt(app, pool, &mut attempt)?;
+        Ok(clean)
     }
 
     fn ensure_engine_for_model(
@@ -1305,6 +1397,25 @@ fn delivery_verdict_hint(verdict: Option<&str>) -> &'static str {
         Some("on_clipboard") => "A key was still held, so Arya did not paste. The text is on your clipboard: press ⌘V in the original field.",
         Some("failed") => "The text could not be delivered to the target. Copy the transcript below.",
         _ => "Saved in history. Check the target before pasting again; insertion could not be confirmed.",
+    }
+}
+
+/// Runs the cleanup engine the polish level selects.
+fn clean_with(polish: Polish, settings: &DictationSettings, request: &CleanupRequest) -> String {
+    match polish {
+        Polish::Raw => RawCleaner.clean(request),
+        Polish::Clean => MechanicalCleaner.clean(request),
+        Polish::Polished => match settings.cleanup_model.as_deref() {
+            Some(model) => OllamaCleaner::new(
+                settings.ollama_url.clone(),
+                model,
+                std::time::Duration::from_secs(20),
+            )
+            .clean(request),
+            // Polished needs a configured local model; without one, fall
+            // back to deterministic cleanup rather than silently no-op.
+            None => MechanicalCleaner.clean(request),
+        },
     }
 }
 

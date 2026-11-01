@@ -339,6 +339,7 @@ pub fn run() {
             dictation::commands::translate_dictation,
             dictation::commands::list_dictation_translations,
             dictation::commands::list_all_dictation_translations,
+            dictation::commands::retranscribe_dictation,
             dictation::commands::delete_dictation_history_item,
             dictation::commands::clear_dictation_history,
             dictation::commands::convert_dictation_to_note,
@@ -475,6 +476,20 @@ pub fn run() {
                     match dictation::history::recover(&dir, &pool).await {
                         Ok(()) => { let _ = handle.emit("dictation:history-changed", ()); }
                         Err(error) => { warn!(%error, "dictation recovery remains pending"); }
+                    }
+                    // A dictation that died before its first checkpoint left
+                    // only audio: surface it as a failed entry to re-transcribe.
+                    let audio_dir = dictation::audio_store::dir(&dir);
+                    match dictation::audio_store::recover_orphans(&dir, &audio_dir, &pool).await {
+                        Ok(0) => {}
+                        Ok(count) => {
+                            warn!(count, "recovered dictation recordings from an interrupted run");
+                            let _ = handle.emit("dictation:history-changed", ());
+                        }
+                        Err(error) => { warn!(%error, "dictation audio recovery failed"); }
+                    }
+                    if let Err(error) = dictation::audio_store::prune(&audio_dir, &pool).await {
+                        warn!(%error, "stored dictation audio could not be pruned");
                     }
                 });
             }
@@ -783,6 +798,7 @@ mod bindings_test {
                         super::dictation::commands::translate_dictation,
                         super::dictation::commands::list_dictation_translations,
                         super::dictation::commands::list_all_dictation_translations,
+                        super::dictation::commands::retranscribe_dictation,
                         super::dictation::commands::delete_dictation_history_item,
                         super::dictation::commands::clear_dictation_history,
                         super::dictation::commands::convert_dictation_to_note,

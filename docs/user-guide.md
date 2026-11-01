@@ -155,6 +155,14 @@ System-wide voice-to-text for compatible text fields.
   meeting workflow.
 - **Older history** — use Load older to page beyond the most recent 200 rows.
   History refresh is independent of model/dictionary/settings availability.
+- **Kept audio and re-transcribe** — so a wrong or undelivered transcript is not
+  lost for good, Arya keeps the audio of a dictation on this Mac (never uploaded)
+  in the app data folder, in `dictation-audio`. It keeps the audio of dictations
+  that were not confirmed as inserted, plus your 10 most recent dictations, and
+  deletes the rest. Deleting a dictation, or **Clear all**, deletes its audio.
+  A row that still has audio shows **Re-transcribe**, which replaces the row's text
+  with a fresh transcript (nothing is pasted). A dictation that was cut short by a
+  crash comes back as a failed entry you can re-transcribe.
 - **Voice profiles** — enroll speakers for meeting transcript labels.
 - **Offline** — installed speech models and mechanical cleanup work offline.
   Ollama must be running on this Mac with installed models for local model
