@@ -28,6 +28,27 @@ pub const DESCRIPTORS: &[&str] = &[
     "wind",
     "beep",
     "beeping",
+    "buzzing",
+    "whirring",
+    "humming",
+    "ringing",
+    "chirping",
+    "barking",
+    "rustling",
+    "crackling",
+    "thunder",
+    "rain",
+    "footsteps",
+    "sniffing",
+    "yawning",
+    "groaning",
+    "gasping",
+    "whistling",
+    "hissing",
+    "knocking",
+    "tapping",
+    "chimes",
+    "bell",
 ];
 
 /// Words whisper puts before a descriptor ("upbeat music"); at most two.
@@ -40,6 +61,19 @@ pub const ADJECTIVES: &[&str] = &[
     "keyboard",
     "indistinct",
     "background",
+    "eerie",
+    "ominous",
+    "suspenseful",
+    "tense",
+    "quiet",
+    "loud",
+    "distant",
+    "faint",
+    "mechanical",
+    "electronic",
+    "piano",
+    "intense",
+    "calm",
 ];
 
 /// Returns `text` without whisper's non-speech annotations.
@@ -71,6 +105,71 @@ pub fn strip_non_speech_annotations(text: &str) -> String {
     } else {
         String::new()
     }
+}
+
+/// Returns a dictation transcript without whisper's non-speech annotations:
+/// [`strip_non_speech_annotations`], then empty when what is left is only
+/// short sound descriptions.
+///
+/// whisper's descriptions are open-vocabulary ("(blender whirring)", "*door
+/// creaks*"), so no list can name them all. A transcript made only of
+/// `(...)`/`*...*` spans of one to three letter-only words, with nothing but
+/// whitespace and punctuation between them, is whisper describing what it
+/// heard rather than words the user dictated. Any other letter or digit keeps
+/// the text exactly as [`strip_non_speech_annotations`] returns it, so
+/// unlisted descriptions mid-sentence stay.
+pub fn strip_dictation_annotations(text: &str) -> String {
+    let text = strip_non_speech_annotations(text);
+    if is_only_sound_descriptions(&text) {
+        String::new()
+    } else {
+        text
+    }
+}
+
+/// Whether `text` holds at least one short description span and no letter
+/// or digit outside such spans.
+fn is_only_sound_descriptions(text: &str) -> bool {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let end_of = |index: usize| chars[index].0 + chars[index].1.len_utf8();
+    let mut covered = vec![false; chars.len()];
+    let mut cover = |open: usize, close: usize| {
+        let content = &text[end_of(open)..chars[close].0];
+        let short = is_short_description(content);
+        if short {
+            covered[open..=close].fill(true);
+        }
+        short
+    };
+    let mut found = false;
+    for open in (0..chars.len()).filter(|&i| chars[i].1 == '(') {
+        if let Some(close) = closing_index(&chars, open, '(', ')') {
+            found |= cover(open, close);
+        }
+    }
+    let stars: Vec<usize> = (0..chars.len()).filter(|&i| chars[i].1 == '*').collect();
+    for pair in stars.chunks_exact(2) {
+        found |= cover(pair[0], pair[1]);
+    }
+    found
+        && chars
+            .iter()
+            .zip(&covered)
+            .all(|(&(_, c), &covered)| covered || !c.is_alphanumeric())
+}
+
+/// One to three words of letters, each possibly joined inside by `-` or `'`
+/// ("door-bell", "it's").
+fn is_short_description(content: &str) -> bool {
+    let words: Vec<&str> = content.split_whitespace().collect();
+    (1..=3).contains(&words.len())
+        && words.iter().all(|word| {
+            word.starts_with(char::is_alphabetic)
+                && word.ends_with(char::is_alphabetic)
+                && word
+                    .chars()
+                    .all(|c| c.is_alphabetic() || c == '-' || c == '\'')
+        })
 }
 
 const NOTES: [char; 4] = ['♪', '♫', '♬', '♩'];
@@ -225,6 +324,11 @@ mod tests {
         ("(Soft Background Music) okay", "okay"),
         ("Hello ♪ unpaired", "Hello unpaired"),
         ("Hello (music)there", "Hello there"),
+        ("Hello (buzzing) there", "Hello there"),
+        ("(eerie music)", ""),
+        ("(Distant Thunder) okay", "okay"),
+        ("*knocking* come in", "come in"),
+        ("(calm piano music)", ""),
     ];
 
     const KEPT: &[&str] = &[
@@ -267,6 +371,93 @@ mod tests {
         "   ",
         "closing ] and ) only",
     ];
+
+    /// VAL-ANN-006: open-vocabulary sound descriptions outside the lists.
+    /// "(really)?" also goes: a transcript made only of a short
+    /// parenthesized phrase is taken as whisper's, not as dictation.
+    const ANNOTATION_ONLY: &[&str] = &[
+        "(buzzing)",
+        "(blender whirring)",
+        "(eerie music)",
+        "(dog barking)",
+        "(MUSIC PLAYING)",
+        " (car horn honking) . ",
+        "(whoosh) (thud)",
+        "*door creaks*",
+        "(really)?",
+        "(engine revving) [BLANK_AUDIO]",
+        "(door-bell rings)",
+        "(it's raining)",
+        "(I love music)",
+        "(no music)",
+        "*important*",
+        "*laughs* *important*",
+    ];
+
+    /// Text a dictation keeps as [`strip_non_speech_annotations`] leaves it.
+    const DICTATION_KEPT: &[(&str, &str)] = &[
+        ("I love music (really)", "I love music (really)"),
+        (
+            "Hello there. (whirring sound effect)",
+            "Hello there. (whirring sound effect)",
+        ),
+        ("(see section 3)", "(see section 3)"),
+        ("Call (555) 123", "Call (555) 123"),
+        ("(one two three four)", "(one two three four)"),
+        ("(-dash)", "(-dash)"),
+        ("(word) 3", "(word) 3"),
+        ("(R2D2)", "(R2D2)"),
+        ("()", "()"),
+        ("** *buzz* x", "** *buzz* x"),
+        ("[BLANK_AUDIO] Hello (thud)", "Hello (thud)"),
+        ("Note: (really)", "Note: (really)"),
+    ];
+
+    #[test]
+    fn a_dictation_made_only_of_sound_descriptions_is_empty() {
+        for input in ANNOTATION_ONLY {
+            assert_eq!(strip_dictation_annotations(input), "", "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn a_dictation_with_other_words_keeps_its_parentheses() {
+        for (input, expected) in DICTATION_KEPT {
+            assert_eq!(
+                strip_dictation_annotations(input),
+                *expected,
+                "input {input:?}"
+            );
+        }
+        let inputs = REMOVED
+            .iter()
+            .map(|(input, _)| *input)
+            .chain(KEPT.iter().copied())
+            .chain(IDENTITY.iter().copied())
+            .filter(|input| !ANNOTATION_ONLY.contains(input));
+        for input in inputs {
+            assert_eq!(
+                strip_dictation_annotations(input),
+                strip_non_speech_annotations(input),
+                "input {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dictation_stripping_is_idempotent() {
+        let inputs = ANNOTATION_ONLY
+            .iter()
+            .copied()
+            .chain(DICTATION_KEPT.iter().map(|(input, _)| *input))
+            .chain(REMOVED.iter().map(|(input, _)| *input))
+            .chain(KEPT.iter().copied())
+            .chain(IDENTITY.iter().copied());
+        for input in inputs {
+            let once = strip_dictation_annotations(input);
+            assert_eq!(strip_dictation_annotations(&once), once, "input {input:?}");
+        }
+    }
 
     #[test]
     fn whisper_annotations_are_removed() {
@@ -372,6 +563,11 @@ mod tests {
                 .collect();
             assert_eq!(
                 strip_non_speech_annotations(&input),
+                input,
+                "input {input:?}"
+            );
+            assert_eq!(
+                strip_dictation_annotations(&input),
                 input,
                 "input {input:?}"
             );

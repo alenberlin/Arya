@@ -350,7 +350,9 @@ mod tests {
     #[test]
     #[ignore = "needs a downloaded model and a speech fixture"]
     fn dictation_decodes_of_noise_leave_no_annotations_on_a_real_model() {
-        use crate::speech::annotations::strip_non_speech_annotations;
+        use crate::speech::annotations::{
+            strip_dictation_annotations, strip_non_speech_annotations,
+        };
 
         let path = |name: &str| {
             let path = std::path::PathBuf::from(
@@ -370,15 +372,32 @@ mod tests {
             samples: vec![0.0; 3 * rate],
         };
         // Seeded uniform white noise; uniform on [-a, a] has RMS a/sqrt(3).
-        let amplitude = 10f32.powf(-70.0 / 20.0) * 3f32.sqrt();
-        let mut seed: u32 = 0x2545_F491;
-        let noise = AudioClip {
+        let noise_at = |dbfs: f32| {
+            let amplitude = 10f32.powf(dbfs / 20.0) * 3f32.sqrt();
+            let mut seed: u32 = 0x2545_F491;
+            AudioClip {
+                samples: (0..3 * rate)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        (seed as f32 / u32::MAX as f32 * 2.0 - 1.0) * amplitude
+                    })
+                    .collect(),
+            }
+        };
+        let noise = noise_at(-70.0);
+        // A minor (A4, C5, E5): three equal sines of peak a have RMS a*sqrt(3/2).
+        let chord_amplitude = 10f32.powf(-20.0 / 20.0) / 1.5f32.sqrt();
+        let chord = AudioClip {
             samples: (0..3 * rate)
-                .map(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 17;
-                    seed ^= seed << 5;
-                    (seed as f32 / u32::MAX as f32 * 2.0 - 1.0) * amplitude
+                .map(|i| {
+                    let t = i as f32 / rate as f32;
+                    [440.0f32, 523.25, 659.25]
+                        .iter()
+                        .map(|f| (2.0 * std::f32::consts::PI * f * t).sin())
+                        .sum::<f32>()
+                        * chord_amplitude
                 })
                 .collect(),
         };
@@ -415,15 +434,49 @@ mod tests {
             })
         };
 
-        for (name, clip) in [("digital silence", &silence), ("-70 dBFS noise", &noise)] {
+        // VAL-ANN-006 shape: (...)/*...* spans of 1-3 letter-only words
+        // (internal - or ') with no other letter or digit around them.
+        let only_sound_descriptions = |text: &str| {
+            let mut rest = text.to_string();
+            for (open, close) in [('(', ')'), ('*', '*')] {
+                while let Some(start) = rest.find(open) {
+                    let Some(len) = rest[start + 1..].find(close) else {
+                        break;
+                    };
+                    let content = &rest[start + 1..start + 1 + len];
+                    let words: Vec<&str> = content.split_whitespace().collect();
+                    let short = (1..=3).contains(&words.len())
+                        && words.iter().all(|word| {
+                            word.chars()
+                                .all(|c| c.is_alphabetic() || c == '-' || c == '\'')
+                        });
+                    let replacement = if short { " " } else { "#" };
+                    rest.replace_range(start..start + len + 2, replacement);
+                }
+            }
+            rest != text && !rest.chars().any(char::is_alphanumeric)
+        };
+
+        let clips = [
+            ("digital silence", &silence),
+            ("-70 dBFS noise", &noise),
+            ("-50 dBFS noise", &noise_at(-50.0)),
+            ("-30 dBFS noise", &noise_at(-30.0)),
+            ("-20 dBFS A-minor chord", &chord),
+        ];
+        for (index, (name, clip)) in clips.into_iter().enumerate() {
             for (plan, raw) in decodes(clip) {
-                let stripped = strip_non_speech_annotations(&raw);
+                let stripped = strip_dictation_annotations(&raw);
                 println!("{name} {plan}: raw {raw:?} -> stripped {stripped:?}");
                 assert!(
                     !stripped.contains(['[', ']', '♪', '♫', '♬', '♩']),
                     "{stripped:?}"
                 );
-                assert!(!looks_like_annotation(&stripped), "{stripped:?}");
+                assert!(!only_sound_descriptions(&stripped), "{stripped:?}");
+                // The contract's two original clips must leave no short span at all.
+                if index < 2 {
+                    assert!(!looks_like_annotation(&stripped), "{stripped:?}");
+                }
                 if !stripped.is_empty() {
                     println!("RESIDUAL hallucination ({name} {plan}): {stripped:?}");
                 }
@@ -436,6 +489,7 @@ mod tests {
             println!("dictation {plan}: {raw:?} (formerly suppressed symbols: {symbols:?})");
             assert!(!raw.is_empty());
             assert_eq!(strip_non_speech_annotations(&raw), raw);
+            assert_eq!(strip_dictation_annotations(&raw), raw);
         }
     }
 }

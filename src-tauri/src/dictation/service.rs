@@ -24,7 +24,7 @@ use crate::cleanup::{
     CleanupRequest, DictationStyle, DictionaryEntry, Polish, TargetContext, TextCleaner,
 };
 use crate::paste::{self, TargetApp};
-use crate::speech::annotations::strip_non_speech_annotations;
+use crate::speech::annotations::strip_dictation_annotations;
 use crate::speech::streaming::{self, SherpaStreamingEngine, StreamingSpeechEngine};
 use crate::speech::whisper::{DecodePlan, WhisperEngine};
 use crate::speech::{engine_cache, models, AudioClip, TranscribeOptions};
@@ -1354,7 +1354,7 @@ enum DictatedText {
 
 fn dictated_text(transcript: &str) -> DictatedText {
     let transcript = transcript.trim();
-    let text = strip_non_speech_annotations(transcript);
+    let text = strip_dictation_annotations(transcript);
     if !text.is_empty() {
         DictatedText::Speech(text)
     } else if transcript.is_empty() {
@@ -1485,7 +1485,7 @@ fn record_failure(attempt: &mut Attempt, message: String) -> String {
 /// The alternate decode that replaces a suspicious primary transcript, if it should.
 /// The alternate is stripped first, so an annotation-only alternate never wins.
 fn suspicious_replacement(primary: &str, alternate: &str) -> Option<String> {
-    let alternate = strip_non_speech_annotations(alternate);
+    let alternate = strip_dictation_annotations(alternate);
     should_replace_suspicious_transcript(primary, &alternate).then_some(alternate)
 }
 
@@ -2253,6 +2253,40 @@ mod tests {
             assert_eq!(whisper_runs, 1);
             assert_reported_as_no_speech(outcome, &mut attempt);
         }
+    }
+
+    /// VAL-ANN-006: whisper's sound descriptions are open-vocabulary; a final
+    /// made only of them is no speech even when no list names the sound.
+    #[test]
+    fn a_whisper_final_made_only_of_sound_descriptions_is_reported_as_no_speech() {
+        for transcript in ["(blender whirring)", " (buzzing) ", "(eerie music)."] {
+            let mut attempt = Attempt::new(Some("com.example.editor".into()));
+            let (outcome, whisper_runs) = select_with(None, Ok(transcript), &mut attempt);
+            assert_eq!(whisper_runs, 1);
+            assert_reported_as_no_speech(outcome, &mut attempt);
+        }
+
+        let mut attempt = Attempt::new(None);
+        let (outcome, whisper_runs) = select_with(
+            Some("(dog barking)"),
+            Ok("(blender whirring)"),
+            &mut attempt,
+        );
+        assert_eq!(whisper_runs, 1);
+        assert_reported_as_no_speech(outcome, &mut attempt);
+
+        assert_eq!(preview_text("(buzzing)"), None);
+        assert_eq!(
+            suspicious_replacement("I want you to be fucked.", "(blender whirring)"),
+            None
+        );
+        let mut attempt = Attempt::new(None);
+        let (outcome, _) = select_with(
+            None,
+            Ok("Hello there. (whirring sound effect)"),
+            &mut attempt,
+        );
+        assert_eq!(outcome.unwrap(), "Hello there. (whirring sound effect)");
     }
 
     #[test]
