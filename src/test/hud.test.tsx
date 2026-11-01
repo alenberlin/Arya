@@ -36,6 +36,35 @@ describe("dictation HUD", () => {
     vi.clearAllMocks();
   });
 
+  it("offers Open Settings and Copy when Accessibility permission is missing", async () => {
+    render(<HudApp />);
+    await act(async () => {});
+    act(() =>
+      handlers.get("dictation:state")?.({
+        payload: {
+          state: "error",
+          message:
+            "Arya needs Accessibility permission to insert text. Enable Arya in System Settings, then dictate again.",
+          text: "Saved words.",
+        },
+      }),
+    );
+    await act(async () => screen.getByRole("button", { name: "Open Settings" }).click());
+    expect(invoked.some(({ cmd }) => cmd === "open_accessibility_settings")).toBe(true);
+    expect(screen.getByRole("button", { name: "Copy transcript" })).toBeInTheDocument();
+  });
+
+  it("does not offer Open Settings for unrelated errors", async () => {
+    render(<HudApp />);
+    await act(async () => {});
+    act(() =>
+      handlers.get("dictation:state")?.({
+        payload: { state: "error", message: "The text could not be delivered.", text: "x" },
+      }),
+    );
+    expect(screen.queryByRole("button", { name: "Open Settings" })).toBeNull();
+  });
+
   it("separates long recovery detail from the compact header and retains it after copying", async () => {
     render(<HudApp />);
     await act(async () => {});

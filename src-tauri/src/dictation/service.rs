@@ -1302,6 +1302,7 @@ fn delivery_verdict_hint(verdict: Option<&str>) -> &'static str {
         Some("unverified") => "The text was sent, but this app does not report what it received. Check the target before pasting again.",
         Some("transcript_region_removed") => "This app accepted the text and then discarded it. Copy the transcript below.",
         Some("blocked") => "This app does not accept pasted text. Copy the transcript below.",
+        Some("on_clipboard") => "A key was still held, so Arya did not paste. The text is on your clipboard: press ⌘V in the original field.",
         Some("failed") => "The text could not be delivered to the target. Copy the transcript below.",
         _ => "Saved in history. Check the target before pasting again; insertion could not be confirmed.",
     }
@@ -2362,6 +2363,7 @@ mod tests {
             "transcript_region_removed",
             "unverified",
             "blocked",
+            "on_clipboard",
             "failed",
         ] {
             let hint = delivery_verdict_hint(Some(verdict));

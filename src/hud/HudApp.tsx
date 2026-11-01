@@ -183,6 +183,8 @@ export function HudApp() {
   const isInterim = liveText !== "";
   const text = state === "idle" || state === "error" ? finalText : liveText;
   const stop = (e: MouseEvent) => e.stopPropagation();
+  // The native layer words a missing grant as "…needs Accessibility permission…".
+  const needsAccessibility = state === "error" && /Accessibility permission/.test(message ?? "");
 
   // Changing polish is a one-off for the current dictation, not a global save.
   const applyPolish = (value: Polish) => {
@@ -368,6 +370,20 @@ export function HudApp() {
                   }
                 >
                   Copy transcript
+                </button>
+              ) : null}
+              {needsAccessibility ? (
+                <button
+                  type="button"
+                  className="hud-action hud-action-primary"
+                  onMouseDown={stop}
+                  onClick={() =>
+                    void invoke("open_accessibility_settings").catch((error: unknown) =>
+                      setRecoveryFeedback(`Could not open Settings: ${String(error)}`),
+                    )
+                  }
+                >
+                  Open Settings
                 </button>
               ) : null}
               <button

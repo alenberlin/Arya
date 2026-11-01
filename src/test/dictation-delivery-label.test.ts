@@ -35,6 +35,10 @@ describe("deliveryLabel", () => {
     }
   });
 
+  it("tells the user the text is on the clipboard when a held key blocked the paste", () => {
+    expect(deliveryLabel(item({ deliveryVerdict: "on_clipboard" }))).toContain("⌘V");
+  });
+
   it("asks the user to check the target when delivery is unverified", () => {
     expect(deliveryLabel(item({ deliveryVerdict: "unverified" }))).toContain("copy if needed");
   });

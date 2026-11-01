@@ -15,6 +15,8 @@ export function deliveryLabel(item: HistoryItem): string {
       return "Saved · the app discarded it — copy to recover";
     case "blocked":
       return "Saved · this app rejects pasted text — copy to recover";
+    case "on_clipboard":
+      return "Saved · copied to your clipboard — press ⌘V to paste";
     case "failed":
       return "Saved · not delivered — copy to recover";
     default:

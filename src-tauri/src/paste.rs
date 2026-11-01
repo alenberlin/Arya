@@ -19,6 +19,9 @@ use std::time::Duration;
 
 /// How long the application's normal paste chord is given to be observed.
 const PRIMARY_WINDOW: Duration = Duration::from_millis(1400);
+/// How long a held modifier key may delay the paste chord before the
+/// dictation is left on the clipboard for the user to paste.
+const MODIFIER_RELEASE_WAIT: Duration = Duration::from_millis(1500);
 /// How often the target is polled while waiting for an edit to land.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How long to settle after handing focus back to the target application.
@@ -28,7 +31,7 @@ const SURROUNDINGS_RADIUS: usize = 600;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PasteError {
-    #[error("accessibility permission is not granted")]
+    #[error("Arya needs Accessibility permission to insert text. Enable Arya in System Settings → Privacy & Security → Accessibility, then dictate again")]
     AccessibilityDenied,
     #[error("pasteboard error: {0}")]
     Pasteboard(String),
@@ -245,6 +248,9 @@ pub enum DeliveryVerdict {
     Unverified,
     /// The target does not accept edits.
     Blocked,
+    /// A modifier key stayed held, so the paste chord would have arrived as a
+    /// different shortcut. The dictation was left on the clipboard instead.
+    OnClipboard,
     /// Nothing was delivered.
     Failed,
 }
@@ -258,6 +264,7 @@ impl DeliveryVerdict {
             Self::TranscriptRegionRemoved => "transcript_region_removed",
             Self::Unverified => "unverified",
             Self::Blocked => "blocked",
+            Self::OnClipboard => "on_clipboard",
             Self::Failed => "failed",
         }
     }
@@ -266,7 +273,7 @@ impl DeliveryVerdict {
     pub fn status(self) -> &'static str {
         match self {
             Self::Inserted => "confirmed",
-            Self::AnchorMismatch | Self::Unverified => "unconfirmed",
+            Self::AnchorMismatch | Self::Unverified | Self::OnClipboard => "unconfirmed",
             Self::TranscriptRegionRemoved | Self::Blocked | Self::Failed => "failed",
         }
     }
@@ -449,6 +456,8 @@ pub(crate) trait DeliveryTarget {
     /// Assigns the focused element's value; `false` when the call reported an
     /// error. An error does not prove the value was not applied.
     fn set_value(&self, value: &str) -> bool;
+    /// Whether a modifier key (⇧ ⌃ ⌥ ⌘) is physically held right now.
+    fn modifiers_held(&self) -> bool;
     /// Synthesises the paste chord.
     fn dispatch(&self, chord: DeliveryMechanism) -> Result<(), PasteError>;
 }
@@ -843,6 +852,19 @@ fn observe<T: DeliveryTarget, K: Clock>(
     }
 }
 
+/// Waits, bounded, for every modifier key to be released; `false` when one is
+/// still held at the deadline.
+fn wait_for_modifiers_released<T: DeliveryTarget, K: Clock>(target: &T, clock: &K) -> bool {
+    let deadline = clock.now() + MODIFIER_RELEASE_WAIT;
+    while target.modifiers_held() {
+        if clock.now() >= deadline {
+            return false;
+        }
+        clock.sleep(POLL_INTERVAL);
+    }
+    true
+}
+
 /// Delivers `text` into `target` through the pasteboard.
 ///
 /// The paste chord is ⌘V only. The previous clipboard comes back through
@@ -879,6 +901,16 @@ pub(crate) fn deliver<T: DeliveryTarget, C: Clipboard, K: Clock>(
     }
     // Staging the clipboard can take long enough for the user to move on.
     target.confirm_focus()?;
+    if !wait_for_modifiers_released(target, clock.as_ref()) {
+        // Posting ⌘V while ⇧/⌃/⌥ is held delivers a different shortcut. Leave
+        // the dictation on the pasteboard, as the one copy the user can paste.
+        tracing::warn!("dictation: a modifier key stayed held; leaving the text on the clipboard");
+        restore.snapshot = None;
+        return Ok(DeliveryReport {
+            verdict: DeliveryVerdict::OnClipboard,
+            mechanism: None,
+        });
+    }
 
     let before = target.value();
     let expected = before.as_deref().and_then(|before| {
@@ -1053,7 +1085,8 @@ mod macos {
 
     use super::{DeliveryMechanism, DeliveryReport, FrontmostApp, PasteError, TargetApp};
 
-    const KEY_V: u16 = 9; // kVK_ANSI_V
+    /// kVK_ANSI_V: the US position, used when the layout cannot be queried.
+    const KEY_V_US: u16 = 9;
 
     type AXUIElementRef = *const std::ffi::c_void;
     const AX_SUCCESS: i32 = 0; // kAXErrorSuccess
@@ -1582,6 +1615,10 @@ mod macos {
                 .is_some_and(|element| set_value(element, new_value))
         }
 
+        fn modifiers_held(&self) -> bool {
+            physical_modifiers_held()
+        }
+
         fn dispatch(&self, chord: DeliveryMechanism) -> Result<(), PasteError> {
             match chord {
                 DeliveryMechanism::CommandV => synthesize_paste(CGEventFlags::CGEventFlagCommand),
@@ -1645,20 +1682,153 @@ mod macos {
         super::replace_clipboard(restore_slot(), &MacClipboard::general(), text)
     }
 
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        /// The modifier flags currently held on the given event-source state.
+        fn CGEventSourceFlagsState(state: i32) -> u64;
+    }
+
+    /// `kCGEventSourceStateHIDSystemState`: keys physically down right now.
+    const HID_SYSTEM_STATE: i32 = 1;
+    /// Shift, Control, Option and Command in `CGEventFlags`.
+    const MODIFIER_MASK: u64 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000;
+
+    /// Whether any modifier key is physically held.
+    fn physical_modifiers_held() -> bool {
+        // SAFETY: a pure query with no pointers or ownership.
+        let flags = unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) };
+        flags & MODIFIER_MASK != 0
+    }
+
     fn synthesize_paste(flags: CGEventFlags) -> Result<(), PasteError> {
+        let key = paste_keycode();
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
             .map_err(|_| PasteError::EventSynthesis)?;
         // Both events are built before either is posted, so a failure can
         // never leave a key held down in the target.
-        let key_down = CGEvent::new_keyboard_event(source.clone(), KEY_V, true)
+        let key_down = CGEvent::new_keyboard_event(source.clone(), key, true)
             .map_err(|_| PasteError::EventSynthesis)?;
-        let key_up = CGEvent::new_keyboard_event(source, KEY_V, false)
+        let key_up = CGEvent::new_keyboard_event(source, key, false)
             .map_err(|_| PasteError::EventSynthesis)?;
         key_down.set_flags(flags);
         key_up.set_flags(flags);
         key_down.post(CGEventTapLocation::HID);
         key_up.post(CGEventTapLocation::HID);
         Ok(())
+    }
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> *const std::ffi::c_void;
+        fn TISGetInputSourceProperty(
+            source: *const std::ffi::c_void,
+            key: *const std::ffi::c_void,
+        ) -> *const std::ffi::c_void;
+        static kTISPropertyUnicodeKeyLayoutData: *const std::ffi::c_void;
+        fn LMGetKbdType() -> u8;
+        #[allow(clippy::too_many_arguments)]
+        fn UCKeyTranslate(
+            layout: *const u8,
+            key: u16,
+            action: u16,
+            modifiers: u32,
+            keyboard_type: u32,
+            options: u32,
+            dead_keys: *mut u32,
+            capacity: usize,
+            length: *mut usize,
+            output: *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDataGetBytePtr(data: *const std::ffi::c_void) -> *const u8;
+    }
+
+    #[link(name = "System", kind = "dylib")]
+    unsafe extern "C" {
+        static _dispatch_main_q: std::ffi::c_void;
+        fn dispatch_async_f(
+            queue: *const std::ffi::c_void,
+            context: *mut std::ffi::c_void,
+            work: extern "C" fn(*mut std::ffi::c_void),
+        );
+    }
+
+    /// The last key code resolved from the layout; `u16::MAX` until one is.
+    static RESOLVED_KEY_V: std::sync::atomic::AtomicU16 =
+        std::sync::atomic::AtomicU16::new(u16::MAX);
+    /// How long delivery waits for the main thread before using the last answer.
+    const LAYOUT_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+
+    /// The key code that types "v" under ⌘ on the active layout.
+    ///
+    /// Text Input Sources may only be queried on the main thread, so the lookup
+    /// is run there. A busy main thread never delays a dictation: the last
+    /// resolved answer (or the US position) is used instead.
+    fn paste_keycode() -> u16 {
+        let (sender, receiver) = std::sync::mpsc::channel::<u16>();
+        extern "C" fn run(context: *mut std::ffi::c_void) {
+            // SAFETY: `context` is the Box leaked below; this is its only use.
+            let sender = unsafe { Box::from_raw(context.cast::<std::sync::mpsc::Sender<u16>>()) };
+            let _ = sender.send(layout_keycode_for_v());
+        }
+        let context = Box::into_raw(Box::new(sender)).cast();
+        // SAFETY: the main queue outlives the process; `run` takes ownership of `context`.
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, run) };
+        match receiver.recv_timeout(LAYOUT_QUERY_TIMEOUT) {
+            Ok(code) => {
+                RESOLVED_KEY_V.store(code, std::sync::atomic::Ordering::Relaxed);
+                code
+            }
+            Err(_) => match RESOLVED_KEY_V.load(std::sync::atomic::Ordering::Relaxed) {
+                u16::MAX => KEY_V_US,
+                cached => cached,
+            },
+        }
+    }
+
+    /// Resolves the "v" key on the current ASCII-capable layout. Main thread only.
+    fn layout_keycode_for_v() -> u16 {
+        // SAFETY: Text Input Source calls on the main thread; the layout data is
+        // owned by the input source, which is released after the scan.
+        unsafe {
+            let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+            if source.is_null() {
+                return KEY_V_US;
+            }
+            let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+            let code = if data.is_null() {
+                KEY_V_US
+            } else {
+                let layout = CFDataGetBytePtr(data);
+                let keyboard = u32::from(LMGetKbdType());
+                super::keycode_for_char('v', KEY_V_US, |key| {
+                    let mut dead = 0u32;
+                    let mut length = 0usize;
+                    let mut output = [0u16; 4];
+                    // modifiers = cmdKey >> 8; options = kUCKeyTranslateNoDeadKeysBit.
+                    let status = UCKeyTranslate(
+                        layout,
+                        key,
+                        0,
+                        1,
+                        keyboard,
+                        1,
+                        &mut dead,
+                        4,
+                        &mut length,
+                        output.as_mut_ptr(),
+                    );
+                    (status == 0 && length == 1)
+                        .then(|| char::from_u32(u32::from(output[0])))
+                        .flatten()
+                })
+            };
+            CFRelease(source);
+            code
+        }
     }
 
     #[cfg(test)]
@@ -1845,6 +2015,19 @@ fn contains_text(haystack: &str, needle: &str) -> bool {
             .any(|w| w == pattern.as_slice())
 }
 
+/// The virtual key code that types `wanted` under the active layout.
+///
+/// `translate` reports the character a key code produces with ⌘ held, which is
+/// what macOS evaluates for shortcuts, so layouts such as "Dvorak – QWERTY ⌘"
+/// keep their shortcut positions. Falls back to `fallback` (the US position)
+/// when the layout has no such key.
+fn keycode_for_char(wanted: char, fallback: u16, translate: impl Fn(u16) -> Option<char>) -> u16 {
+    // Letter keys sit in 0..=50; scanning further only finds function keys.
+    (0..=50u16)
+        .find(|&code| translate(code).is_some_and(|ch| ch.eq_ignore_ascii_case(&wanted)))
+        .unwrap_or(fallback)
+}
+
 fn may_restore_clipboard(owned_change: isize, current_change: isize) -> bool {
     owned_change == current_change
 }
@@ -1926,6 +2109,30 @@ mod tests {
             let strategy = strategy_for(bundle);
             assert_eq!(strategy.chords.first(), Some(&DeliveryMechanism::CommandV));
         }
+    }
+
+    #[test]
+    fn the_paste_key_follows_the_active_layout() {
+        // US QWERTY: V is virtual key 9.
+        assert_eq!(keycode_for_char('v', 9, |c| (c == 9).then_some('v')), 9);
+        // Dvorak: the key at the US "." position (47) types V.
+        assert_eq!(keycode_for_char('v', 9, |c| (c == 47).then_some('v')), 47);
+        // Uppercase output from the layout still counts.
+        assert_eq!(keycode_for_char('v', 9, |c| (c == 38).then_some('V')), 38);
+    }
+
+    #[test]
+    fn a_layout_without_a_v_key_falls_back_to_the_us_position() {
+        assert_eq!(keycode_for_char('v', 9, |_| Some('я')), 9);
+        assert_eq!(keycode_for_char('v', 9, |_| None), 9);
+    }
+
+    #[test]
+    fn the_first_matching_key_wins() {
+        assert_eq!(
+            keycode_for_char('v', 9, |c| (c == 11 || c == 30).then_some('v')),
+            11
+        );
     }
 
     #[test]
@@ -2263,6 +2470,8 @@ mod chain_tests {
         write: Write,
         settable: bool,
         panic_after_dispatch: bool,
+        /// A modifier key is physically held until the clock reaches this time.
+        modifiers_held_until: Option<Duration>,
         state: Mutex<TargetState>,
     }
 
@@ -2288,6 +2497,7 @@ mod chain_tests {
                 write: Write::Applies,
                 settable: true,
                 panic_after_dispatch: false,
+                modifiers_held_until: None,
                 state: Mutex::new(TargetState {
                     value: value.map(str::to_string),
                     at_dispatch: None,
@@ -2415,6 +2625,11 @@ mod chain_tests {
             }
         }
 
+        fn modifiers_held(&self) -> bool {
+            self.modifiers_held_until
+                .is_some_and(|until| self.clock.now() < until)
+        }
+
         fn dispatch(&self, chord: DeliveryMechanism) -> Result<(), PasteError> {
             let now = self.clock.now();
             let mut state = self.state.lock();
@@ -2512,6 +2727,59 @@ mod chain_tests {
         h.settle_after(dispatched);
         assert_eq!(h.clipboard.text().as_deref(), Some(ORIGINAL));
         assert!(h.clipboard.restored_at()[0] >= dispatched + SETTLE);
+    }
+
+    // --- Held modifier keys --------------------------------------------------
+
+    #[test]
+    fn a_modifier_released_within_the_wait_still_pastes() {
+        let h = Harness::new();
+        let mut target = FakeTarget::new(&h, Some("Hi ")).after(ms(100), Step::Paste(verbatim));
+        target.modifiers_held_until = Some(h.clock.now() + ms(400));
+        let outcome = of(h.deliver(&target, None));
+        assert_eq!(outcome, report(DeliveryVerdict::Inserted, CMD_V));
+        assert!(
+            target.dispatched_at() >= ms(10_400),
+            "the chord must not be posted while a modifier is held"
+        );
+    }
+
+    #[test]
+    fn a_modifier_held_past_the_wait_leaves_the_dictation_on_the_clipboard() {
+        let h = Harness::new();
+        let mut target = FakeTarget::new(&h, Some("Hi "));
+        target.modifiers_held_until = Some(h.clock.now() + ms(60_000));
+        let outcome = of(h.deliver(&target, None));
+        assert_eq!(outcome, report(DeliveryVerdict::OnClipboard, None));
+        assert!(
+            target.state.lock().dispatches.is_empty(),
+            "no chord may be posted while a modifier is held"
+        );
+        h.slot.join_timer_for_test();
+        assert_eq!(
+            h.clipboard.text().as_deref(),
+            Some(DICTATION),
+            "the dictation is the one copy the user can paste"
+        );
+        assert_eq!(target.writes(), 0, "no direct write either");
+    }
+
+    #[test]
+    fn the_modifier_wait_is_bounded() {
+        let h = Harness::new();
+        let start = h.clock.now();
+        let mut target = FakeTarget::new(&h, Some("Hi "));
+        target.modifiers_held_until = Some(start + ms(60_000));
+        let _ = h.deliver(&target, None);
+        let waited = h.clock.now() - start;
+        assert!(waited >= MODIFIER_RELEASE_WAIT && waited < MODIFIER_RELEASE_WAIT + ms(200));
+    }
+
+    #[test]
+    fn on_clipboard_is_unconfirmed_not_a_failure() {
+        assert_eq!(DeliveryVerdict::OnClipboard.status(), "unconfirmed");
+        assert_eq!(DeliveryVerdict::OnClipboard.as_str(), "on_clipboard");
+        assert!(!DeliveryVerdict::OnClipboard.landed());
     }
 
     // --- VAL-DELIV-002 -----------------------------------------------------

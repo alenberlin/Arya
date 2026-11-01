@@ -64,6 +64,8 @@ const HUD_COMMANDS: &[&str] = &[
     "dictation_unpin_app",
     "dictation_dismiss",
     "copy_to_clipboard",
+    // The recovery card for a missing Accessibility grant opens the pane.
+    "open_accessibility_settings",
 ];
 
 /// Wraps the app command handler so the transparent HUD window can only invoke
@@ -139,7 +141,12 @@ mod hud_ipc_tests {
         let main = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
-        for command in ["dictation_dismiss", "copy_to_clipboard", "hud_resize"] {
+        for command in [
+            "dictation_dismiss",
+            "copy_to_clipboard",
+            "hud_resize",
+            "open_accessibility_settings",
+        ] {
             assert_ipc_response(&hud, request(command), Ok::<&str, &str>(command));
         }
         assert_ipc_response(
