@@ -24,6 +24,7 @@ use crate::cleanup::{
     CleanupRequest, DictationStyle, DictionaryEntry, Polish, TargetContext, TextCleaner,
 };
 use crate::paste::{self, TargetApp};
+use crate::speech::annotations::strip_non_speech_annotations;
 use crate::speech::streaming::{self, SherpaStreamingEngine, StreamingSpeechEngine};
 use crate::speech::whisper::{DecodePlan, WhisperEngine};
 use crate::speech::{engine_cache, models, AudioClip, TranscribeOptions};
@@ -434,9 +435,10 @@ impl DictationService {
                 DecodePlan::preview(),
                 self.preview_cancel.clone(),
             ) {
-                let text = transcript.text.trim().to_string();
-                if !text.is_empty() && self.recording_gen.load(Ordering::SeqCst) == generation {
-                    let _ = app.emit("dictation:partial", text);
+                if let Some(text) = preview_text(&transcript.text) {
+                    if self.recording_gen.load(Ordering::SeqCst) == generation {
+                        let _ = app.emit("dictation:partial", text);
+                    }
                 }
             }
         }
@@ -672,17 +674,21 @@ impl DictationService {
         if alternate_model == settings.speech_model {
             return (raw, asr_ms);
         }
-        match self.transcribe_whisper_with_model(app, alternate_model, &settings.language, clip) {
-            Ok((alternate, alternate_ms))
-                if should_replace_suspicious_transcript(&raw, &alternate) =>
-            {
+        let replacement = self
+            .transcribe_whisper_with_model(app, alternate_model, &settings.language, clip)
+            .ok()
+            .and_then(|(alternate, alternate_ms)| {
+                suspicious_replacement(&raw, &alternate).map(|text| (text, alternate_ms))
+            });
+        match replacement {
+            Some((alternate, alternate_ms)) => {
                 warn!(
                     alternate_model = %alternate_model,
                     "dictation: replaced suspicious ASR output with alternate decode"
                 );
                 (alternate, asr_ms + alternate_ms)
             }
-            Ok(_) | Err(_) => (raw, asr_ms),
+            None => (raw, asr_ms),
         }
     }
 
@@ -864,16 +870,13 @@ impl DictationService {
         target: &TargetApp,
     ) -> crate::error::AryaResult<String> {
         let settings = self.settings();
-        let (raw, asr_ms) = self.transcribe_whisper(app, &settings, &clip)?;
-        if raw.is_empty() {
-            warn!(
-                duration_secs = clip.duration_secs(),
-                model = %settings.speech_model,
-                "dictation: whisper returned an empty transcript"
-            );
-            return Err("nothing recognized — is the microphone picking up audio?".into());
-        }
-        attempt.asr_ms = asr_ms;
+        let raw = select_transcript(
+            None,
+            || self.transcribe_whisper(app, &settings, &clip),
+            attempt,
+            clip.duration_secs(),
+            &settings.speech_model,
+        )?;
         self.deliver(app, pool, &clip, raw, attempt, target)
     }
 
@@ -893,30 +896,14 @@ impl DictationService {
         engine.feed_up_to(&clip.samples);
         let raw = engine.finalize();
         let streaming_ms = started.elapsed().as_millis() as i64;
-        let raw = raw.trim().to_string();
-        if !raw.is_empty() {
-            attempt.asr_ms = streaming_ms;
-            return self.deliver(app, pool, &clip, raw, attempt, target);
-        }
-        // Streaming produced nothing (silence or a transient) — fall back to the
-        // proven whisper path. This used to silently swallow a recognized-failure
-        // that both engines returned empty; log it so the empty history row has
-        // something to correlate with.
-        warn!(
-            duration_secs = clip.duration_secs(),
-            "dictation: streaming engine returned empty, falling back to whisper"
-        );
         let settings = self.settings();
-        let (raw, asr_ms) = self.transcribe_whisper(app, &settings, &clip)?;
-        if raw.is_empty() {
-            warn!(
-                duration_secs = clip.duration_secs(),
-                model = %settings.speech_model,
-                "dictation: both streaming and whisper returned empty"
-            );
-            return Err("nothing recognized — is the microphone picking up audio?".into());
-        }
-        attempt.asr_ms = asr_ms;
+        let raw = select_transcript(
+            Some((raw, streaming_ms)),
+            || self.transcribe_whisper(app, &settings, &clip),
+            attempt,
+            clip.duration_secs(),
+            &settings.speech_model,
+        )?;
         self.deliver(app, pool, &clip, raw, attempt, target)
     }
 
@@ -1354,6 +1341,110 @@ fn reject_before_asr(clip: &AudioClip, held_ms: u128, attempt: &mut Attempt) -> 
     None
 }
 
+/// A dictation transcript with whisper's non-speech annotations removed.
+#[derive(Debug, PartialEq)]
+enum DictatedText {
+    Speech(String),
+    /// The decode held only annotations (e.g. "[BLANK_AUDIO]"): whisper heard no speech.
+    AnnotationsOnly {
+        removed: String,
+    },
+    Empty,
+}
+
+fn dictated_text(transcript: &str) -> DictatedText {
+    let transcript = transcript.trim();
+    let text = strip_non_speech_annotations(transcript);
+    if !text.is_empty() {
+        DictatedText::Speech(text)
+    } else if transcript.is_empty() {
+        DictatedText::Empty
+    } else {
+        DictatedText::AnnotationsOnly {
+            removed: transcript.to_string(),
+        }
+    }
+}
+
+/// The text a whisper live preview shows, if any.
+fn preview_text(transcript: &str) -> Option<String> {
+    match dictated_text(transcript) {
+        DictatedText::Speech(text) => Some(text),
+        DictatedText::AnnotationsOnly { .. } | DictatedText::Empty => None,
+    }
+}
+
+const NOTHING_RECOGNIZED_MESSAGE: &str = "nothing recognized — is the microphone picking up audio?";
+
+/// The transcript a finished dictation delivers: the streaming final when the
+/// streaming backend ran and produced text, else whisper's final (decoded
+/// lazily). `Err` carries the failure message and means nothing is delivered;
+/// `attempt.asr_ms` records the time of the transcript chosen.
+fn select_transcript(
+    streaming: Option<(String, i64)>,
+    whisper: impl FnOnce() -> crate::error::AryaResult<(String, i64)>,
+    attempt: &mut Attempt,
+    clip_secs: f64,
+    model: &str,
+) -> crate::error::AryaResult<String> {
+    let streamed = streaming.is_some();
+    if let Some((raw, streaming_ms)) = streaming {
+        match dictated_text(&raw) {
+            DictatedText::Speech(text) => {
+                attempt.asr_ms = streaming_ms;
+                return Ok(text);
+            }
+            DictatedText::AnnotationsOnly { removed } => warn!(
+                duration_secs = clip_secs,
+                %removed,
+                "dictation: streaming final held only non-speech annotations, falling back to whisper"
+            ),
+            // Streaming produced nothing (silence or a transient) — fall back to the
+            // proven whisper path. This used to silently swallow a recognized-failure
+            // that both engines returned empty; log it so the empty history row has
+            // something to correlate with.
+            DictatedText::Empty => warn!(
+                duration_secs = clip_secs,
+                "dictation: streaming engine returned empty, falling back to whisper"
+            ),
+        }
+    }
+    let (raw, asr_ms) = whisper()?;
+    match dictated_text(&raw) {
+        DictatedText::Speech(text) => {
+            attempt.asr_ms = asr_ms;
+            Ok(text)
+        }
+        // whisper labels noise it cannot transcribe; that is no speech, like the gate's verdict.
+        DictatedText::AnnotationsOnly { removed } => {
+            warn!(
+                duration_secs = clip_secs,
+                model = %model,
+                %removed,
+                "dictation: whisper heard only non-speech annotations"
+            );
+            attempt.clean_text = "(no speech detected)".into();
+            Err(NO_SPEECH_MESSAGE.into())
+        }
+        DictatedText::Empty => {
+            if streamed {
+                warn!(
+                    duration_secs = clip_secs,
+                    model = %model,
+                    "dictation: both streaming and whisper returned empty"
+                );
+            } else {
+                warn!(
+                    duration_secs = clip_secs,
+                    model = %model,
+                    "dictation: whisper returned an empty transcript"
+                );
+            }
+            Err(NOTHING_RECOGNIZED_MESSAGE.into())
+        }
+    }
+}
+
 fn report_failed_attempt(
     app: &AppHandle,
     pool: &SqlitePool,
@@ -1389,6 +1480,13 @@ fn record_failure(attempt: &mut Attempt, message: String) -> String {
     };
     attempt.error = Some(message.clone());
     message
+}
+
+/// The alternate decode that replaces a suspicious primary transcript, if it should.
+/// The alternate is stripped first, so an annotation-only alternate never wins.
+fn suspicious_replacement(primary: &str, alternate: &str) -> Option<String> {
+    let alternate = strip_non_speech_annotations(alternate);
+    should_replace_suspicious_transcript(primary, &alternate).then_some(alternate)
 }
 
 fn should_replace_suspicious_transcript(primary: &str, alternate: &str) -> bool {
@@ -2083,6 +2181,143 @@ mod tests {
             "I want you to be fucked.",
             "I want you to be fucking serious.",
         ));
+    }
+
+    #[test]
+    fn suspicious_guard_never_replaces_with_an_annotation_only_alternate() {
+        let primary = "I want you to be fucked.";
+        assert_eq!(suspicious_replacement(primary, "[BLANK_AUDIO]"), None);
+        assert_eq!(suspicious_replacement(primary, "(music) ♪ la la ♪"), None);
+        assert_eq!(
+            suspicious_replacement(primary, "[BLANK_AUDIO] I want you to help me construct."),
+            Some("I want you to help me construct.".into())
+        );
+    }
+
+    #[test]
+    fn previews_show_dictated_text_without_annotations() {
+        assert_eq!(preview_text("[BLANK_AUDIO]"), None);
+        assert_eq!(preview_text(" (music) . "), None);
+        assert_eq!(preview_text(""), None);
+        assert_eq!(
+            preview_text(" Meet me at 3:30 [BLANK_AUDIO]"),
+            Some("Meet me at 3:30".into())
+        );
+        assert_eq!(preview_text(" items[i] "), Some("items[i]".into()));
+    }
+
+    /// Runs the pipeline decision with a fake whisper decode; returns the
+    /// outcome and how often whisper ran.
+    fn select_with(
+        streaming: Option<&str>,
+        whisper: crate::error::AryaResult<&str>,
+        attempt: &mut Attempt,
+    ) -> (crate::error::AryaResult<String>, usize) {
+        let mut whisper_runs = 0;
+        let outcome = select_transcript(
+            streaming.map(|text| (text.to_string(), 7)),
+            || {
+                whisper_runs += 1;
+                whisper.map(|text| (text.to_string(), 900))
+            },
+            attempt,
+            2.0,
+            "whisper-test",
+        );
+        (outcome, whisper_runs)
+    }
+
+    /// The failure path finish() takes for an Err: no delivery, a failed row.
+    fn assert_reported_as_no_speech(
+        outcome: crate::error::AryaResult<String>,
+        attempt: &mut Attempt,
+    ) {
+        let message = outcome.expect_err("an annotation-only transcript is not delivered");
+        let shown = record_failure(attempt, message.to_string());
+        assert!(shown.starts_with("No speech detected"), "{shown}");
+        assert_eq!(attempt.delivery_status, "failed");
+        assert_eq!(attempt.delivery_verdict.as_deref(), Some("failed"));
+        assert!(attempt
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("No speech detected")));
+        assert_eq!(attempt.raw_text, "");
+        assert_eq!(attempt.clean_text, "(no speech detected)");
+    }
+
+    #[test]
+    fn an_annotation_only_whisper_transcript_is_reported_as_no_speech() {
+        for transcript in ["[BLANK_AUDIO]", "[BLANK_AUDIO].", "(music) ♪ la la ♪"] {
+            let mut attempt = Attempt::new(Some("com.example.editor".into()));
+            let (outcome, whisper_runs) = select_with(None, Ok(transcript), &mut attempt);
+            assert_eq!(whisper_runs, 1);
+            assert_reported_as_no_speech(outcome, &mut attempt);
+        }
+    }
+
+    #[test]
+    fn an_annotation_only_streaming_final_falls_back_to_whisper() {
+        let mut attempt = Attempt::new(None);
+        let (outcome, whisper_runs) =
+            select_with(Some(" [BLANK_AUDIO] "), Ok("[BLANK_AUDIO]"), &mut attempt);
+        assert_eq!(whisper_runs, 1);
+        assert_reported_as_no_speech(outcome, &mut attempt);
+
+        let mut attempt = Attempt::new(None);
+        let (outcome, whisper_runs) =
+            select_with(Some("(music)"), Ok("Hello there."), &mut attempt);
+        assert_eq!(whisper_runs, 1);
+        assert_eq!(outcome.unwrap(), "Hello there.");
+        assert_eq!(attempt.asr_ms, 900);
+    }
+
+    #[test]
+    fn delivered_transcripts_are_stripped_before_the_raw_checkpoint() {
+        let mut attempt = Attempt::new(None);
+        let (outcome, whisper_runs) =
+            select_with(None, Ok("[BLANK_AUDIO] Hello there. (music)"), &mut attempt);
+        assert_eq!(whisper_runs, 1);
+        assert_eq!(outcome.unwrap(), "Hello there.");
+        assert_eq!(attempt.asr_ms, 900);
+
+        let mut attempt = Attempt::new(None);
+        let (outcome, whisper_runs) =
+            select_with(Some(" Hello (applause) "), Ok("unused"), &mut attempt);
+        assert_eq!(whisper_runs, 0);
+        assert_eq!(outcome.unwrap(), "Hello");
+        assert_eq!(attempt.asr_ms, 7);
+
+        let mut attempt = Attempt::new(None);
+        let (outcome, _) = select_with(None, Ok("Open src/main.rs at 3:30"), &mut attempt);
+        assert_eq!(outcome.unwrap(), "Open src/main.rs at 3:30");
+    }
+
+    #[test]
+    fn a_genuinely_empty_whisper_decode_keeps_the_nothing_recognized_error() {
+        for streaming in [None, Some("  ")] {
+            let mut attempt = Attempt::new(None);
+            let (outcome, whisper_runs) = select_with(streaming, Ok(""), &mut attempt);
+            assert_eq!(whisper_runs, 1);
+            let message = outcome
+                .expect_err("an empty decode is not delivered")
+                .to_string();
+            assert_eq!(
+                message,
+                "nothing recognized — is the microphone picking up audio?"
+            );
+            let shown = record_failure(&mut attempt, message);
+            assert!(shown.starts_with("nothing recognized"), "{shown}");
+            assert_eq!(attempt.delivery_status, "failed");
+            assert_eq!(attempt.raw_text, "");
+            assert_eq!(attempt.clean_text, "");
+        }
+    }
+
+    #[test]
+    fn a_whisper_failure_is_passed_through() {
+        let mut attempt = Attempt::new(None);
+        let (outcome, _) = select_with(None, Err("model missing".into()), &mut attempt);
+        assert_eq!(outcome.unwrap_err().to_string(), "model missing");
     }
 
     #[test]

@@ -341,4 +341,101 @@ mod tests {
         println!("-45 dBFS final: {quiet_text}");
         assert!(!quiet_text.is_empty());
     }
+
+    /// Real-model check: dictation decodes of silence and faint noise that
+    /// slip past the energy gate leave no annotation text once stripped, and
+    /// stripping leaves real dictation alone. Run with ARYA_WHISPER_MODEL
+    /// (ggml model) and ARYA_DICTATION_FIXTURE (16 kHz mono WAV of dictated
+    /// speech, e.g. from `say`) set, plus `-- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a downloaded model and a speech fixture"]
+    fn dictation_decodes_of_noise_leave_no_annotations_on_a_real_model() {
+        use crate::speech::annotations::strip_non_speech_annotations;
+
+        let path = |name: &str| {
+            let path = std::path::PathBuf::from(
+                std::env::var(name).unwrap_or_else(|_| panic!("BLOCKED: {name} unset")),
+            );
+            assert!(path.is_file(), "BLOCKED: {} is missing", path.display());
+            path
+        };
+        let model = path("ARYA_WHISPER_MODEL");
+        let fixture = path("ARYA_DICTATION_FIXTURE");
+        println!("model: {}", model.display());
+        let engine = WhisperEngine::load(&model).unwrap();
+        let options = TranscribeOptions::default();
+        let cancel = || Arc::new(AtomicBool::new(false));
+        let rate = AudioClip::SAMPLE_RATE as usize;
+        let silence = AudioClip {
+            samples: vec![0.0; 3 * rate],
+        };
+        // Seeded uniform white noise; uniform on [-a, a] has RMS a/sqrt(3).
+        let amplitude = 10f32.powf(-70.0 / 20.0) * 3f32.sqrt();
+        let mut seed: u32 = 0x2545_F491;
+        let noise = AudioClip {
+            samples: (0..3 * rate)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    (seed as f32 / u32::MAX as f32 * 2.0 - 1.0) * amplitude
+                })
+                .collect(),
+        };
+        let decodes = |clip: &AudioClip| {
+            [
+                (
+                    "preview",
+                    engine
+                        .transcribe_preview(clip, &options, DecodePlan::preview(), cancel())
+                        .unwrap()
+                        .text,
+                ),
+                (
+                    "final",
+                    engine
+                        .transcribe_cancellable(clip, &options, DecodePlan::final_pass(), cancel())
+                        .unwrap()
+                        .text,
+                ),
+            ]
+        };
+        let looks_like_annotation = |text: &str| {
+            [('(', ')'), ('*', '*')].iter().any(|&(open, close)| {
+                text.match_indices(open).any(|(start, _)| {
+                    let rest = &text[start + 1..];
+                    rest.find(close).is_some_and(|end| {
+                        let words: Vec<&str> = rest[..end].split_whitespace().collect();
+                        (1..=3).contains(&words.len())
+                            && words
+                                .iter()
+                                .all(|word| word.chars().all(char::is_alphabetic))
+                    })
+                })
+            })
+        };
+
+        for (name, clip) in [("digital silence", &silence), ("-70 dBFS noise", &noise)] {
+            for (plan, raw) in decodes(clip) {
+                let stripped = strip_non_speech_annotations(&raw);
+                println!("{name} {plan}: raw {raw:?} -> stripped {stripped:?}");
+                assert!(
+                    !stripped.contains(['[', ']', '♪', '♫', '♬', '♩']),
+                    "{stripped:?}"
+                );
+                assert!(!looks_like_annotation(&stripped), "{stripped:?}");
+                if !stripped.is_empty() {
+                    println!("RESIDUAL hallucination ({name} {plan}): {stripped:?}");
+                }
+            }
+        }
+
+        let speech = crate::speech::wav::load_16k_mono(&fixture).unwrap();
+        for (plan, raw) in decodes(&speech) {
+            let symbols: Vec<char> = raw.chars().filter(|c| ":/+@=".contains(*c)).collect();
+            println!("dictation {plan}: {raw:?} (formerly suppressed symbols: {symbols:?})");
+            assert!(!raw.is_empty());
+            assert_eq!(strip_non_speech_annotations(&raw), raw);
+        }
+    }
 }
