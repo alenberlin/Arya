@@ -9,7 +9,7 @@ pub mod system_capture;
 pub mod turns;
 pub mod wav_file;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
@@ -30,19 +30,106 @@ pub enum CaptureError {
     Resample(String),
 }
 
+/// Loss accounting for one capture, shared between the realtime callback, the
+/// stream error callback and the owner.
+///
+/// Sample loss (a dropped callback block or a transient stream error) is
+/// counted but never ends the capture; only a device loss does.
+#[derive(Clone, Debug, Default)]
+pub struct CaptureHealth {
+    sample_loss: Arc<AtomicU64>,
+    device_lost: Arc<AtomicBool>,
+}
+
+impl CaptureHealth {
+    /// Number of dropped callback blocks plus non-fatal stream errors.
+    pub fn sample_loss_count(&self) -> u64 {
+        self.sample_loss.load(Ordering::Relaxed)
+    }
+
+    /// Whether a fatal stream error reported that the input device is gone.
+    pub fn device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Relaxed)
+    }
+
+    /// Lock- and allocation-free, so it is safe on the realtime audio thread.
+    fn record_lost_block(&self) {
+        self.sample_loss.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Called from the cpal error callback with the reported kind.
+    pub(crate) fn record_stream_error(&self, kind: cpal::ErrorKind) {
+        if stream_error_is_fatal(kind) {
+            self.device_lost.store(true, Ordering::Relaxed);
+        } else {
+            self.sample_loss.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether a cpal stream error means the stream can deliver no more audio.
+///
+/// Everything else is at worst a glitch in an otherwise running stream: ending
+/// the dictation for it would throw away the rest of what the user says.
+pub(crate) fn stream_error_is_fatal(kind: cpal::ErrorKind) -> bool {
+    use cpal::ErrorKind as K;
+    match kind {
+        // The device was unplugged or vanished; no further callbacks arrive.
+        K::DeviceNotAvailable => true,
+        // cpal pauses the stream on a nominal sample-rate change: end of stream.
+        K::StreamInvalidated => true,
+        // The audio server is gone, so no device can be reached through it.
+        K::HostUnavailable => true,
+        // Microphone access was revoked; the OS stops delivering input.
+        K::PermissionDenied => true,
+        // CoreAudio processor overload / buffer glitch; the stream keeps running.
+        K::Xrun => false,
+        // The default-device stream was rerouted and remains active.
+        K::DeviceChanged => false,
+        // Contention reported by a running stream is transient by definition.
+        K::DeviceBusy => false,
+        // A resource limit hit mid-stream; the stream itself is still alive.
+        K::ResourceExhausted => false,
+        // Real-time promotion refused: more latency, but audio still flows.
+        K::RealtimeDenied => false,
+        // Unclassified backend report; only an explicit device loss ends capture.
+        K::BackendError => false,
+        // Argument errors belong to setup calls, not to a running stream.
+        K::InvalidInput => false,
+        // Configuration errors surface when the stream is built, not while it runs.
+        K::UnsupportedConfig => false,
+        // An unsupported operation does not stop an already running stream.
+        K::UnsupportedOperation => false,
+        // On macOS emitted only for a callback timestamp overflow: transient.
+        K::Other => false,
+        // ErrorKind is #[non_exhaustive]; a future kind must not cut a dictation short.
+        _ => false,
+    }
+}
+
+/// The one rule for ending a capture early: the explicit limit or a lost
+/// device. Sample loss is deliberately not an input — a CPU spike must never
+/// cut a dictation short.
+pub(crate) fn should_end_capture(limit_reached: bool, device_lost: bool) -> bool {
+    limit_reached || device_lost
+}
+
 /// A running microphone capture. Dropping it stops the stream.
 ///
 /// The realtime callback only fills preallocated sample blocks and enqueues
 /// them onto a bounded channel, and the handle assembles them into `buffer` on
 /// demand. A long `snapshot()` clone can never block the audio thread.
-pub struct CaptureHandle {
-    stream: Option<cpal::Stream>,
+///
+/// `S` is the stream kept alive by the handle; tests substitute a marker so
+/// they can observe when the handle drops it.
+pub struct CaptureHandle<S = cpal::Stream> {
+    stream: Option<S>,
     rx: Receiver<Vec<f32>>,
     free_tx: SyncSender<Vec<f32>>,
     buffer: Mutex<Vec<f32>>,
     normalized: Mutex<Option<resample::ProgressiveNormalizer>>,
     level_milli: Arc<AtomicU32>,
-    capture_gap: Arc<AtomicBool>,
+    health: CaptureHealth,
     sample_rate: u32,
     channels: u16,
 }
@@ -50,7 +137,7 @@ pub struct CaptureHandle {
 // cpal::Stream is !Send on macOS (CoreAudio); the handle lives inside a
 // dedicated thread-bound holder in the dictation service, never crossing
 // threads. See DictationService.
-impl CaptureHandle {
+impl<S> CaptureHandle<S> {
     /// Current input level in [0, 1], rolling RMS over recent callbacks.
     pub fn level(&self) -> f32 {
         // Keep the bounded realtime queue moving even when no partial
@@ -75,25 +162,21 @@ impl CaptureHandle {
         }
     }
 
-    /// Freezes the stream at the explicit bound without discarding its beginning.
+    /// Freezes the stream at the explicit bound (or after a device loss)
+    /// without discarding its beginning. Returns whether the limit was reached.
     pub fn stop_at_limit(&mut self) -> bool {
         self.drain();
         let reached = self.buffer.lock().expect("capture buffer lock").len()
             >= capture_capacity(self.sample_rate, self.channels);
-        if reached || self.has_capture_gap() {
+        if should_end_capture(reached, self.health.device_lost()) {
             self.stream.take();
         }
         reached
     }
 
-    /// Retains the loss indicator so the owner can inspect it after stopping the stream.
-    pub(crate) fn capture_gap_flag(&self) -> Arc<AtomicBool> {
-        self.capture_gap.clone()
-    }
-
-    /// Whether the device or bounded callback queue lost part of this capture.
-    pub fn has_capture_gap(&self) -> bool {
-        self.capture_gap.load(Ordering::Relaxed)
+    /// Shared loss accounting, still readable after `stop()` consumes the handle.
+    pub fn health(&self) -> CaptureHealth {
+        self.health.clone()
     }
 
     /// Stops the stream and returns everything captured, normalized to
@@ -170,12 +253,12 @@ pub fn start_capture(device_name: Option<&str>) -> Result<CaptureHandle, Capture
     ));
     let level_milli = Arc::new(AtomicU32::new(0));
 
-    let (stream, rx, free_tx, capture_gap) = match sample_format {
+    let (stream, rx, free_tx, health) = match sample_format {
         cpal::SampleFormat::F32 => {
             let (callback, rx, free_tx) =
                 sample_block_channel(sample_rate, channels, Arc::clone(&level_milli));
-            let capture_gap = callback.capture_gap_flag();
-            let stream_gap = capture_gap.clone();
+            let health = callback.health();
+            let stream_health = health.clone();
             let stream = device
                 .build_input_stream(
                     stream_config,
@@ -183,19 +266,19 @@ pub fn start_capture(device_name: Option<&str>) -> Result<CaptureHandle, Capture
                         callback.send_f32(data);
                     },
                     move |e| {
-                        stream_gap.store(true, Ordering::Relaxed);
-                        warn!(error = %e, "capture stream error");
+                        stream_health.record_stream_error(e.kind());
+                        warn!(error = %e, fatal = stream_error_is_fatal(e.kind()), "capture stream error");
                     },
                     None,
                 )
                 .map_err(|e| CaptureError::Device(e.to_string()))?;
-            (stream, rx, free_tx, capture_gap)
+            (stream, rx, free_tx, health)
         }
         cpal::SampleFormat::I16 => {
             let (callback, rx, free_tx) =
                 sample_block_channel(sample_rate, channels, Arc::clone(&level_milli));
-            let capture_gap = callback.capture_gap_flag();
-            let stream_gap = capture_gap.clone();
+            let health = callback.health();
+            let stream_health = health.clone();
             let stream = device
                 .build_input_stream(
                     stream_config,
@@ -203,13 +286,13 @@ pub fn start_capture(device_name: Option<&str>) -> Result<CaptureHandle, Capture
                         callback.send_i16(data);
                     },
                     move |e| {
-                        stream_gap.store(true, Ordering::Relaxed);
-                        warn!(error = %e, "capture stream error");
+                        stream_health.record_stream_error(e.kind());
+                        warn!(error = %e, fatal = stream_error_is_fatal(e.kind()), "capture stream error");
                     },
                     None,
                 )
                 .map_err(|e| CaptureError::Device(e.to_string()))?;
-            (stream, rx, free_tx, capture_gap)
+            (stream, rx, free_tx, health)
         }
         other => return Err(CaptureError::UnsupportedFormat(format!("{other:?}"))),
     };
@@ -223,11 +306,31 @@ pub fn start_capture(device_name: Option<&str>) -> Result<CaptureHandle, Capture
         free_tx,
         buffer,
         normalized: Mutex::new(None),
-        capture_gap,
+        health,
         level_milli,
         sample_rate,
         channels,
     })
+}
+
+/// A capture handle whose "stream" is a marker, so tests can see whether the
+/// handle dropped it, plus the callback sender feeding it.
+#[cfg(test)]
+pub(crate) fn test_capture_handle(pool_len: usize) -> (CallbackSampleSender, CaptureHandle<()>) {
+    let level = Arc::new(AtomicU32::new(0));
+    let (sender, rx, free_tx) = sample_block_channel_with_capacity(8, pool_len, Arc::clone(&level));
+    let handle = CaptureHandle {
+        stream: Some(()),
+        rx,
+        free_tx,
+        buffer: Mutex::new(Vec::new()),
+        normalized: Mutex::new(None),
+        health: sender.health(),
+        level_milli: level,
+        sample_rate: AudioClip::SAMPLE_RATE,
+        channels: 1,
+    };
+    (sender, handle)
 }
 
 /// Dictation stops explicitly at five minutes or the raw-memory budget, whichever comes first.
@@ -253,6 +356,7 @@ const CALLBACK_BLOCK_POOL_LEN: usize = 64;
 
 pub(crate) struct CallbackSampleSender {
     capture_gap: Arc<AtomicBool>,
+    health: CaptureHealth,
     ready_tx: SyncSender<Vec<f32>>,
     free_rx: Receiver<Vec<f32>>,
     free_tx: SyncSender<Vec<f32>>,
@@ -289,6 +393,7 @@ fn sample_block_channel_with_capacity(
     (
         CallbackSampleSender {
             capture_gap: Arc::new(AtomicBool::new(false)),
+            health: CaptureHealth::default(),
             ready_tx,
             free_rx,
             free_tx: free_tx.clone(),
@@ -304,6 +409,12 @@ impl CallbackSampleSender {
     pub(crate) fn capture_gap_flag(&self) -> Arc<AtomicBool> {
         self.capture_gap.clone()
     }
+
+    /// Per-block loss counter for owners that tolerate gaps (dictation).
+    pub(crate) fn health(&self) -> CaptureHealth {
+        self.health.clone()
+    }
+
     pub(crate) fn send_f32(&self, data: &[f32]) {
         self.store_level(sample_rms(data));
         self.with_block(data.len(), |block| block.extend_from_slice(data));
@@ -318,11 +429,11 @@ impl CallbackSampleSender {
 
     fn with_block(&self, len: usize, fill: impl FnOnce(&mut Vec<f32>)) {
         let Ok(mut block) = self.free_rx.try_recv() else {
-            self.capture_gap.store(true, Ordering::Relaxed);
+            self.record_lost_block();
             return;
         };
         if block.capacity() < len {
-            self.capture_gap.store(true, Ordering::Relaxed);
+            self.record_lost_block();
             let _ = self.free_tx.try_send(block);
             return;
         }
@@ -331,10 +442,16 @@ impl CallbackSampleSender {
         match self.ready_tx.try_send(block) {
             Ok(()) => {}
             Err(TrySendError::Full(block)) | Err(TrySendError::Disconnected(block)) => {
-                self.capture_gap.store(true, Ordering::Relaxed);
+                self.record_lost_block();
                 let _ = self.free_tx.try_send(block);
             }
         }
+    }
+
+    /// Keeps the recording path's boolean gap flag and dictation's counter in step.
+    fn record_lost_block(&self) {
+        self.capture_gap.store(true, Ordering::Relaxed);
+        self.health.record_lost_block();
     }
 
     fn store_level(&self, rms: f32) {
@@ -443,13 +560,13 @@ mod tests {
     fn level_drains_blocks_so_pool_can_be_reused() {
         let level = Arc::new(AtomicU32::new(0));
         let (sender, rx, free_tx) = sample_block_channel_with_capacity(8, 1, Arc::clone(&level));
-        let handle = CaptureHandle {
+        let handle = CaptureHandle::<()> {
             stream: None,
             rx,
             free_tx,
             buffer: Mutex::new(Vec::new()),
             normalized: Mutex::new(None),
-            capture_gap: sender.capture_gap_flag(),
+            health: sender.health(),
             level_milli: level,
             sample_rate: AudioClip::SAMPLE_RATE,
             channels: 1,
@@ -462,5 +579,110 @@ mod tests {
 
         let samples = handle.buffer.lock().expect("capture buffer lock").clone();
         assert_eq!(samples, vec![0.25, 0.5]);
+    }
+
+    #[test]
+    fn stream_error_classification_covers_every_cpal_kind() {
+        use cpal::ErrorKind as K;
+        let table = [
+            (K::DeviceNotAvailable, true),
+            (K::StreamInvalidated, true),
+            (K::HostUnavailable, true),
+            (K::PermissionDenied, true),
+            (K::Xrun, false),
+            (K::DeviceChanged, false),
+            (K::DeviceBusy, false),
+            (K::ResourceExhausted, false),
+            (K::RealtimeDenied, false),
+            (K::BackendError, false),
+            (K::InvalidInput, false),
+            (K::UnsupportedConfig, false),
+            (K::UnsupportedOperation, false),
+            (K::Other, false),
+        ];
+        assert_eq!(table.len(), 14, "every cpal 0.18.2 ErrorKind is listed");
+        for (kind, fatal) in table {
+            assert_eq!(stream_error_is_fatal(kind), fatal, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn capture_ends_only_at_the_limit_or_on_device_loss() {
+        assert!(!should_end_capture(false, false));
+        assert!(should_end_capture(true, false));
+        assert!(should_end_capture(false, true));
+        assert!(should_end_capture(true, true));
+    }
+
+    #[test]
+    fn fatal_stream_errors_mark_the_device_lost_and_others_count_as_loss() {
+        let health = CaptureHealth::default();
+        health.record_stream_error(cpal::ErrorKind::Xrun);
+        health.record_stream_error(cpal::ErrorKind::DeviceChanged);
+        assert_eq!(health.sample_loss_count(), 2);
+        assert!(!health.device_lost());
+
+        health.record_stream_error(cpal::ErrorKind::DeviceNotAvailable);
+        assert!(health.device_lost());
+        assert_eq!(
+            health.sample_loss_count(),
+            2,
+            "a device loss is not sample loss"
+        );
+    }
+
+    #[test]
+    fn capture_keeps_appending_after_a_pool_exhaustion_gap() {
+        let (sender, mut handle) = test_capture_handle(1);
+        sender.send_f32(&[0.25]);
+        // The only pooled block is still queued: this one is dropped.
+        sender.send_f32(&[0.5]);
+        assert_eq!(handle.health().sample_loss_count(), 1);
+        assert!(sender.capture_gap_flag().load(Ordering::Relaxed));
+
+        assert!(!handle.stop_at_limit());
+        assert!(
+            handle.stream.is_some(),
+            "sample loss must not drop the stream"
+        );
+        sender.send_f32(&[0.75]);
+        assert!(!handle.stop_at_limit());
+        assert!(handle.stream.is_some());
+
+        let samples = handle.buffer.lock().expect("capture buffer lock").clone();
+        assert_eq!(samples, vec![0.25, 0.75]);
+        assert!(!handle.health().device_lost());
+    }
+
+    #[test]
+    fn transient_stream_errors_do_not_drop_the_stream() {
+        let (sender, mut handle) = test_capture_handle(4);
+        handle.health.record_stream_error(cpal::ErrorKind::Xrun);
+        assert!(!handle.stop_at_limit());
+        assert!(handle.stream.is_some());
+        sender.send_f32(&[0.5]);
+        assert!(!handle.stop_at_limit());
+        assert_eq!(
+            *handle.buffer.lock().expect("capture buffer lock"),
+            vec![0.5]
+        );
+        assert_eq!(handle.health().sample_loss_count(), 1);
+    }
+
+    #[test]
+    fn a_lost_device_drops_the_stream_and_keeps_the_audio() {
+        let (sender, mut handle) = test_capture_handle(4);
+        sender.send_f32(&[0.25, 0.5]);
+        handle
+            .health
+            .record_stream_error(cpal::ErrorKind::DeviceNotAvailable);
+        assert!(!handle.stop_at_limit(), "a device loss is not the limit");
+        assert!(handle.stream.is_none());
+        assert_eq!(
+            *handle.buffer.lock().expect("capture buffer lock"),
+            vec![0.25, 0.5]
+        );
+        let clip = handle.stop().expect("stop after device loss");
+        assert!(!clip.samples.is_empty(), "captured audio is still returned");
     }
 }

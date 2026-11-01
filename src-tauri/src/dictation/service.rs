@@ -16,6 +16,7 @@ use super::history::{self, Attempt};
 use super::profiles::{self, AppProfile};
 use super::settings::DictationSettings;
 use super::{DictationEvent, DictationState, MIN_HOLD_MS};
+use crate::audio::should_end_capture;
 use crate::cleanup::mechanical::{MechanicalCleaner, RawCleaner};
 use crate::cleanup::ollama::OllamaCleaner;
 use crate::cleanup::{
@@ -531,6 +532,15 @@ impl DictationService {
                 let bundle_id_str = target_for_history.bundle_id.clone();
                 let mut attempt = Attempt::new(bundle_id_str.clone());
                 if let Some(id) = attempt_id { attempt.id = id; }
+                let capture = CaptureOutcome::of(&service.worker);
+                if capture.sample_loss > 0 || capture.device_lost {
+                    warn!(
+                        attempt_id = %attempt.id,
+                        lost_blocks = capture.sample_loss,
+                        device_lost = capture.device_lost,
+                        "dictation: capture lost samples; delivering what was captured"
+                    );
+                }
                 let clip = match stopped {
                     Ok(clip) => clip,
                     Err(message) => {
@@ -763,12 +773,10 @@ impl DictationService {
         attempt.target_lang = target_lang;
         save_attempt(app, pool, attempt)?;
 
-        if self.delivery_cancel.load(Ordering::SeqCst) {
-            return Err("Dictation cancelled before insertion".into());
-        }
-        if self.worker.has_capture_gap() {
-            return Err("Audio capture was interrupted or lost samples. The partial transcript was preserved; review it before copying".into());
-        }
+        admit_delivery(
+            self.delivery_cancel.load(Ordering::SeqCst),
+            CaptureOutcome::of(&self.worker),
+        )?;
         emit_state(app, DictationState::Pasting, None, None);
         // In-app dictation (the target is Arya's own window) cannot go through the
         // OS clipboard/Accessibility path: the note body is a ProseMirror
@@ -937,7 +945,10 @@ impl DictationService {
                 while service.is_recording()
                     && service.recording_gen.load(Ordering::SeqCst) == generation
                 {
-                    if service.worker.limit_reached() || service.worker.has_capture_gap() {
+                    if should_end_capture(
+                        service.worker.limit_reached(),
+                        service.worker.device_lost(),
+                    ) {
                         if let Some(state) = app.try_state::<Arc<Mutex<super::keytap::TapState>>>()
                         {
                             if let Ok(mut state) = state.lock() {
@@ -956,6 +967,33 @@ impl DictationService {
             })
             .expect("spawn level ticker");
     }
+}
+
+/// Loss facts about the capture a transcript came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CaptureOutcome {
+    sample_loss: u64,
+    device_lost: bool,
+}
+
+impl CaptureOutcome {
+    fn of(worker: &CaptureWorker) -> Self {
+        Self {
+            sample_loss: worker.sample_loss_count(),
+            device_lost: worker.device_lost(),
+        }
+    }
+}
+
+/// Final gate before a transcript is handed to the target. Only the user's
+/// cancel stops it: audio with a few lost blocks, or cut short by a lost
+/// device, still holds the user's words, and refusing would strand them. The
+/// capture outcome is taken (and ignored) so that decision stays explicit.
+fn admit_delivery(cancelled: bool, _capture: CaptureOutcome) -> crate::error::AryaResult<()> {
+    if cancelled {
+        return Err("Dictation cancelled before insertion".into());
+    }
+    Ok(())
 }
 
 /// Join a live-feed ticker handle if present (streaming only), ignoring panics.
@@ -1275,5 +1313,33 @@ mod tests {
                 "{verdict} must offer the transcript"
             );
         }
+    }
+
+    #[test]
+    fn delivery_proceeds_despite_sample_loss_or_device_loss() {
+        let lossy = CaptureOutcome {
+            sample_loss: 7,
+            device_lost: false,
+        };
+        let lost_device = CaptureOutcome {
+            sample_loss: 0,
+            device_lost: true,
+        };
+        assert!(admit_delivery(false, CaptureOutcome::default()).is_ok());
+        assert!(admit_delivery(false, lossy).is_ok());
+        assert!(admit_delivery(false, lost_device).is_ok());
+        assert!(
+            admit_delivery(true, lossy).is_err(),
+            "a cancel still stops delivery"
+        );
+    }
+
+    #[test]
+    fn the_level_ticker_finishes_on_the_limit_or_a_lost_device_only() {
+        // The ticker's condition is `should_end_capture(limit_reached, device_lost)`;
+        // sample loss is not an input, so it cannot finish a dictation.
+        assert!(!should_end_capture(false, false));
+        assert!(should_end_capture(false, true));
+        assert!(should_end_capture(true, false));
     }
 }

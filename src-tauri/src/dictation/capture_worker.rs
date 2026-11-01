@@ -3,11 +3,11 @@
 //! cpal streams are not Send on macOS, so a worker thread owns the
 //! `CaptureHandle` and the rest of the app talks to it over channels.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-use crate::audio::{start_capture, CaptureError};
+use crate::audio::{start_capture, CaptureError, CaptureHandle, CaptureHealth};
 use crate::speech::AudioClip;
 
 enum Command {
@@ -25,14 +25,46 @@ enum Command {
     Abort,
 }
 
+/// What the worker thread publishes about the current capture, readable from
+/// any thread. Reset on every Start so one dictation's loss never leaks into
+/// the next.
+#[derive(Clone, Default)]
+struct CaptureStatus {
+    limited: Arc<AtomicBool>,
+    sample_loss: Arc<AtomicU64>,
+    device_lost: Arc<AtomicBool>,
+}
+
+impl CaptureStatus {
+    fn reset(&self) {
+        self.limited.store(false, Ordering::SeqCst);
+        self.sample_loss.store(0, Ordering::SeqCst);
+        self.device_lost.store(false, Ordering::SeqCst);
+    }
+
+    /// One poll of a live capture: enforce the end rule, then publish.
+    fn poll<S>(&self, handle: &mut CaptureHandle<S>) {
+        if handle.stop_at_limit() {
+            self.limited.store(true, Ordering::SeqCst);
+        }
+        self.publish_health(&handle.health());
+    }
+
+    fn publish_health(&self, health: &CaptureHealth) {
+        self.sample_loss
+            .store(health.sample_loss_count(), Ordering::SeqCst);
+        self.device_lost
+            .store(health.device_lost(), Ordering::SeqCst);
+    }
+}
+
 /// Cloneable handle to the capture worker thread.
 #[derive(Clone)]
 pub struct CaptureWorker {
     sender: mpsc::Sender<Command>,
     /// Shared live level (0..1) for HUD meters.
     level: Arc<Mutex<f32>>,
-    limited: Arc<AtomicBool>,
-    capture_gap: Arc<AtomicBool>,
+    status: CaptureStatus,
 }
 
 impl CaptureWorker {
@@ -40,14 +72,12 @@ impl CaptureWorker {
         let (sender, receiver) = mpsc::channel::<Command>();
         let level = Arc::new(Mutex::new(0.0f32));
         let level_out = Arc::clone(&level);
-        let limited = Arc::new(AtomicBool::new(false));
-        let limited_out = limited.clone();
-        let capture_gap = Arc::new(AtomicBool::new(false));
-        let gap_out = capture_gap.clone();
+        let status = CaptureStatus::default();
+        let status_out = status.clone();
         std::thread::Builder::new()
             .name("arya-capture".into())
             .spawn(move || {
-                let mut active: Option<crate::audio::CaptureHandle> = None;
+                let mut active: Option<CaptureHandle> = None;
                 loop {
                     // Poll with a timeout so the live level updates while
                     // recording even without commands arriving. While active
@@ -60,8 +90,7 @@ impl CaptureWorker {
                                 let _ = reply.send(Err("already recording".into()));
                                 continue;
                             }
-                            limited_out.store(false, Ordering::SeqCst);
-                            gap_out.store(false, Ordering::SeqCst);
+                            status_out.reset();
                             match start_capture(device.as_deref()) {
                                 Ok(handle) => {
                                     active = Some(handle);
@@ -75,10 +104,10 @@ impl CaptureWorker {
                         }
                         Ok(Command::Stop { reply }) => match active.take() {
                             Some(handle) => {
-                                let gap = handle.capture_gap_flag();
+                                let health = handle.health();
                                 let result =
                                     handle.stop().map_err(crate::error::AryaError::from_display);
-                                gap_out.store(gap.load(Ordering::Relaxed), Ordering::SeqCst);
+                                status_out.publish_health(&health);
                                 let _ = reply.send(result);
                             }
                             None => {
@@ -101,10 +130,7 @@ impl CaptureWorker {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                     if let Some(handle) = &mut active {
-                        if handle.stop_at_limit() {
-                            limited_out.store(true, Ordering::SeqCst);
-                        }
-                        gap_out.store(handle.has_capture_gap(), Ordering::SeqCst);
+                        status_out.poll(handle);
                         *level_out.lock().expect("level lock") = handle.level();
                     } else {
                         *level_out.lock().expect("level lock") = 0.0;
@@ -115,8 +141,7 @@ impl CaptureWorker {
         Self {
             sender,
             level,
-            limited,
-            capture_gap,
+            status,
         }
     }
 
@@ -151,12 +176,19 @@ impl CaptureWorker {
 
     /// Whether capture reached its explicit duration/memory limit.
     pub fn limit_reached(&self) -> bool {
-        self.limited.load(Ordering::SeqCst)
+        self.status.limited.load(Ordering::SeqCst)
     }
 
-    /// Whether the current capture contains a gap or device failure.
-    pub fn has_capture_gap(&self) -> bool {
-        self.capture_gap.load(Ordering::SeqCst)
+    /// Dropped callback blocks plus transient stream errors in the current
+    /// capture. Recorded for diagnosis; it never ends or blocks a dictation.
+    pub fn sample_loss_count(&self) -> u64 {
+        self.status.sample_loss.load(Ordering::SeqCst)
+    }
+
+    /// Whether the input device was lost; capture has ended, and the audio
+    /// captured until then is still returned by `stop()`.
+    pub fn device_lost(&self) -> bool {
+        self.status.device_lost.load(Ordering::SeqCst)
     }
 
     pub fn level(&self) -> f32 {
@@ -174,5 +206,64 @@ impl std::fmt::Debug for CaptureWorker {
 impl From<CaptureError> for String {
     fn from(e: CaptureError) -> Self {
         e.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::test_capture_handle;
+
+    #[test]
+    fn status_counts_sample_loss_without_ending_and_resets_on_start() {
+        let status = CaptureStatus::default();
+        let (sender, mut handle) = test_capture_handle(1);
+        sender.send_f32(&[0.25]);
+        sender.send_f32(&[0.5]); // pool exhausted: dropped
+        handle.health().record_stream_error(cpal::ErrorKind::Xrun);
+        status.poll(&mut handle);
+        assert_eq!(status.sample_loss.load(Ordering::SeqCst), 2);
+        assert!(!status.device_lost.load(Ordering::SeqCst));
+        assert!(!status.limited.load(Ordering::SeqCst));
+
+        status.reset();
+        assert_eq!(status.sample_loss.load(Ordering::SeqCst), 0);
+        // A fresh capture starts from zero and keeps counting.
+        let (sender, mut handle) = test_capture_handle(1);
+        sender.send_f32(&[0.25]);
+        status.poll(&mut handle);
+        assert_eq!(status.sample_loss.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn status_publishes_device_loss_and_resets_on_start() {
+        let status = CaptureStatus::default();
+        let (_sender, mut handle) = test_capture_handle(4);
+        handle
+            .health()
+            .record_stream_error(cpal::ErrorKind::DeviceNotAvailable);
+        status.poll(&mut handle);
+        assert!(status.device_lost.load(Ordering::SeqCst));
+        assert!(!status.limited.load(Ordering::SeqCst));
+
+        status.reset();
+        assert!(!status.device_lost.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn worker_accessors_read_the_published_status() {
+        let (sender, _receiver) = mpsc::channel();
+        let worker = CaptureWorker {
+            sender,
+            level: Arc::new(Mutex::new(0.0)),
+            status: CaptureStatus::default(),
+        };
+        worker.status.sample_loss.store(3, Ordering::SeqCst);
+        worker.status.device_lost.store(true, Ordering::SeqCst);
+        assert_eq!(worker.sample_loss_count(), 3);
+        assert!(worker.device_lost());
+        worker.status.reset();
+        assert_eq!(worker.sample_loss_count(), 0);
+        assert!(!worker.device_lost());
     }
 }
