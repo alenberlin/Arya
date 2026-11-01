@@ -1640,6 +1640,93 @@ mod tests {
         .is_ok());
     }
 
+    /// The Right-Shift gesture effects, carried out by the real service on a
+    /// mock app (the live adapter differs only in using `begin`/`finish`).
+    struct ServiceControls<'a> {
+        app: &'a tauri::App<MockRuntime>,
+        service: Arc<DictationService>,
+        start: std::cell::RefCell<FakeStart>,
+        finished: std::cell::Cell<u32>,
+    }
+
+    impl crate::dictation::keytap::GestureControls for ServiceControls<'_> {
+        fn begin(&self) -> bool {
+            self.service
+                .begin_with(self.app.handle(), &mut *self.start.borrow_mut())
+        }
+        fn is_recording(&self) -> bool {
+            self.service.is_recording()
+        }
+        fn abort_tap(&self) {
+            self.service.abort_tap_capture(self.app.handle());
+        }
+        fn finish(&self) {
+            self.finished.set(self.finished.get() + 1);
+        }
+        fn announce_hands_free(&self, on: bool) {
+            let _ = self.app.emit("dictation:hands-free", on);
+        }
+    }
+
+    #[test]
+    fn taps_and_double_taps_while_a_dictation_is_delivered_change_nothing() {
+        use crate::dictation::keytap::{perform, TapMode, TapState};
+
+        let _hud = hud_lock();
+        let app = mock_app();
+        let states = collect(&app, "dictation:state");
+        let hands_free = collect(&app, "dictation:hands-free");
+        let service = new_service();
+        service.busy.store(true, Ordering::SeqCst);
+        let controls = ServiceControls {
+            app: &app,
+            service: Arc::clone(&service),
+            start: std::cell::RefCell::new(FakeStart::new(&service)),
+            finished: std::cell::Cell::new(0),
+        };
+        let gesture = Mutex::new(TapState::default());
+        let shift = |down: bool, at_ms: u64, t0: Instant| {
+            let action = gesture
+                .lock()
+                .unwrap()
+                .on_event(down, t0 + std::time::Duration::from_millis(at_ms));
+            perform(&controls, &gesture, action);
+        };
+        hud_test_log::take();
+        let t0 = Instant::now();
+
+        // A tap, then a double-tap, while the pipeline is still delivering.
+        for (down, at) in [
+            (true, 0),
+            (false, 80),
+            (true, 1000),
+            (false, 1080),
+            (true, 1250),
+            (false, 1300),
+        ] {
+            shift(down, at, t0);
+        }
+
+        assert!(states.lock().unwrap().is_empty(), "no dictation:state");
+        assert!(hands_free.lock().unwrap().is_empty(), "no hands-free event");
+        assert!(hud_test_log::take().is_empty(), "no HUD call or start step");
+        assert!(!service.delivery_cancel.load(Ordering::SeqCst));
+        assert!(service.busy.load(Ordering::SeqCst));
+        assert_eq!(controls.finished.get(), 0);
+        assert_eq!(gesture.lock().unwrap().mode, TapMode::Idle);
+
+        // The pipeline finishes: the next press is a normal push-to-talk.
+        service.busy.store(false, Ordering::SeqCst);
+        shift(true, 1500, t0);
+        assert!(service.is_recording());
+        assert_eq!(gesture.lock().unwrap().mode, TapMode::Holding);
+        assert_eq!(states.lock().unwrap()[0]["state"], "recording");
+        assert!(hands_free.lock().unwrap().is_empty());
+
+        service.abort_tap_capture(app.handle());
+        hud_test_log::take();
+    }
+
     #[test]
     fn a_tap_while_recording_discards_the_capture_silently() {
         let _hud = hud_lock();
