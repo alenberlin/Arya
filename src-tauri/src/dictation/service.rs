@@ -9,6 +9,7 @@ use std::time::Instant;
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::debug;
+use tracing::info;
 use tracing::warn;
 
 use super::capture_worker::CaptureWorker;
@@ -197,30 +198,33 @@ impl DictationService {
     }
 
     /// Hotkey down (or toggle on): begin capturing.
-    pub fn begin(self: &Arc<Self>, app: &AppHandle) {
+    ///
+    /// Returns whether this press started a recording. A press while a
+    /// dictation is recording or still being delivered is ignored.
+    pub fn begin(self: &Arc<Self>, app: &AppHandle) -> bool {
+        self.begin_with(app, &mut LiveStart)
+    }
+
+    /// The key-down sequence. The microphone starts before anything that waits
+    /// on another process: accessibility calls into the target can take
+    /// hundreds of milliseconds, and the user starts speaking on key-down.
+    fn begin_with<R: tauri::Runtime>(
+        self: &Arc<Self>,
+        app: &AppHandle<R>,
+        start: &mut impl StartSeam<R>,
+    ) -> bool {
         if self.is_recording() {
-            return;
+            return false;
         }
         if self
             .busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            // The previous dictation is still being delivered. Returning
-            // silently would discard the user's words with no pill, no error
-            // and no history row, so say what happened instead.
-            emit_state(
-                app,
-                DictationState::Error,
-                Some(
-                    "The previous dictation is still being delivered. Wait a moment, then dictate again."
-                        .into(),
-                ),
-                None,
-            );
-            show_hud(app);
-            hide_hud_soon(app, 1800);
-            return;
+            // The running pipeline owns the HUD and will report its own
+            // outcome there; an error or hide from this press would cover it.
+            info!("dictation: key press ignored; the previous dictation is still being delivered");
+            return false;
         }
         // Admission remains exclusive until recording_since is published, including failed starts.
         let _admission = BusyReset(Arc::clone(self));
@@ -228,25 +232,28 @@ impl DictationService {
         // we reset the shared engine for this one.
         self.join_partial_ticker();
         let settings = self.settings();
-        let installed = app
-            .path()
-            .app_data_dir()
-            .ok()
-            .and_then(|dir| {
-                models::find(&settings.speech_model)
-                    .map(|spec| dir.join("models").join(spec.file_name).exists())
-            })
-            .unwrap_or(false);
-        if !(installed || settings.streaming && streaming::current().is_some()) {
+        if !start.model_ready(app, &settings) {
             report_start_failure(
                 app,
                 "Download the selected speech model in Account → Models before dictating.".into(),
             );
-            return;
+            return false;
         }
         self.preview_cancel.store(false, Ordering::SeqCst);
         self.delivery_cancel.store(false, Ordering::SeqCst);
-        let target = paste::frontmost_app();
+        let front = start.frontmost();
+        if let Err(message) = start.start_capture(&self.worker, settings.microphone.clone()) {
+            *self.attempt_id.lock().expect("attempt lock") = None;
+            report_start_failure(app, message.to_string());
+            return false;
+        }
+        // The hold is measured from the moment the microphone is live, so the
+        // target lookup below can never turn a real hold into a graze.
+        let gen = self.recording_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.recording_since.lock().expect("since lock") = Some(Instant::now());
+        // Resolved before the HUD is shown, against the application that was
+        // frontmost at key-down, so the pill can never become the target.
+        let target = start.resolve_target(front);
         let attempt_id = uuid::Uuid::new_v4().to_string();
         *self.attempt_id.lock().expect("attempt lock") = Some(attempt_id.clone());
         if target.bundle_id.as_deref() == Some(app.config().identifier.as_str()) {
@@ -279,19 +286,10 @@ impl DictationService {
         // Fresh dictation: drop any stale one-off polish.
         *self.session_polish.lock().expect("polish lock") = None;
         *self.target_app.lock().expect("target lock") = Some(target);
-        match self.worker.start(settings.microphone.clone()) {
-            Ok(()) => {
-                let gen = self.recording_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                *self.recording_since.lock().expect("since lock") = Some(Instant::now());
-                emit_state(app, DictationState::Recording, None, None);
-                show_hud(app);
-                self.spawn_level_ticker(app.clone(), gen);
-                self.spawn_partials(app, gen, &settings);
-            }
-            Err(message) => {
-                report_start_failure(app, message.to_string());
-            }
-        }
+        emit_state(app, DictationState::Recording, None, None);
+        show_hud(app);
+        start.start_feedback(self, app, gen, &settings);
+        true
     }
 
     /// Decide the live-preview backend for this dictation and start its ticker.
@@ -427,16 +425,34 @@ impl DictationService {
         }
     }
 
-    /// Discard the current capture without transcribing (a too-short tap).
-    pub fn abort_recording(&self, app: &AppHandle) {
-        self.delivery_cancel.store(true, Ordering::SeqCst);
-        self.preview_cancel.store(true, Ordering::SeqCst);
+    /// The Right-Shift tap path (the first half of a double-tap, or a press
+    /// too short to dictate): discards an active capture without transcribing.
+    ///
+    /// It never touches a dictation that is already being delivered — a stray
+    /// tap while the words are being transcribed must not lose them.
+    pub fn abort_tap_capture<R: tauri::Runtime>(&self, app: &AppHandle<R>) {
+        if self.discard_capture(app) == DiscardOutcome::PipelineRunning {
+            info!("dictation: tap ignored; the previous dictation is still being delivered");
+        }
+    }
+
+    /// The pill's ✕: discards an active capture, or cancels the dictation that
+    /// is being delivered — its final transcription stops, or delivery stops
+    /// before pasting, and the attempt is still written to history.
+    pub fn cancel<R: tauri::Runtime>(&self, app: &AppHandle<R>) {
+        if self.discard_capture(app) == DiscardOutcome::PipelineRunning {
+            self.delivery_cancel.store(true, Ordering::SeqCst);
+            info!("dictation: delivery cancelled from the pill");
+        }
+    }
+
+    fn discard_capture<R: tauri::Runtime>(&self, app: &AppHandle<R>) -> DiscardOutcome {
         if self
             .busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            return;
+            return DiscardOutcome::PipelineRunning;
         }
         struct Release<'a>(&'a AtomicBool);
         impl Drop for Release<'_> {
@@ -450,15 +466,18 @@ impl DictationService {
             .lock()
             .expect("since lock")
             .take()
-            .is_some()
+            .is_none()
         {
-            self.worker.abort();
-            // Stop the feed ticker and release the engine for this dictation.
-            self.join_partial_ticker();
-            *self.active_stream.lock().expect("stream lock") = None;
-            emit_state(app, DictationState::Idle, None, None);
-            hide_hud_soon(app, 250);
+            return DiscardOutcome::NotRecording;
         }
+        self.preview_cancel.store(true, Ordering::SeqCst);
+        self.worker.abort();
+        // Stop the feed ticker and release the engine for this dictation.
+        self.join_partial_ticker();
+        *self.active_stream.lock().expect("stream lock") = None;
+        emit_state(app, DictationState::Idle, None, None);
+        hide_hud_soon(app, 250);
+        DiscardOutcome::Discarded
     }
 
     /// Hotkey up (or toggle off): stop, transcribe, clean, paste.
@@ -500,7 +519,7 @@ impl DictationService {
             .unwrap_or_default();
         let attempt_id = self.attempt_id.lock().expect("attempt lock").take();
 
-        if started.elapsed().as_millis() < MIN_HOLD_MS {
+        if is_graze(started) {
             // Graze: too short to be intentional. Cheap — stays on this thread.
             // A graze really is silent — it's a deliberate micro-tap that
             // doesn't open the HUD long enough to be confused with a dictation.
@@ -577,29 +596,16 @@ impl DictationService {
                     None => service.run_pipeline(&app, &pool, clip, &mut attempt, &target_for_history),
                 };
                 match pipeline_result {
-                    Ok(text) if attempt.delivery_status == "confirmed" && attempt.database_saved && !service.worker.limit_reached() => {
-                        emit_state(&app, DictationState::Idle, None, Some(text));
-                        hide_hud_soon(&app, 900);
-                    }
                     Ok(text) => {
-                        let message = if !attempt.database_saved {
-                            "Text saved to local recovery. History is temporarily unavailable and will retry. Check the target before pasting again.".to_string()
-                        } else if service.worker.limit_reached() && attempt.delivery_status == "confirmed" {
-                            "Recording reached its limit and stopped. Captured text was saved and inserted. Start a new dictation to continue.".to_string()
-                        } else if service.worker.limit_reached() {
-                            format!(
-                                "Recording reached its limit and stopped. {}",
-                                delivery_verdict_hint(attempt.delivery_verdict.as_deref())
-                            )
-                        } else {
-                            delivery_verdict_hint(attempt.delivery_verdict.as_deref()).to_string()
-                        };
-                        emit_state(&app, DictationState::Error, Some(message), Some(text));
-                        if let Some(delay) = saved_notice_timeout(
+                        let completion = completion_for(
                             &attempt.delivery_status,
+                            attempt.delivery_verdict.as_deref(),
                             attempt.database_saved,
                             service.worker.limit_reached(),
-                        ) {
+                            capture.device_lost,
+                        );
+                        emit_state(&app, completion.state, completion.message, Some(text));
+                        if let Some(delay) = completion.hide_after_ms {
                             hide_hud_soon(&app, delay);
                         }
                     }
@@ -969,6 +975,156 @@ impl DictationService {
     }
 }
 
+/// The steps of `begin` that reach outside the service: the model check, the
+/// microphone, the target application and the live feedback threads. The
+/// order they run in is `begin_with`'s; tests substitute recording fakes.
+trait StartSeam<R: tauri::Runtime> {
+    fn model_ready(&mut self, app: &AppHandle<R>, settings: &DictationSettings) -> bool;
+    /// Cheap identity of the frontmost application (no accessibility call).
+    fn frontmost(&mut self) -> paste::FrontmostApp;
+    fn start_capture(
+        &mut self,
+        worker: &CaptureWorker,
+        microphone: Option<String>,
+    ) -> crate::error::AryaResult<()>;
+    /// Accessibility lookup of the focused element and caret surroundings.
+    fn resolve_target(&mut self, front: paste::FrontmostApp) -> TargetApp;
+    fn start_feedback(
+        &mut self,
+        service: &Arc<DictationService>,
+        app: &AppHandle<R>,
+        generation: u64,
+        settings: &DictationSettings,
+    );
+}
+
+/// The production [`StartSeam`].
+struct LiveStart;
+
+impl StartSeam<tauri::Wry> for LiveStart {
+    fn model_ready(&mut self, app: &AppHandle, settings: &DictationSettings) -> bool {
+        let installed = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| {
+                models::find(&settings.speech_model)
+                    .map(|spec| dir.join("models").join(spec.file_name).exists())
+            })
+            .unwrap_or(false);
+        installed || settings.streaming && streaming::current().is_some()
+    }
+
+    fn frontmost(&mut self) -> paste::FrontmostApp {
+        paste::frontmost_identity()
+    }
+
+    fn start_capture(
+        &mut self,
+        worker: &CaptureWorker,
+        microphone: Option<String>,
+    ) -> crate::error::AryaResult<()> {
+        worker.start(microphone)
+    }
+
+    fn resolve_target(&mut self, front: paste::FrontmostApp) -> TargetApp {
+        paste::resolve_target(front)
+    }
+
+    fn start_feedback(
+        &mut self,
+        service: &Arc<DictationService>,
+        app: &AppHandle,
+        generation: u64,
+        settings: &DictationSettings,
+    ) {
+        service.spawn_level_ticker(app.clone(), generation);
+        service.spawn_partials(app, generation, settings);
+    }
+}
+
+/// What a cancel request found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscardOutcome {
+    /// A recording was discarded.
+    Discarded,
+    /// Nothing was recording.
+    NotRecording,
+    /// A dictation is being transcribed or delivered.
+    PipelineRunning,
+}
+
+/// A hold shorter than [`MIN_HOLD_MS`], measured from when the microphone went
+/// live, is a graze and is discarded silently.
+fn is_graze(started: Instant) -> bool {
+    started.elapsed().as_millis() < MIN_HOLD_MS
+}
+
+/// How a dictation that produced text is reported in the HUD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Completion {
+    state: DictationState,
+    message: Option<String>,
+    /// `None` keeps the notice up until the user acknowledges it.
+    hide_after_ms: Option<u64>,
+}
+
+/// Decides the HUD's final state for a pipeline that returned text.
+///
+/// Text that was inserted, or very likely inserted but not observable
+/// (`unverified`, `anchor_mismatch`), finishes like a success: a red notice
+/// for words that landed would make the user paste them twice. History keeps
+/// the precise verdict. Real problems — a delivery that failed, a write that
+/// only reached local recovery, a capture cut short — stay up as errors until
+/// acknowledged.
+fn completion_for(
+    delivery_status: &str,
+    delivery_verdict: Option<&str>,
+    database_saved: bool,
+    limit_reached: bool,
+    device_lost: bool,
+) -> Completion {
+    let error = |message: String| Completion {
+        state: DictationState::Error,
+        message: Some(message),
+        hide_after_ms: None,
+    };
+    let confirmed = delivery_status == "confirmed";
+    if !database_saved {
+        return error(
+            "Text saved to local recovery. History is temporarily unavailable and will retry. Check the target before pasting again.".into(),
+        );
+    }
+    if limit_reached {
+        return error(if confirmed {
+            "Recording reached its limit and stopped. Captured text was saved and inserted. Start a new dictation to continue.".into()
+        } else {
+            format!(
+                "Recording reached its limit and stopped. {}",
+                delivery_verdict_hint(delivery_verdict)
+            )
+        });
+    }
+    if device_lost {
+        return error(if confirmed {
+            "The microphone stopped during recording. Captured text was saved and inserted.".into()
+        } else {
+            format!(
+                "The microphone stopped during recording. {}",
+                delivery_verdict_hint(delivery_verdict)
+            )
+        });
+    }
+    if confirmed || matches!(delivery_verdict, Some("unverified" | "anchor_mismatch")) {
+        return Completion {
+            state: DictationState::Idle,
+            message: None,
+            hide_after_ms: Some(900),
+        };
+    }
+    error(delivery_verdict_hint(delivery_verdict).to_string())
+}
+
 /// Loss facts about the capture a transcript came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CaptureOutcome {
@@ -1061,6 +1217,8 @@ fn report_start_failure<R: tauri::Runtime>(app: &AppHandle<R>, message: String) 
 }
 
 fn show_hud<R: tauri::Runtime>(app: &AppHandle<R>) {
+    #[cfg(test)]
+    hud_test_log::record("show");
     HUD_EPOCH.fetch_add(1, Ordering::SeqCst);
     if let Some(hud) = app.get_webview_window("hud") {
         let _ = hud.set_always_on_top(true);
@@ -1068,7 +1226,9 @@ fn show_hud<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
 }
 
-fn hide_hud_soon(app: &AppHandle, delay_ms: u64) {
+fn hide_hud_soon<R: tauri::Runtime>(app: &AppHandle<R>, delay_ms: u64) {
+    #[cfg(test)]
+    hud_test_log::record("hide");
     let epoch = HUD_EPOCH.load(Ordering::SeqCst);
     if let Some(hud) = app.get_webview_window("hud") {
         std::thread::spawn(move || {
@@ -1085,11 +1245,25 @@ fn hide_hud_soon(app: &AppHandle, delay_ms: u64) {
     }
 }
 
-// A successfully saved but unverifiable paste should not obstruct the target
-// indefinitely. Failures, truncated captures and recovery-only writes still
-// require acknowledgement; history retains the unconfirmed delivery status.
-fn saved_notice_timeout(status: &str, database_saved: bool, capture_limited: bool) -> Option<u64> {
-    (status == "unconfirmed" && database_saved && !capture_limited).then_some(8_000)
+/// Per-thread record of HUD show/hide requests. Tests run in parallel and
+/// HUD_EPOCH is shared by all of them; these entry points act on the calling
+/// thread, so a thread-local log observes one test's HUD calls without races.
+#[cfg(test)]
+mod hud_test_log {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CALLS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(call: &'static str) {
+        CALLS.with(|calls| calls.borrow_mut().push(call));
+    }
+
+    /// Returns and clears this thread's calls.
+    pub(super) fn take() -> Vec<&'static str> {
+        CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
+    }
 }
 
 fn fetch_dictionary_blocking(pool: &SqlitePool) -> crate::error::AryaResult<Vec<DictionaryEntry>> {
@@ -1203,26 +1377,458 @@ fn normalized_tokens(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+    use tauri::Listener;
+
+    /// Held by every test that reads or bumps HUD_EPOCH (directly or through
+    /// `show_hud`), so an observation of it cannot race another test.
+    static HUD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn hud_lock() -> std::sync::MutexGuard<'static, ()> {
+        HUD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn mock_app() -> tauri::App<MockRuntime> {
+        mock_builder().build(mock_context(noop_assets())).unwrap()
+    }
+
+    fn new_service() -> Arc<DictationService> {
+        Arc::new(DictationService::new(
+            DictationSettings::default(),
+            profiles::Overrides::default(),
+        ))
+    }
+
+    /// Collects the payloads of `event` emitted on `app`.
+    fn collect(app: &tauri::App<MockRuntime>, event: &str) -> Arc<Mutex<Vec<serde_json::Value>>> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let received = events.clone();
+        app.listen(event, move |event| {
+            received
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
+        });
+        events
+    }
+
+    /// Records each `begin` step in the same thread-local log as the HUD calls,
+    /// so one list shows the full order.
+    struct FakeStart {
+        service: Arc<DictationService>,
+        model_ready: bool,
+        mic: Result<(), &'static str>,
+        resolve_delay: std::time::Duration,
+        recording_when_resolved: Option<bool>,
+    }
+
+    impl FakeStart {
+        fn new(service: &Arc<DictationService>) -> Self {
+            Self {
+                service: Arc::clone(service),
+                model_ready: true,
+                mic: Ok(()),
+                resolve_delay: std::time::Duration::ZERO,
+                recording_when_resolved: None,
+            }
+        }
+    }
+
+    impl StartSeam<MockRuntime> for FakeStart {
+        fn model_ready(&mut self, _: &AppHandle<MockRuntime>, _: &DictationSettings) -> bool {
+            hud_test_log::record("model_ready");
+            self.model_ready
+        }
+
+        fn frontmost(&mut self) -> paste::FrontmostApp {
+            hud_test_log::record("frontmost");
+            let mut front = paste::FrontmostApp::default();
+            front.bundle_id = Some("com.example.editor".into());
+            front.name = Some("Editor".into());
+            front
+        }
+
+        fn start_capture(
+            &mut self,
+            _: &CaptureWorker,
+            _: Option<String>,
+        ) -> crate::error::AryaResult<()> {
+            hud_test_log::record("start_capture");
+            self.mic.map_err(Into::into)
+        }
+
+        fn resolve_target(&mut self, front: paste::FrontmostApp) -> TargetApp {
+            hud_test_log::record("resolve_target");
+            self.recording_when_resolved = Some(self.service.is_recording());
+            std::thread::sleep(self.resolve_delay);
+            let mut target = TargetApp::default();
+            target.bundle_id = front.bundle_id;
+            target.name = front.name;
+            target
+        }
+
+        fn start_feedback(
+            &mut self,
+            _: &Arc<DictationService>,
+            _: &AppHandle<MockRuntime>,
+            _: u64,
+            _: &DictationSettings,
+        ) {
+            hud_test_log::record("start_feedback");
+        }
+    }
+
+    #[test]
+    fn begin_starts_the_microphone_before_resolving_the_target() {
+        let _hud = hud_lock();
+        hud_test_log::take();
+        let app = mock_app();
+        let states = collect(&app, "dictation:state");
+        let targets = collect(&app, "dictation:target");
+        let service = new_service();
+        let mut start = FakeStart::new(&service);
+
+        assert!(service.begin_with(app.handle(), &mut start));
+
+        assert_eq!(
+            hud_test_log::take(),
+            [
+                "model_ready",
+                "frontmost",
+                "start_capture",
+                "resolve_target",
+                "show",
+                "start_feedback"
+            ]
+        );
+        assert_eq!(
+            start.recording_when_resolved,
+            Some(true),
+            "the hold must be stamped before the target lookup"
+        );
+        let states = states.lock().unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0]["state"], "recording");
+        let targets = targets.lock().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0]["bundleId"], "com.example.editor");
+        assert!(service.attempt_id.lock().unwrap().is_some());
+        assert_eq!(
+            service
+                .target_app
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|t| t.bundle_id.clone())
+                .as_deref(),
+            Some("com.example.editor")
+        );
+        assert!(!service.busy.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_slow_target_lookup_does_not_turn_a_hold_into_a_graze() {
+        let _hud = hud_lock();
+        let app = mock_app();
+        let service = new_service();
+        let mut start = FakeStart::new(&service);
+        start.resolve_delay = std::time::Duration::from_millis(300);
+        let key_down = Instant::now();
+
+        assert!(service.begin_with(app.handle(), &mut start));
+        hud_test_log::take();
+
+        // The key went up 250 ms after key-down — a real hold (> MIN_HOLD_MS) —
+        // and its release is handled only now, after the 300 ms lookup.
+        assert!(key_down.elapsed().as_millis() >= 300);
+        let started = service.recording_since.lock().unwrap().unwrap();
+        assert!(
+            !is_graze(started),
+            "a 250 ms hold was measured as {} ms",
+            started.elapsed().as_millis()
+        );
+    }
+
+    #[test]
+    fn a_failed_microphone_start_reports_and_leaves_no_attempt_or_target() {
+        let _hud = hud_lock();
+        hud_test_log::take();
+        let app = mock_app();
+        let states = collect(&app, "dictation:state");
+        let service = new_service();
+        *service.attempt_id.lock().unwrap() = Some("stale".into());
+        let mut start = FakeStart::new(&service);
+        start.mic = Err("Microphone unavailable");
+
+        assert!(!service.begin_with(app.handle(), &mut start));
+
+        assert_eq!(
+            hud_test_log::take(),
+            ["model_ready", "frontmost", "start_capture", "show"]
+        );
+        assert!(service.attempt_id.lock().unwrap().is_none());
+        assert!(service.target_app.lock().unwrap().is_none());
+        assert!(!service.is_recording());
+        assert!(!service.busy.load(Ordering::SeqCst));
+        let states = states.lock().unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0]["state"], "error");
+        assert_eq!(states[0]["message"], "Microphone unavailable");
+    }
+
+    #[test]
+    fn a_press_while_a_dictation_is_delivered_leaves_its_hud_alone() {
+        let app = mock_app();
+        let states = collect(&app, "dictation:state");
+        let service = new_service();
+        service.busy.store(true, Ordering::SeqCst);
+        let mut start = FakeStart::new(&service);
+        hud_test_log::take();
+
+        assert!(!service.begin_with(app.handle(), &mut start));
+
+        assert!(
+            hud_test_log::take().is_empty(),
+            "no show, no hide and no start step"
+        );
+        assert!(
+            states.lock().unwrap().is_empty(),
+            "no dictation:state event"
+        );
+        assert!(
+            service.busy.load(Ordering::SeqCst),
+            "the running pipeline keeps ownership"
+        );
+    }
+
+    #[test]
+    fn a_press_while_recording_is_a_no_op() {
+        let app = mock_app();
+        let states = collect(&app, "dictation:state");
+        let service = new_service();
+        *service.recording_since.lock().unwrap() = Some(Instant::now());
+        let mut start = FakeStart::new(&service);
+        hud_test_log::take();
+
+        assert!(!service.begin_with(app.handle(), &mut start));
+
+        assert!(hud_test_log::take().is_empty());
+        assert!(states.lock().unwrap().is_empty());
+        assert!(service.is_recording());
+    }
+
+    #[test]
+    fn a_tap_while_a_dictation_is_delivered_does_not_cancel_it() {
+        let app = mock_app();
+        let states = collect(&app, "dictation:state");
+        let service = new_service();
+        service.busy.store(true, Ordering::SeqCst);
+        hud_test_log::take();
+
+        service.abort_tap_capture(app.handle());
+
+        assert!(!service.delivery_cancel.load(Ordering::SeqCst));
+        assert!(states.lock().unwrap().is_empty());
+        assert!(hud_test_log::take().is_empty());
+        assert!(service.busy.load(Ordering::SeqCst));
+        assert!(admit_delivery(
+            service.delivery_cancel.load(Ordering::SeqCst),
+            CaptureOutcome::default()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_tap_while_recording_discards_the_capture_silently() {
+        let _hud = hud_lock();
+        let app = mock_app();
+        let states = collect(&app, "dictation:state");
+        let service = new_service();
+        *service.recording_since.lock().unwrap() = Some(Instant::now());
+        hud_test_log::take();
+
+        service.abort_tap_capture(app.handle());
+
+        assert!(!service.is_recording());
+        assert!(!service.busy.load(Ordering::SeqCst));
+        assert!(service.active_stream.lock().unwrap().is_none());
+        assert!(service.partial_handle.lock().unwrap().is_none());
+        assert_eq!(hud_test_log::take(), ["hide"]);
+        {
+            let states = states.lock().unwrap();
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0]["state"], "idle");
+            assert!(states[0]["message"].is_null());
+            assert!(states[0]["text"].is_null());
+        }
+        // busy was released: the next press starts a recording.
+        assert!(service.begin_with(app.handle(), &mut FakeStart::new(&service)));
+        hud_test_log::take();
+    }
+
+    #[test]
+    fn the_pill_cancel_discards_a_recording() {
+        let app = mock_app();
+        let states = collect(&app, "dictation:state");
+        let service = new_service();
+        *service.recording_since.lock().unwrap() = Some(Instant::now());
+        hud_test_log::take();
+
+        service.cancel(app.handle());
+
+        assert!(!service.is_recording());
+        assert!(!service.busy.load(Ordering::SeqCst));
+        assert_eq!(hud_test_log::take(), ["hide"]);
+        let states = states.lock().unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0]["state"], "idle");
+    }
+
+    #[test]
+    fn the_pill_cancel_stops_a_dictation_that_is_being_delivered() {
+        let app = mock_app();
+        let states = collect(&app, "dictation:state");
+        let service = new_service();
+        service.busy.store(true, Ordering::SeqCst);
+        hud_test_log::take();
+
+        service.cancel(app.handle());
+
+        // The same flag is handed to the final transcription
+        // (transcribe_cancellable) and checked by deliver() before pasting.
+        assert!(service.delivery_cancel.load(Ordering::SeqCst));
+        assert!(admit_delivery(
+            service.delivery_cancel.load(Ordering::SeqCst),
+            CaptureOutcome::default()
+        )
+        .is_err());
+        assert!(
+            states.lock().unwrap().is_empty(),
+            "the pipeline reports the cancel"
+        );
+        assert!(hud_test_log::take().is_empty());
+    }
+
+    fn idle_after(ms: u64) -> Completion {
+        Completion {
+            state: DictationState::Idle,
+            message: None,
+            hide_after_ms: Some(ms),
+        }
+    }
+
+    fn error_notice(message: &str) -> Completion {
+        Completion {
+            state: DictationState::Error,
+            message: Some(message.into()),
+            hide_after_ms: None,
+        }
+    }
+
+    #[test]
+    fn deliveries_that_landed_or_likely_landed_finish_without_an_error() {
+        for (status, verdict) in [
+            ("confirmed", "inserted"),
+            ("unconfirmed", "unverified"),
+            ("unconfirmed", "anchor_mismatch"),
+        ] {
+            assert_eq!(
+                completion_for(status, Some(verdict), true, false, false),
+                idle_after(900),
+                "{verdict}"
+            );
+        }
+        // In-app editor without an acknowledgement in time: unverified, no mechanism.
+        let report = paste::DeliveryReport {
+            verdict: paste::DeliveryVerdict::Unverified,
+            mechanism: None,
+        };
+        assert_eq!(
+            completion_for(
+                report.verdict.status(),
+                Some(report.verdict.as_str()),
+                true,
+                false,
+                false
+            ),
+            idle_after(900)
+        );
+    }
+
+    #[test]
+    fn real_delivery_problems_stay_up_as_errors() {
+        for verdict in ["failed", "blocked", "transcript_region_removed"] {
+            assert_eq!(
+                completion_for("failed", Some(verdict), true, false, false),
+                error_notice(delivery_verdict_hint(Some(verdict))),
+                "{verdict}"
+            );
+        }
+        let recovery = "Text saved to local recovery. History is temporarily unavailable and will retry. Check the target before pasting again.";
+        for (status, verdict) in [
+            ("confirmed", "inserted"),
+            ("unconfirmed", "unverified"),
+            ("failed", "failed"),
+        ] {
+            assert_eq!(
+                completion_for(status, Some(verdict), false, false, false),
+                error_notice(recovery),
+                "{verdict} reached only local recovery"
+            );
+        }
+        assert_eq!(
+            completion_for("confirmed", Some("inserted"), true, true, false),
+            error_notice("Recording reached its limit and stopped. Captured text was saved and inserted. Start a new dictation to continue.")
+        );
+        for (status, verdict) in [("unconfirmed", "unverified"), ("failed", "failed")] {
+            assert_eq!(
+                completion_for(status, Some(verdict), true, true, false),
+                error_notice(&format!(
+                    "Recording reached its limit and stopped. {}",
+                    delivery_verdict_hint(Some(verdict))
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn a_microphone_lost_mid_dictation_is_reported_with_the_delivery_outcome() {
+        assert_eq!(
+            completion_for("confirmed", Some("inserted"), true, false, true),
+            error_notice(
+                "The microphone stopped during recording. Captured text was saved and inserted."
+            )
+        );
+        for (status, verdict) in [("unconfirmed", "unverified"), ("failed", "failed")] {
+            let completion = completion_for(status, Some(verdict), true, false, true);
+            assert_eq!(
+                completion,
+                error_notice(&format!(
+                    "The microphone stopped during recording. {}",
+                    delivery_verdict_hint(Some(verdict))
+                ))
+            );
+            assert!(completion
+                .message
+                .unwrap()
+                .starts_with("The microphone stopped during recording."));
+        }
+    }
+
     #[test]
     fn failed_start_invalidates_old_notice_and_emits_no_prior_text() {
-        use tauri::test::{mock_builder, mock_context, noop_assets};
-        use tauri::Listener;
-        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
-        let _hud = tauri::WebviewWindowBuilder::new(&app, "hud", Default::default())
+        let _hud = hud_lock();
+        let app = mock_app();
+        let _hud_window = tauri::WebviewWindowBuilder::new(&app, "hud", Default::default())
             .build()
             .unwrap();
         // MockRuntime's visibility methods are no-ops and is_visible always
         // returns true. This test covers notice ownership and event payload;
         // native visibility requires a separate running-app check.
         let prior_epoch = HUD_EPOCH.load(Ordering::SeqCst);
-        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let received = events.clone();
-        app.listen("dictation:state", move |event| {
-            received
-                .lock()
-                .unwrap()
-                .push(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
-        });
+        let events = collect(&app, "dictation:state");
         report_start_failure(app.handle(), "Microphone unavailable".into());
         assert!(HUD_EPOCH.load(Ordering::SeqCst) > prior_epoch);
         let events = events.lock().unwrap();
@@ -1230,19 +1836,6 @@ mod tests {
         assert_eq!(events[0]["state"], "error");
         assert_eq!(events[0]["message"], "Microphone unavailable");
         assert!(events[0]["text"].is_null());
-    }
-
-    #[test]
-    fn only_saved_unconfirmed_delivery_notices_expire() {
-        assert_eq!(
-            saved_notice_timeout("unconfirmed", true, false),
-            Some(8_000)
-        );
-        assert_eq!(saved_notice_timeout("unconfirmed", false, false), None);
-        assert_eq!(saved_notice_timeout("unconfirmed", true, true), None);
-        for status in ["failed", "saved", "confirmed", "pending"] {
-            assert_eq!(saved_notice_timeout(status, true, false), None);
-        }
     }
 
     #[test]

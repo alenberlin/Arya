@@ -626,8 +626,12 @@ mod imp {
         };
         let service = service.inner().clone();
         match action {
-            TapAction::BeginPushToTalk => service.begin(app),
-            TapAction::AbortTap => service.abort_recording(app),
+            TapAction::BeginPushToTalk => {
+                service.begin(app);
+            }
+            // A tap only ever discards its own capture; the pill's ✕ is the
+            // way to cancel a dictation that is already being delivered.
+            TapAction::AbortTap => service.abort_tap_capture(app),
             TapAction::FinishPushToTalk => {
                 if let Some(pool) = app.try_state::<SqlitePool>() {
                     service.finish(app, pool.inner().clone());

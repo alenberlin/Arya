@@ -305,6 +305,19 @@ pub struct DeliveryReport {
     pub mechanism: Option<DeliveryMechanism>,
 }
 
+/// The application that was frontmost at key-down, as NSWorkspace reports it.
+/// Reading it needs no accessibility call; [`resolve_target`] turns it into a
+/// full [`TargetApp`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrontmostApp {
+    pub bundle_id: Option<String>,
+    pub name: Option<String>,
+    /// Process id, used to ask that application (not whatever is frontmost
+    /// later) for its focused element.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pid: Option<i32>,
+}
+
 /// Info about the app that will receive the paste.
 #[derive(Debug, Clone, Default, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -989,8 +1002,8 @@ fn write_value<T: DeliveryTarget, K: Clock>(
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    accessibility_trusted, frontmost_app, paste_text, prompt_accessibility, set_clipboard,
-    signature_trusted,
+    accessibility_trusted, frontmost_identity, paste_text, prompt_accessibility, resolve_target,
+    set_clipboard, signature_trusted,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -1004,10 +1017,15 @@ pub fn set_clipboard(_text: &str) -> Result<(), PasteError> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn frontmost_app() -> TargetApp {
+pub fn frontmost_identity() -> FrontmostApp {
+    FrontmostApp::default()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn resolve_target(front: FrontmostApp) -> TargetApp {
     TargetApp {
-        bundle_id: None,
-        name: None,
+        bundle_id: front.bundle_id,
+        name: front.name,
         surroundings: None,
     }
 }
@@ -1033,7 +1051,7 @@ mod macos {
     use objc2_foundation::{NSArray, NSData, NSString};
     use std::sync::{Arc, OnceLock};
 
-    use super::{DeliveryMechanism, DeliveryReport, PasteError, TargetApp};
+    use super::{DeliveryMechanism, DeliveryReport, FrontmostApp, PasteError, TargetApp};
 
     const KEY_V: u16 = 9; // kVK_ANSI_V
 
@@ -1289,11 +1307,30 @@ mod macos {
         }
     }
 
-    pub fn frontmost_app() -> TargetApp {
+    /// Who is frontmost, read from NSWorkspace only — no accessibility call,
+    /// so it is cheap enough to run before the microphone starts.
+    pub fn frontmost_identity() -> FrontmostApp {
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication();
+        FrontmostApp {
+            bundle_id: app
+                .as_ref()
+                .and_then(|a| a.bundleIdentifier())
+                .map(|s| s.to_string()),
+            name: app
+                .as_ref()
+                .and_then(|a| a.localizedName())
+                .map(|s| s.to_string()),
+            pid: app.as_ref().map(|a| a.processIdentifier()),
+        }
+    }
+
+    /// Completes a key-down identity into a paste target: the focused element
+    /// of that application and the text around its caret. These are
+    /// accessibility round trips into the target, bounded by
+    /// [`AX_MESSAGING_TIMEOUT`].
+    pub fn resolve_target(front: FrontmostApp) -> TargetApp {
         init_ax_messaging_timeout();
-        let workspace = NSWorkspace::sharedWorkspace();
-        let app = workspace.frontmostApplication();
-        let app_pid = app.as_ref().map(|a| a.processIdentifier());
+        let app_pid = front.pid;
         let (native, surroundings) = match focused_element(app_pid) {
             Some(element) => {
                 let raw = element.as_CFTypeRef();
@@ -1311,14 +1348,8 @@ mod macos {
             None => (None, None),
         };
         TargetApp {
-            bundle_id: app
-                .as_ref()
-                .and_then(|a| a.bundleIdentifier())
-                .map(|s| s.to_string()),
-            name: app
-                .as_ref()
-                .and_then(|a| a.localizedName())
-                .map(|s| s.to_string()),
+            bundle_id: front.bundle_id,
+            name: front.name,
             surroundings,
             app_pid,
             native,
@@ -1948,7 +1979,7 @@ mod tests {
                 .output();
             std::thread::sleep(std::time::Duration::from_millis(1800));
 
-            let target = super::macos::frontmost_app();
+            let target = super::macos::resolve_target(super::macos::frontmost_identity());
             eprintln!(
                 "probe: bundle_id={:?} name={:?}",
                 target.bundle_id, target.name

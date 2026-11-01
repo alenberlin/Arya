@@ -60,7 +60,7 @@ fn install(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
                 }
                 match (current.mode, state) {
                     (ActivationMode::PushToTalk, ShortcutState::Pressed) => {
-                        service.begin(&worker_app)
+                        service.begin(&worker_app);
                     }
                     (ActivationMode::PushToTalk, ShortcutState::Released) => {
                         service.finish(&worker_app, pool)

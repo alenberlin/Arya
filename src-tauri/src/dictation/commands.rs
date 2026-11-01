@@ -612,7 +612,8 @@ pub fn dictation_stop(
 }
 
 /// Cancels the current dictation (the pill's ✕): discards the capture without
-/// transcribing or pasting, and resets the right-Shift gesture state machine.
+/// transcribing, or stops a dictation that is being transcribed or delivered
+/// before it pastes, and resets the right-Shift gesture state machine.
 #[specta::specta]
 #[tauri::command]
 pub fn dictation_cancel(
@@ -620,7 +621,7 @@ pub fn dictation_cancel(
     service: State<'_, Arc<DictationService>>,
     tap_state: State<'_, Arc<std::sync::Mutex<super::keytap::TapState>>>,
 ) {
-    service.abort_recording(&app);
+    service.cancel(&app);
     if let Ok(mut s) = tap_state.lock() {
         s.reset();
     }
