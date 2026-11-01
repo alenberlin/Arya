@@ -431,7 +431,7 @@ impl DictationService {
             if let Ok(transcript) = engine.transcribe_preview(
                 &clip,
                 &options,
-                DecodePlan::preview(),
+                DecodePlan::dictation_preview(),
                 self.preview_cancel.clone(),
             ) {
                 let text = transcript.text.trim().to_string();
@@ -645,7 +645,7 @@ impl DictationService {
             .transcribe_cancellable(
                 clip,
                 &options,
-                DecodePlan::final_pass(),
+                DecodePlan::dictation_final(),
                 self.delivery_cancel.clone(),
             )
             .map_err(crate::error::AryaError::from_display)?;

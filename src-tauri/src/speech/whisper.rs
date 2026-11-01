@@ -62,14 +62,20 @@ pub enum DecodeStrategy {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecodePlan {
     pub strategy: DecodeStrategy,
+    /// Mask whisper's non-speech tokens ([BLANK_AUDIO], (music), ♪…). This
+    /// also masks symbols such as `:` `/` `+` `@` `=` and brackets, so only
+    /// dictation, which must never paste an annotation into the user's app,
+    /// opts in; note transcription keeps whisper's full vocabulary.
+    pub suppress_nst: bool,
 }
 
 impl DecodePlan {
     /// Live previews re-decode while the user speaks and compete with the
     /// final pass for the inference lock, so they take the cheapest search.
-    pub fn preview() -> Self {
+    pub fn dictation_preview() -> Self {
         Self {
             strategy: DecodeStrategy::Greedy { best_of: 1 },
+            suppress_nst: true,
         }
     }
 
@@ -80,6 +86,15 @@ impl DecodePlan {
                 beam_size: 5,
                 patience: -1.0,
             },
+            suppress_nst: false,
+        }
+    }
+
+    /// The final pass of a dictation, including its suspicious-output re-decode.
+    pub fn dictation_final() -> Self {
+        Self {
+            suppress_nst: true,
+            ..Self::final_pass()
         }
     }
 }
@@ -103,6 +118,7 @@ fn full_params<'a>(plan: DecodePlan, language: Option<&'a str>) -> FullParams<'a
     params.set_no_context(true);
     params.set_temperature(0.0);
     params.set_temperature_inc(0.0);
+    params.set_suppress_nst(plan.suppress_nst);
     if let Some(language) = language {
         params.set_language(Some(language));
     }
@@ -265,20 +281,30 @@ mod tests {
     #[test]
     fn previews_decode_greedily() {
         assert_eq!(
-            DecodePlan::preview().strategy,
+            DecodePlan::dictation_preview().strategy,
             DecodeStrategy::Greedy { best_of: 1 }
         );
     }
 
     #[test]
     fn final_passes_keep_beam_search() {
-        assert_eq!(
-            DecodePlan::final_pass().strategy,
-            DecodeStrategy::BeamSearch {
-                beam_size: 5,
-                patience: -1.0
-            }
-        );
+        let beam = DecodeStrategy::BeamSearch {
+            beam_size: 5,
+            patience: -1.0,
+        };
+        assert_eq!(DecodePlan::final_pass().strategy, beam);
+        assert_eq!(DecodePlan::dictation_final().strategy, beam);
+    }
+
+    #[test]
+    fn dictation_decodes_suppress_non_speech_tokens() {
+        assert!(DecodePlan::dictation_preview().suppress_nst);
+        assert!(DecodePlan::dictation_final().suppress_nst);
+    }
+
+    #[test]
+    fn note_transcription_keeps_non_speech_tokens() {
+        assert!(!DecodePlan::final_pass().suppress_nst);
     }
 
     /// Real-model check: previews must be strictly faster than finals, and a
@@ -299,7 +325,7 @@ mod tests {
         let cancel = || Arc::new(AtomicBool::new(false));
         let preview = || {
             engine
-                .transcribe_preview(&speech, &options, DecodePlan::preview(), cancel())
+                .transcribe_preview(&speech, &options, DecodePlan::dictation_preview(), cancel())
                 .unwrap()
         };
         let final_pass = |clip: &AudioClip| {
@@ -340,5 +366,61 @@ mod tests {
         let quiet_text = final_pass(&quiet).text;
         println!("-45 dBFS final: {quiet_text}");
         assert!(!quiet_text.is_empty());
+    }
+
+    /// Real-model check: with the energy gate bypassed, dictation decodes of
+    /// digital silence and -70 dBFS white noise must not produce whisper's
+    /// non-speech annotations ([BLANK_AUDIO], (music), ♪…). The note-path
+    /// output is printed for contrast only. Run with ARYA_WHISPER_MODEL set,
+    /// plus `-- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a downloaded model"]
+    fn dictation_decodes_of_silence_emit_no_annotations_on_a_real_model() {
+        let model = std::env::var("ARYA_WHISPER_MODEL").expect("ARYA_WHISPER_MODEL unset");
+        let engine = WhisperEngine::load(std::path::Path::new(&model)).unwrap();
+        let len = 3 * AudioClip::SAMPLE_RATE as usize;
+        // Uniform noise on [-a, a] has RMS a/√3; a fixed LCG keeps runs repeatable.
+        let amplitude = 10f32.powf(-70.0 / 20.0) * 3f32.sqrt();
+        let mut seed: u32 = 0x2545_f491;
+        let noise = (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed as f32 / u32::MAX as f32 * 2.0 - 1.0) * amplitude
+            })
+            .collect();
+        let clips = [
+            (
+                "digital silence",
+                AudioClip {
+                    samples: vec![0.0; len],
+                },
+            ),
+            ("-70 dBFS noise", AudioClip { samples: noise }),
+        ];
+        let options = TranscribeOptions::default();
+        let cancel = || Arc::new(AtomicBool::new(false));
+        for (name, clip) in &clips {
+            // The service rejects these before ASR; decode them anyway.
+            assert!(crate::audio::speech_gate::is_near_silent(clip));
+            let preview = engine
+                .transcribe_preview(clip, &options, DecodePlan::dictation_preview(), cancel())
+                .unwrap()
+                .text;
+            let dictation = engine
+                .transcribe_cancellable(clip, &options, DecodePlan::dictation_final(), cancel())
+                .unwrap()
+                .text;
+            let note = engine
+                .transcribe_cancellable(clip, &options, DecodePlan::final_pass(), cancel())
+                .unwrap()
+                .text;
+            println!("{name}: preview {preview:?} | dictation {dictation:?} | note {note:?}");
+            for text in [&preview, &dictation] {
+                assert!(
+                    !text.contains(['[', ']', '(', ')', '♪', '*']),
+                    "{name}: {text:?}"
+                );
+            }
+        }
     }
 }
