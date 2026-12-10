@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, State};
 
-use super::embed::{Embedder, OllamaEmbedder};
+use super::embed::{
+    embed, upgrade_stale_blocking, Embedder, Index, OllamaEmbedder, Purpose, EMBED_SCHEME,
+};
 use super::{blob_to_f32, chunk_text, cosine, f32_to_blob, SearchHit};
 
 /// Request-owned parsed chunk snapshot. No global data can survive deletion.
@@ -138,7 +140,7 @@ fn replace_index(
         if chunks.is_empty() {
             continue;
         }
-        let embeddings = embedder.embed(&chunks)?;
+        let embeddings = embed(embedder, &chunks, Purpose::Document)?;
         if embeddings.len() != chunks.len() {
             return Err(crate::error::AryaError::message(format!(
                 "embedding model returned {} rows for {} chunks",
@@ -157,7 +159,6 @@ fn replace_index(
         }
     }
 
-    let model = embedder.model().to_string();
     let total = tauri::async_runtime::block_on(async {
         let mut tx = pool
             .begin()
@@ -196,7 +197,7 @@ fn replace_index(
             .bind(&row.title)
             .bind(&row.content)
             .bind(&row.blob)
-            .bind(&model)
+            .bind(EMBED_SCHEME)
             .execute(&mut *tx)
             .await
             .map_err(crate::error::AryaError::from_display)?;
@@ -229,9 +230,25 @@ pub fn search_blocking(
     query: &str,
     limit: usize,
 ) -> crate::error::AryaResult<Vec<SearchHit>> {
-    let embedder = OllamaEmbedder::new(crate::provider::ollama_url());
-    let query_embedding = embedder
-        .embed(&[query.to_string()])?
+    search_with(
+        pool,
+        query,
+        limit,
+        &OllamaEmbedder::new(crate::provider::ollama_url()),
+    )
+}
+
+fn search_with(
+    pool: &SqlitePool,
+    query: &str,
+    limit: usize,
+    embedder: &dyn Embedder,
+) -> crate::error::AryaResult<Vec<SearchHit>> {
+    // Chunks from an older embedding scheme are invisible to search until
+    // re-embedded; doing it here keeps an existing index searchable after an
+    // update without waiting for a manual reindex.
+    upgrade_stale_blocking(pool, Index::Workspace, embedder)?;
+    let query_embedding = embed(embedder, &[query.to_string()], Purpose::Query)?
         .into_iter()
         .next()
         .ok_or("no embedding for query")?;
@@ -258,15 +275,17 @@ pub fn search_blocking(
     Ok(scored)
 }
 
-/// Load a request-owned snapshot of committed index rows.
+/// Load a request-owned snapshot of committed index rows embedded under the
+/// current scheme; vectors from any other scheme are not comparable.
 fn load_chunks(pool: &SqlitePool) -> crate::error::AryaResult<Vec<CachedChunk>> {
     let rows = tauri::async_runtime::block_on(async {
         sqlx::query_as::<_, (String, String, String, String, Vec<u8>)>(
             "SELECT source_kind, source_id, title, content, embedding FROM rag_chunks c WHERE
-                (source_kind IN ('note','transcript') AND EXISTS(SELECT 1 FROM notes n WHERE n.id=c.source_id)) OR
+                c.model = ?1 AND ((source_kind IN ('note','transcript') AND EXISTS(SELECT 1 FROM notes n WHERE n.id=c.source_id)) OR
                 (source_kind='dictation' AND EXISTS(SELECT 1 FROM dictation_history d WHERE d.id=c.source_id)) OR
-                (source_kind='session' AND EXISTS(SELECT 1 FROM agent_sessions s WHERE s.id=c.source_id))",
+                (source_kind='session' AND EXISTS(SELECT 1 FROM agent_sessions s WHERE s.id=c.source_id)))",
         )
+        .bind(EMBED_SCHEME)
         .fetch_all(pool)
         .await
         .map_err(crate::error::AryaError::from_display)
@@ -407,6 +426,7 @@ async fn collect_documents_on(
 mod tests {
     use super::*;
     use crate::db::test_pool;
+    use crate::rag::embed::tests::RecordingEmbedder;
 
     #[test]
     fn review_orphan_chunks_are_not_searchable() {
@@ -472,15 +492,98 @@ mod tests {
         assert_eq!(count, 0);
     }
 
+    async fn chunk_models(pool: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT model FROM rag_chunks ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn reindex_embeds_passages_as_documents_under_the_current_scheme() {
+        let pool = tauri::async_runtime::block_on(test_pool());
+        tauri::async_runtime::block_on(async {
+            let note = crate::notes::insert_note(&pool, "Almonds").await.unwrap();
+            sqlx::query("UPDATE notes SET body_md = 'soak them overnight' WHERE id = ?1")
+                .bind(&note.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        });
+        let docs = tauri::async_runtime::block_on(collect_documents(&pool)).unwrap();
+        let embedder = RecordingEmbedder::default();
+        let total = replace_index(&pool, &docs, &embedder).unwrap();
+        assert!(total > 0);
+
+        let seen = embedder.0.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter().all(|t| t.starts_with("search_document: ")),
+            "every passage must carry the document prefix: {seen:?}"
+        );
+        let models = tauri::async_runtime::block_on(chunk_models(&pool));
+        assert!(models.iter().all(|m| m == EMBED_SCHEME), "{models:?}");
+    }
+
+    /// Seeds one note with a chunk embedded under the old, unprefixed scheme.
+    async fn seed_stale_chunk(pool: &SqlitePool) -> String {
+        let note = crate::notes::insert_note(pool, "Almonds").await.unwrap();
+        sqlx::query(
+            "INSERT INTO rag_chunks
+                 (id, source_kind, source_id, title, content, embedding, model, updated_at)
+             VALUES ('old', 'note', ?1, 'Almonds', 'soak them overnight', ?2,
+                     'nomic-embed-text', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        )
+        .bind(&note.id)
+        .bind(f32_to_blob(&[9.0, 9.0]))
+        .execute(pool)
+        .await
+        .unwrap();
+        note.id
+    }
+
+    #[test]
+    fn search_prefixes_the_query_and_upgrades_old_scheme_chunks_first() {
+        let pool = tauri::async_runtime::block_on(test_pool());
+        let note_id = tauri::async_runtime::block_on(seed_stale_chunk(&pool));
+
+        let embedder = RecordingEmbedder::default();
+        let hits = search_with(&pool, "how long to soak?", 5, &embedder).unwrap();
+
+        assert_eq!(
+            *embedder.0.lock().unwrap(),
+            [
+                "search_document: soak them overnight",
+                "search_query: how long to soak?"
+            ]
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_id, note_id);
+        let (model, blob): (String, Vec<u8>) = tauri::async_runtime::block_on(
+            sqlx::query_as("SELECT model, embedding FROM rag_chunks WHERE id = 'old'")
+                .fetch_one(&pool),
+        )
+        .unwrap();
+        assert_eq!(model, EMBED_SCHEME);
+        let expected_len = "search_document: soak them overnight".len() as f32;
+        assert_eq!(blob_to_f32(&blob), vec![expected_len, 1.0]);
+    }
+
+    #[test]
+    fn old_scheme_chunks_are_never_loaded_for_comparison() {
+        let pool = tauri::async_runtime::block_on(test_pool());
+        tauri::async_runtime::block_on(seed_stale_chunk(&pool));
+        assert!(
+            load_chunks(&pool).unwrap().is_empty(),
+            "an unprefixed vector must not be scored against a prefixed query"
+        );
+    }
+
     struct FailingEmbedder;
 
     impl Embedder for FailingEmbedder {
         fn embed(&self, _texts: &[String]) -> crate::error::AryaResult<Vec<Vec<f32>>> {
             Err("embedding backend failed".into())
-        }
-
-        fn model(&self) -> &str {
-            "test-failing"
         }
     }
 
@@ -498,9 +601,6 @@ mod tests {
                     .unwrap();
             });
             Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
-        }
-        fn model(&self) -> &str {
-            "test"
         }
     }
 
