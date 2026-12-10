@@ -469,6 +469,14 @@ mod runner {
         )
     }
 
+    /// The best cross-encoder score among `hits`, for calibrating the gate.
+    fn best_score(hits: &[crate::kb::retrieve::KbHit]) -> String {
+        hits.iter()
+            .filter_map(|h| h.rerank_score)
+            .reduce(f32::max)
+            .map_or("—".into(), |s| format!("{s:.2}"))
+    }
+
     /// Nearest-rank percentile; 0 for no samples.
     fn percentile(samples: &mut [f64], p: f64) -> f64 {
         if samples.is_empty() {
@@ -516,6 +524,9 @@ mod runner {
     #[derive(Default)]
     struct Tally {
         lookup_runs: Vec<Vec<bool>>,
+        /// Whether the evidence gate abstained, per lookup / unanswerable case.
+        gate_lookup: Vec<bool>,
+        gate_unanswerable: Vec<bool>,
         lookup_answered: usize,
         lookup_false_abstain: usize,
         lookup_validator_abstain: usize,
@@ -762,6 +773,19 @@ mod runner {
         .expect("warm-up retrieval");
         for case in &cases {
             let mut row = format!("| {} | {:?} |", case.id, case.kind);
+            if case.kind == CaseKind::Unanswerable {
+                let hits = tauri::async_runtime::block_on(retrieve::search(
+                    &pool,
+                    &collection_id,
+                    &case.question,
+                    RETRIEVAL_DEPTH,
+                    reranker.clone(),
+                ))
+                .expect("retrieval");
+                let gated = crate::kb::rerank::lacks_evidence(&hits);
+                tally.gate_unanswerable.push(gated);
+                let _ = write!(row, " best {} gated={gated} |", best_score(&hits));
+            }
             if case.kind == CaseKind::Lookup {
                 let started = std::time::Instant::now();
                 let hits = tauri::async_runtime::block_on(retrieve::search(
@@ -785,9 +809,15 @@ mod runner {
                     .iter()
                     .position(|&r| r)
                     .map_or("miss".into(), |p| (p + 1).to_string());
-                let _ = write!(row, " rank {rank} |");
+                let gated = crate::kb::rerank::lacks_evidence(&hits);
+                tally.gate_lookup.push(gated);
+                let _ = write!(
+                    row,
+                    " rank {rank} best {} gated={gated} |",
+                    best_score(&hits)
+                );
                 tally.lookup_runs.push(run);
-            } else {
+            } else if case.kind != CaseKind::Unanswerable {
                 row.push_str(" — |");
             }
             if !retrieval_only {
@@ -840,9 +870,17 @@ mod runner {
         let _ = writeln!(report, "- nDCG@10: {:.3}", mean_ndcg_at(runs, 10));
         let _ = writeln!(
             report,
-            "- Search latency (embed + hybrid + rerank): p50 {:.0} ms, p95 {:.0} ms\n",
+            "- Search latency (embed + hybrid + rerank): p50 {:.0} ms, p95 {:.0} ms",
             percentile(&mut search_ms, 0.50),
             percentile(&mut search_ms, 0.95)
+        );
+        let count = |v: &[bool]| v.iter().filter(|&&g| g).count();
+        let _ = writeln!(
+            report,
+            "- Evidence gate (best rerank score < {}): abstains on {} unanswerable, {} answerable (false)\n",
+            crate::kb::rerank::NO_EVIDENCE_BELOW,
+            pct(count(&tally.gate_unanswerable), tally.gate_unanswerable.len()),
+            pct(count(&tally.gate_lookup), tally.gate_lookup.len()),
         );
         if !retrieval_only {
             let t = &tally;

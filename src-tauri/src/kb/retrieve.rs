@@ -53,6 +53,10 @@ pub struct KbHit {
     pub heading_path: String,
     /// Last page the text spans, when it continues past `page`.
     pub page_end: Option<i64>,
+    /// Cross-encoder relevance (a logit: above 0 leans relevant) when the
+    /// reranker scored this hit; `None` when it was not ready or the hit lay
+    /// beyond the reranked depth.
+    pub rerank_score: Option<f32>,
 }
 
 /// A chunk loaded into memory for scoring.
@@ -268,6 +272,7 @@ fn rank(
                 passage_id: r.passage_id.clone(),
                 heading_path: r.heading_path.clone(),
                 page_end: None,
+                rerank_score: None,
             }
         })
         .collect()
@@ -891,6 +896,7 @@ mod tests {
             passage_id: passage.map(str::to_string),
             heading_path: String::new(),
             page_end: None,
+            rerank_score: None,
         };
         let hits = vec![
             child("k1", Some("p2"), "rabdi steps"),

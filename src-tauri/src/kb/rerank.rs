@@ -70,9 +70,35 @@ pub(crate) fn apply(hits: Vec<KbHit>, query: &str, reranker: &dyn Rerank) -> Vec
     let mut order: Vec<usize> = (0..depth).collect();
     order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
     let mut slots: Vec<Option<KbHit>> = hits.into_iter().map(Some).collect();
-    let mut out: Vec<KbHit> = order.iter().filter_map(|&i| slots[i].take()).collect();
+    let mut out: Vec<KbHit> = order
+        .iter()
+        .filter_map(|&i| {
+            slots[i].take().map(|mut hit| {
+                hit.rerank_score = Some(scores[i]);
+                hit
+            })
+        })
+        .collect();
     out.extend(slots.into_iter().flatten());
     out
+}
+
+/// Best cross-encoder score below which a collection is taken to hold no
+/// answer to the question (a logit). On the Health golden set every
+/// unanswerable question scored at most -3.37 and every answerable one at
+/// least -1.50. The cut sits nearer the unanswerable side on purpose: a false
+/// "not found" cannot be recovered, while an unanswerable question that slips
+/// through still meets the model's grounding rules and citation validation.
+pub(crate) const NO_EVIDENCE_BELOW: f32 = -3.0;
+
+/// Whether reranked `hits` show no passage that answers the question, so the
+/// chat should say so instead of asking the model. Never true without
+/// reranker scores: fused scores carry no calibrated meaning.
+pub(crate) fn lacks_evidence(hits: &[KbHit]) -> bool {
+    hits.iter()
+        .filter_map(|h| h.rerank_score)
+        .reduce(f32::max)
+        .is_some_and(|best| best < NO_EVIDENCE_BELOW)
 }
 
 /// Fetches the model files into a directory.
@@ -262,6 +288,7 @@ pub(crate) mod tests {
             passage_id: None,
             heading_path: heading.into(),
             page_end: None,
+            rerank_score: None,
         }
     }
 
@@ -323,6 +350,45 @@ pub(crate) mod tests {
             ("text d", 0.5),
         ]);
         assert_eq!(ids(&apply(hits, "q", &rr)), ["b", "c", "d", "a"]);
+    }
+
+    #[test]
+    fn reranked_hits_carry_their_score_and_deeper_or_unreranked_hits_none() {
+        let mut hits: Vec<KbHit> = (0..RERANK_DEPTH + 1)
+            .map(|i| hit(&format!("h{i:02}"), ""))
+            .collect();
+        let rr = table(&[("text h00", 3.5)]);
+        hits = apply(hits, "q", &rr);
+        assert_eq!(hits[0].rerank_score, Some(3.5));
+        assert_eq!(hits[1].rerank_score, Some(0.0));
+        assert_eq!(hits[RERANK_DEPTH].rerank_score, None);
+        let off = TableRerank {
+            absent: true,
+            ..Default::default()
+        };
+        let plain = apply(vec![hit("a", ""), hit("b", "")], "q", &off);
+        assert!(plain.iter().all(|h| h.rerank_score.is_none()));
+    }
+
+    #[test]
+    fn evidence_is_lacking_only_when_the_best_reranked_hit_scores_below_the_cut() {
+        let with = |scores: &[Option<f32>]| -> Vec<KbHit> {
+            scores
+                .iter()
+                .map(|&s| KbHit {
+                    rerank_score: s,
+                    ..hit("x", "")
+                })
+                .collect()
+        };
+        let low = NO_EVIDENCE_BELOW - 1.0;
+        assert!(lacks_evidence(&with(&[Some(low), Some(low), None])));
+        assert!(!lacks_evidence(&with(&[
+            Some(low),
+            Some(NO_EVIDENCE_BELOW)
+        ])));
+        assert!(!lacks_evidence(&with(&[None, None])));
+        assert!(!lacks_evidence(&[]));
     }
 
     #[test]

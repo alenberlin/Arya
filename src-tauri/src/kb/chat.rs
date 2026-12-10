@@ -318,6 +318,13 @@ fn answer_with_context(
         .map(|trace| (trace.answer, trace.citations))
 }
 
+/// Whether to answer "not found" without asking the model: nothing was
+/// retrieved, or the reranker judged even the best passage irrelevant (a model
+/// handed only off-topic passages tends to answer from its own knowledge).
+fn no_evidence(hits: &[KbHit]) -> bool {
+    hits.is_empty() || super::rerank::lacks_evidence(hits)
+}
+
 /// Everything one answer was built from, so evaluation can judge the answer
 /// against exactly the passages the model saw.
 // Only the evaluation harness (test builds) reads `hits` and `model_reply`.
@@ -364,7 +371,7 @@ pub(crate) fn answer_traced(
         reranker,
     ))?;
     let hits = tauri::async_runtime::block_on(super::retrieve::expand_to_passages(pool, hits))?;
-    if hits.is_empty() {
+    if no_evidence(&hits) {
         return Ok(AnswerTrace {
             answer: NOT_FOUND.to_string(),
             citations: Vec::new(),
@@ -683,7 +690,32 @@ mod tests {
             passage_id: None,
             heading_path: String::new(),
             page_end: None,
+            rerank_score: None,
         }
+    }
+
+    fn scored(id: &str, rerank_score: Option<f32>) -> KbHit {
+        KbHit {
+            rerank_score,
+            ..hit(id, "book.pdf", Some(1), "text")
+        }
+    }
+
+    #[test]
+    fn the_model_is_not_asked_when_no_passage_is_relevant() {
+        assert!(no_evidence(&[]));
+        let below = super::super::rerank::NO_EVIDENCE_BELOW - 0.5;
+        assert!(no_evidence(&[
+            scored("a", Some(below)),
+            scored("b", Some(below - 3.0))
+        ]));
+        // One relevant passage is enough, wherever it sits.
+        assert!(!no_evidence(&[
+            scored("a", Some(below)),
+            scored("b", Some(2.0))
+        ]));
+        // Without reranker scores (model not ready yet) the gate stays open.
+        assert!(!no_evidence(&[scored("a", None)]));
     }
 
     fn three_sources() -> Vec<Citation> {

@@ -651,6 +651,12 @@ export type KbHit = {
 	headingPath: string,
 	/**  Last page the text spans, when it continues past `page`. */
 	pageEnd: number | null,
+	/**
+	 *  Cross-encoder relevance (a logit: above 0 leans relevant) when the
+	 *  reranker scored this hit; `None` when it was not ready or the hit lay
+	 *  beyond the reranked depth.
+	 */
+	rerankScore: number | null,
 };
 
 /**  A persisted message with its parsed citations. */
