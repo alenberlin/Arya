@@ -328,8 +328,10 @@ function CollectionDetail({
           <KbChat
             key={collection.id}
             collectionId={collection.id}
+            chatModel={collection.chatModel}
             embedderAvailable={embedderAvailable}
             hasReadyDocs={collection.readyCount > 0}
+            onAnswered={onChanged}
           />
         </div>
       </div>

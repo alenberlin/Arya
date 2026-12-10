@@ -76,6 +76,36 @@ describe("knowledge session isolation", () => {
     expect(picker).toHaveValue("ollama:local-a");
     expect(screen.queryByRole("option", { name: "openai:gpt-model" })).not.toBeInTheDocument();
   });
+  it("preselects the collection's remembered model when it is still installed", async () => {
+    mocks.get.mockResolvedValue([]);
+    mocks.models.mockResolvedValue(["ollama:local-a", "ollama:local-b"]);
+    render(<KbChat collectionId="collection" chatModel="local-b" embedderAvailable hasReadyDocs />);
+    const picker = await screen.findByLabelText("Model");
+    await waitFor(() => expect(picker).toHaveValue("ollama:local-b"));
+  });
+  it("falls back to an installed model when the remembered one is gone", async () => {
+    mocks.get.mockResolvedValue([]);
+    mocks.models.mockResolvedValue(["ollama:local-a", "ollama:local-b"]);
+    render(<KbChat collectionId="collection" chatModel="removed" embedderAvailable hasReadyDocs />);
+    const picker = await screen.findByLabelText("Model");
+    await waitFor(() => expect(picker).toHaveValue("ollama:local-a"));
+  });
+  it("tells the panel after an answer so the remembered model is refreshed", async () => {
+    mocks.get.mockResolvedValue([]);
+    mocks.ask.mockResolvedValue({
+      userMessage: { ...message("u", "Q"), role: "user" },
+      assistantMessage: message("r", "Answer"),
+    });
+    const onAnswered = vi.fn();
+    render(
+      <KbChat collectionId="collection" embedderAvailable hasReadyDocs onAnswered={onAnswered} />,
+    );
+    await waitFor(() => expect(screen.getByLabelText("Chat session")).toHaveValue("a"));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Q" } });
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    expect(await screen.findByText("Answer")).toBeInTheDocument();
+    expect(onAnswered).toHaveBeenCalledTimes(1);
+  });
   it("ignores a late A load after selecting B", async () => {
     const late = deferred<KbMessage[]>();
     mocks.get.mockImplementation((id: string) =>

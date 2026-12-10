@@ -388,6 +388,8 @@ export type Collection = {
 	updatedAt: string,
 	documentCount: number,
 	readyCount: number,
+	/**  The chat model last used successfully here (without provider prefix). */
+	chatModel: string | null,
 };
 
 export type DictationSettings = DictationSettings_Serialize | DictationSettings_Deserialize;

@@ -38,4 +38,6 @@ pub struct Collection {
     pub updated_at: String,
     pub document_count: i64,
     pub ready_count: i64,
+    /// The chat model last used successfully here (without provider prefix).
+    pub chat_model: Option<String>,
 }

@@ -205,8 +205,10 @@ pub async fn kb_ask(
 
     // Retrieve + answer off the async runtime; only persist once it succeeds so
     // a failed answer never leaves a dangling question in the history.
+    let used_model = model.clone();
     let (answer, citations) = {
         let pool = pool.inner().clone();
+        let collection_id = collection_id.clone();
         let query = query.clone();
         tauri::async_runtime::spawn_blocking(move || {
             answer_with_context(&pool, &collection_id, &query, &history, model)
@@ -215,25 +217,57 @@ pub async fn kb_ask(
         .map_err(crate::error::AryaError::from_display)??
     };
 
-    let user_id = uuid::Uuid::new_v4().to_string();
-    let assistant_id = uuid::Uuid::new_v4().to_string();
-    let citations_json = serde_json::to_string(&citations)?;
-    let mut tx = pool.begin().await?;
-    for (id, role, content, refs) in [
-        (&user_id, "user", &query, "[]"),
-        (&assistant_id, "assistant", &answer, citations_json.as_str()),
-    ] {
-        sqlx::query("INSERT INTO kb_session_messages (id, session_id, role, content, citations_json) VALUES (?1, ?2, ?3, ?4, ?5)")
-            .bind(id).bind(&session_id).bind(role).bind(content).bind(refs).execute(&mut *tx).await?;
-    }
-    sqlx::query("UPDATE kb_sessions SET title = CASE WHEN title = 'New chat' THEN ?2 ELSE title END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1")
-        .bind(&session_id).bind(clip(&query, 48)).execute(&mut *tx).await?;
-    tx.commit().await?;
+    let (user_id, assistant_id) = record_exchange(
+        &pool,
+        &session_id,
+        &collection_id,
+        &query,
+        &answer,
+        &citations,
+        used_model.as_deref(),
+    )
+    .await?;
 
     Ok(KbAnswer {
         user_message: fetch_message(&pool, &user_id).await?,
         assistant_message: fetch_message(&pool, &assistant_id).await?,
     })
+}
+
+/// Persists one question and its answer atomically, titles a new session, and
+/// remembers `model` as the collection's chat model so the choice survives a
+/// restart. Returns the user and assistant message ids.
+async fn record_exchange(
+    pool: &SqlitePool,
+    session_id: &str,
+    collection_id: &str,
+    query: &str,
+    answer: &str,
+    citations: &[Citation],
+    model: Option<&str>,
+) -> crate::error::AryaResult<(String, String)> {
+    let user_id = uuid::Uuid::new_v4().to_string();
+    let assistant_id = uuid::Uuid::new_v4().to_string();
+    let citations_json = serde_json::to_string(citations)?;
+    let mut tx = pool.begin().await?;
+    for (id, role, content, refs) in [
+        (&user_id, "user", query, "[]"),
+        (&assistant_id, "assistant", answer, citations_json.as_str()),
+    ] {
+        sqlx::query("INSERT INTO kb_session_messages (id, session_id, role, content, citations_json) VALUES (?1, ?2, ?3, ?4, ?5)")
+            .bind(id).bind(session_id).bind(role).bind(content).bind(refs).execute(&mut *tx).await?;
+    }
+    sqlx::query("UPDATE kb_sessions SET title = CASE WHEN title = 'New chat' THEN ?2 ELSE title END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1")
+        .bind(session_id).bind(clip(query, 48)).execute(&mut *tx).await?;
+    if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
+        sqlx::query("UPDATE kb_collections SET chat_model = ?2 WHERE id = ?1")
+            .bind(collection_id)
+            .bind(model)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok((user_id, assistant_id))
 }
 
 /// Retrieve the top passages and have the local model answer from them. Returns
@@ -296,6 +330,7 @@ pub(crate) fn answer_traced(
     model: Option<String>,
 ) -> crate::error::AryaResult<AnswerTrace> {
     let model = model.unwrap_or_else(|| crate::translate::DEFAULT_LOCAL_MODEL.to_string());
+    let num_ctx = model_context_window(&model);
     let retrieval_query = retrieval_query(history, query, |prompt| {
         crate::provider::chat_ex(
             &format!("ollama:{model}"),
@@ -304,7 +339,7 @@ pub(crate) fn answer_traced(
             prompt,
             0.0,
             Duration::from_secs(30),
-            Some(4096),
+            Some(num_ctx),
             None,
         )
         .ok()
@@ -323,6 +358,7 @@ pub(crate) fn answer_traced(
             model_reply: None,
         });
     }
+    let hits = fit_hits(hits, num_ctx);
     let (context, citations) = build_context(&hits);
     let prior = serde_json::to_string(history)?;
     let user = format!(
@@ -339,7 +375,7 @@ pub(crate) fn answer_traced(
         &user,
         0.2,
         Duration::from_secs(180),
-        Some(16384),
+        Some(num_ctx),
         None,
     )?;
     let (validated, citations) = validate_answer(answer.clone(), citations)?;
@@ -408,6 +444,55 @@ fn parse_rewrite(reply: &str) -> Option<String> {
         .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '“' | '”'))
         .trim();
     (!line.is_empty() && line.chars().count() <= REWRITE_MAX_CHARS).then(|| line.to_string())
+}
+
+/// Context the Knowledge answer asks for when the model allows it: room for
+/// the passages, the conversation and a full answer. One value per model for
+/// every Knowledge call, because Ollama reloads a model when `num_ctx` changes.
+const KB_NUM_CTX: u32 = 16384;
+
+/// Tokens kept free for the answer itself.
+const ANSWER_RESERVE_TOKENS: usize = 3072;
+/// Tokens for the system prompt, instructions and the bounded conversation
+/// (at most 8 messages of 1000 chars).
+const PROMPT_RESERVE_TOKENS: usize = 3072;
+/// Conservative characters-per-token for budgeting (English prose is ~4).
+const CHARS_PER_TOKEN: usize = 3;
+
+/// The window to request: the model's own maximum, capped at [`KB_NUM_CTX`]
+/// (asking for more than needed only costs memory). Unknown → the KB budget.
+fn context_window(model_max: Option<u32>) -> u32 {
+    model_max.map_or(KB_NUM_CTX, |max| max.min(KB_NUM_CTX))
+}
+
+/// Keeps the best-ranked passages that fit `num_ctx` alongside the prompt and
+/// the answer, so a small-window model never has its prompt silently cut by
+/// Ollama. The single best passage is always kept.
+fn fit_hits(mut hits: Vec<KbHit>, num_ctx: u32) -> Vec<KbHit> {
+    let budget = (num_ctx as usize).saturating_sub(ANSWER_RESERVE_TOKENS + PROMPT_RESERVE_TOKENS);
+    let mut used = 0;
+    let keep = hits
+        .iter()
+        .take_while(|hit| {
+            // The label line ("[D3] (file, p.12)") costs a few tokens too.
+            let chars =
+                hit.content.trim().chars().count().min(PASSAGE_CHARS) + hit.filename.len() + 16;
+            used += chars.div_ceil(CHARS_PER_TOKEN);
+            used <= budget
+        })
+        .count()
+        .max(1);
+    hits.truncate(keep);
+    hits
+}
+
+/// The window for `model` (one Ollama lookup per answer; it is local and cheap).
+fn model_context_window(model: &str) -> u32 {
+    context_window(crate::http::ollama_context_length(
+        &crate::http::blocking_client(),
+        &crate::provider::ollama_url(),
+        model,
+    ))
 }
 
 /// The answer when the passages do not support one.
@@ -753,6 +838,66 @@ mod tests {
             Some("dinner recipes")
         );
         assert_eq!(parse_rewrite("   "), None);
+    }
+
+    #[test]
+    fn the_context_window_is_the_model_s_own_capped_at_the_kb_budget() {
+        assert_eq!(context_window(None), KB_NUM_CTX);
+        assert_eq!(context_window(Some(8192)), 8192);
+        assert_eq!(context_window(Some(262_144)), KB_NUM_CTX);
+    }
+
+    #[test]
+    fn passages_that_would_overflow_the_window_are_dropped_from_the_bottom() {
+        let long = "word ".repeat(400); // 2000 chars, about 570 tokens
+        let hits: Vec<KbHit> = (1..=10)
+            .map(|i| hit(&i.to_string(), "b.pdf", None, &long))
+            .collect();
+        assert_eq!(fit_hits(hits.clone(), KB_NUM_CTX).len(), 10);
+        let small = fit_hits(hits.clone(), 6144);
+        assert!(small.len() < 10 && !small.is_empty(), "{}", small.len());
+        assert_eq!(small[0].chunk_id, "1", "the best passages are kept");
+        // Even a tiny window keeps the single best passage.
+        assert_eq!(fit_hits(hits, 1024).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_remembers_its_model_on_the_collection() {
+        let pool = test_pool().await;
+        sqlx::query("INSERT INTO kb_collections (id, name) VALUES ('c', 'C')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO kb_sessions (id, collection_id, title) VALUES ('s', 'c', 'New chat')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let chat_model = || async {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT chat_model FROM kb_collections WHERE id = 'c'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(chat_model().await, None);
+        record_exchange(&pool, "s", "c", "Q1", "A [D1]", &[], Some("bonsai-27b"))
+            .await
+            .unwrap();
+        assert_eq!(chat_model().await.as_deref(), Some("bonsai-27b"));
+        // An answer that named no model leaves the remembered choice alone.
+        record_exchange(&pool, "s", "c", "Q2", "A", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(chat_model().await.as_deref(), Some("bonsai-27b"));
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM kb_session_messages WHERE session_id = 's'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 4);
     }
 
     #[test]

@@ -109,3 +109,52 @@ pub fn ollama_chat_ex(
         Some(content.to_string())
     }
 }
+
+/// The model's maximum context length as Ollama reports it (`/api/show`), or
+/// `None` when Ollama is unreachable or the model does not say.
+pub fn ollama_context_length(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    model: &str,
+) -> Option<u32> {
+    let show: serde_json::Value = client
+        .post(format!("{base_url}/api/show"))
+        .timeout(Duration::from_secs(5))
+        .json(&serde_json::json!({ "model": model }))
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .ok()?;
+    context_length_from_show(&show)
+}
+
+/// Reads `model_info["<architecture>.context_length"]` from a `/api/show` reply.
+fn context_length_from_show(show: &serde_json::Value) -> Option<u32> {
+    let info = show.get("model_info")?;
+    let arch = info.get("general.architecture")?.as_str()?;
+    let length = info.get(format!("{arch}.context_length"))?.as_u64()?;
+    u32::try_from(length).ok()
+}
+
+#[cfg(test)]
+mod context_length_tests {
+    use super::*;
+
+    #[test]
+    fn the_architecture_s_context_length_is_read_from_show() {
+        let show = serde_json::json!({
+            "parameters": "num_ctx 8192",
+            "model_info": {
+                "general.architecture": "qwen35",
+                "qwen35.context_length": 262144,
+                "qwen35.embedding_length": 5120
+            }
+        });
+        assert_eq!(context_length_from_show(&show), Some(262_144));
+        let no_arch = serde_json::json!({ "model_info": { "qwen35.context_length": 4096 } });
+        assert_eq!(context_length_from_show(&no_arch), None);
+        assert_eq!(context_length_from_show(&serde_json::json!({})), None);
+    }
+}

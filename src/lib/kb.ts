@@ -16,6 +16,8 @@ export interface KbCollection {
   updatedAt: string;
   documentCount: number;
   readyCount: number;
+  /** The chat model this collection last answered with (unprefixed), if any. */
+  chatModel: string | null;
 }
 
 export interface KbStatus {

@@ -17,7 +17,7 @@ use crate::rag::embed::OllamaEmbedder;
 /// Selects a [`Collection`] with its derived document counts. The counts are
 /// subqueries rather than a GROUP BY join so a collection with zero documents
 /// still returns a row.
-const COLLECTION_SELECT: &str = "SELECT c.id, c.name, c.description, c.created_at, c.updated_at, \
+const COLLECTION_SELECT: &str = "SELECT c.id, c.name, c.description, c.created_at, c.updated_at, c.chat_model, \
      (SELECT COUNT(*) FROM kb_documents d WHERE d.collection_id = c.id) AS document_count, \
      (SELECT COUNT(*) FROM kb_documents d WHERE d.collection_id = c.id AND d.status = 'ready') AS ready_count \
      FROM kb_collections c";

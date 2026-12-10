@@ -18,12 +18,18 @@ import { PlusIcon, SendIcon, TrashIcon } from "../ui/icons";
  */
 export function KbChat({
   collectionId,
+  chatModel = null,
   embedderAvailable,
   hasReadyDocs,
+  onAnswered,
 }: {
   collectionId: string;
+  /** The model this collection last answered with (unprefixed), if any. */
+  chatModel?: string | null;
   embedderAvailable: boolean | null;
   hasReadyDocs: boolean;
+  /** Called after an answer is saved (the collection's remembered model may have changed). */
+  onAnswered?: () => void;
 }) {
   const [sessions, setSessions] = useState<KbSession[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -45,9 +51,12 @@ export function KbChat({
   // Mirror the AgentPanel's model list so KB chat picks an Ollama model that
   // actually exists on this Mac, instead of the Rust default fallback
   // (SuperGemma4-26b) which is rarely installed. The user can pick a different
-  // model from the dropdown; we keep the choice sticky per-session.
+  // model from the dropdown; the backend remembers the last model that answered
+  // in each collection, and it is preselected here while still installed.
   const [models, setModels] = useState<string[]>([]);
   const [model, setModel] = useState<string>("");
+  // Read once per mount: the panel remounts this component per collection.
+  const rememberedModel = useRef(chatModel ? `ollama:${chatModel}` : null);
   // `agentListModels` returns qualified names like "ollama:ornith-1.5:35b".
   // kb_ask's Rust handler re-prefixes the model it receives, so we strip the
   // provider prefix before sending — otherwise the request goes out as
@@ -136,7 +145,12 @@ export function KbChat({
       .then((list) => {
         const supported = list.filter((name) => name.startsWith("ollama:"));
         setModels(supported);
-        setModel((current) => (supported.includes(current) ? current : supported[0] || ""));
+        const remembered = rememberedModel.current;
+        setModel((current) => {
+          if (supported.includes(current)) return current;
+          if (remembered && supported.includes(remembered)) return remembered;
+          return supported[0] || "";
+        });
       })
       .catch(() => {
         // Swallow: an empty list leaves the model as "" and the Rust fallback
@@ -247,6 +261,7 @@ export function KbChat({
         [sessionId]: [...(previous[sessionId] ?? []), optimistic],
       }));
       const answer = await kbAsk(sessionId, q, model ? stripProvider(model) : undefined);
+      onAnswered?.();
       if (collectionRef.current !== collectionId || deleted.current.has(sessionId)) return;
       // Returning to a collection can start an older database snapshot while
       // this answer is pending. Settlement supersedes that snapshot.
