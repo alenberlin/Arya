@@ -19,7 +19,12 @@ pub fn install(handle: tauri::AppHandle) {
             let pool = handle.state::<sqlx::SqlitePool>().inner().clone();
             service.begin(&handle);
             std::thread::sleep(std::time::Duration::from_millis(hold_ms));
-            service.finish(&handle, pool);
+            // Simulates releasing a push-to-talk hold.
+            service.finish(
+                &handle,
+                pool,
+                crate::dictation::diagnostics::StopReason::KeyReleased,
+            );
         });
     }
 

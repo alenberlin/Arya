@@ -18,6 +18,8 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::diagnostics::StopReason;
+
 /// kVK_LeftShift.
 const LEFT_SHIFT_KEYCODE: i64 = 56;
 /// kVK_RightShift.
@@ -74,6 +76,17 @@ pub struct ShiftTracker {
 }
 
 impl ShiftTracker {
+    /// A tracker that starts from the keys physically held right now.
+    ///
+    /// A tap rebuilt mid-press must know Right Shift is already down, or its
+    /// release reads as "no change" and the recording never finishes.
+    pub fn seeded(left_down: bool, right_down: bool) -> Self {
+        Self {
+            left_down,
+            right_down,
+        }
+    }
+
     /// Fold one `flagsChanged` event into the tracked state.
     ///
     /// Returns the new state of the right Shift key when it *changed*, or
@@ -149,6 +162,9 @@ pub enum TapAction {
     BeginHandsFree,
     /// Stop a latched hands-free capture (a press is the keyboard way out).
     StopHandsFree,
+    /// The listener lost transitions and Right Shift is no longer held: the
+    /// release was swallowed, so finish the push-to-talk hold now.
+    FinishInterrupted,
     /// Right Shift was used as a modifier during a push-to-talk press:
     /// discard the capture silently.
     CancelChord,
@@ -278,6 +294,50 @@ impl TapState {
         }
     }
 
+    /// Reconcile the gesture after the listener missed transitions (macOS
+    /// disabled the tap, it was rebuilt, or its queue overflowed).
+    ///
+    /// Only the physical key state is trustworthy then. A push-to-talk key
+    /// that is still held keeps recording: ending it would silently drop
+    /// everything the user says until they let go. A key that is no longer
+    /// held had its release swallowed, so it is finished (or discarded, if
+    /// too short to be a hold). Hands-free keeps running unless Right Shift is
+    /// held after the latching press was released — a missed stop press.
+    pub fn after_listener_restart(&mut self, right_shift_held: bool, now: Instant) -> TapAction {
+        match self.mode {
+            TapMode::Holding if right_shift_held => TapAction::None,
+            TapMode::Holding => {
+                let held = self
+                    .down_at
+                    .map(|d| now.duration_since(d))
+                    .unwrap_or_default();
+                self.reset();
+                if held >= HOLD_MIN {
+                    TapAction::FinishInterrupted
+                } else {
+                    TapAction::AbortTap
+                }
+            }
+            // Held after the latching press was released: a press the
+            // listener missed, which would have stopped and delivered.
+            TapMode::Latched if right_shift_held && !self.latch_held => {
+                self.reset();
+                TapAction::StopHandsFree
+            }
+            TapMode::Latched => {
+                // Only ever cleared: a stale "held" would turn the next
+                // keystroke into a chord that discards the dictation.
+                self.latch_held = self.latch_held && right_shift_held;
+                self.last_tap_at = None;
+                TapAction::None
+            }
+            TapMode::Idle => {
+                self.reset();
+                TapAction::None
+            }
+        }
+    }
+
     /// Return to idle after an external stop (e.g. the pill's Stop button).
     pub fn reset(&mut self) {
         self.mode = TapMode::Idle;
@@ -299,8 +359,8 @@ pub(crate) trait GestureControls {
     /// Discard the active capture without transcribing (never cancels a
     /// dictation that is already being delivered).
     fn abort_tap(&self);
-    /// Stop recording and transcribe + deliver.
-    fn finish(&self);
+    /// Stop recording and transcribe + deliver, recording why it stopped.
+    fn finish(&self, reason: StopReason);
     /// Tell the HUD whether hands-free mode is on.
     fn announce_hands_free(&self, on: bool);
 }
@@ -317,14 +377,15 @@ pub(crate) fn perform(controls: &impl GestureControls, state: &Mutex<TapState>, 
         // A tap only ever discards its own capture; the pill's ✕ is the
         // way to cancel a dictation that is already being delivered.
         TapAction::AbortTap => controls.abort_tap(),
-        TapAction::FinishPushToTalk => controls.finish(),
+        TapAction::FinishPushToTalk => controls.finish(StopReason::KeyReleased),
+        TapAction::FinishInterrupted => controls.finish(StopReason::ListenerInterrupted),
         TapAction::BeginHandsFree => {
             if begin(controls, state) {
                 controls.announce_hands_free(true);
             }
         }
         TapAction::StopHandsFree => {
-            controls.finish();
+            controls.finish(StopReason::HandsFreeStopped);
             controls.announce_hands_free(false);
         }
         TapAction::CancelChord => controls.abort_tap(),
@@ -369,7 +430,7 @@ mod imp {
     use sqlx::SqlitePool;
     use tauri::{AppHandle, Emitter, Manager};
 
-    use super::{perform, GestureControls, ShiftTracker, TapAction, TapState};
+    use super::{perform, GestureControls, ShiftTracker, StopReason, TapAction, TapState};
     use crate::dictation::service::DictationService;
 
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -508,36 +569,18 @@ mod imp {
             .spawn(move || {
                 while let Ok(input) = receive.recv() {
                     if worker_interrupted.swap(false, Ordering::SeqCst) {
+                        // Queued transitions are no longer a reliable account
+                        // of the key; the physical state decides instead.
                         while receive.try_recv().is_ok() {}
-                        if let Ok(mut state) = state.lock() {
-                            state.reset();
-                        }
-                        dispatch(&worker_app, &state, TapAction::StopHandsFree);
+                        reconcile_after_restart(&worker_app, &state);
                         continue;
                     }
                     match input {
-                        Input::Interrupted => {
-                            if let Ok(mut state) = state.lock() {
-                                state.reset();
-                            }
-                            dispatch(&worker_app, &state, TapAction::StopHandsFree);
-                        }
-                        Input::Reset => {
-                            // A recreation can swallow the release of a key that
-                            // was held across the swap. Close any capture that
-                            // was still running, but do not manufacture a stop
-                            // for a gesture that was never started.
-                            let was_active = state
-                                .lock()
-                                .map(|mut state| {
-                                    let active = state.mode != super::TapMode::Idle;
-                                    state.reset();
-                                    active
-                                })
-                                .unwrap_or(false);
-                            if was_active {
-                                dispatch(&worker_app, &state, TapAction::StopHandsFree);
-                            }
+                        // macOS disabled the tap, or it was torn down and
+                        // rebuilt: either can swallow the release of a key
+                        // held across it.
+                        Input::Interrupted | Input::Reset => {
+                            reconcile_after_restart(&worker_app, &state);
                         }
                         Input::Transition(down, at) if uses_right_shift(&worker_app) => {
                             let action = state
@@ -573,7 +616,12 @@ mod imp {
                 );
                 // `with_enabled` takes an `Fn` callback, so the tracked Shift
                 // state needs interior mutability.
-                let tracker = std::sync::Mutex::new(ShiftTracker::default());
+                let (left_held, right_held) = shift_keys_physically_held();
+                let tracker = Arc::new(std::sync::Mutex::new(ShiftTracker::seeded(
+                    left_held, right_held,
+                )));
+                let live_tracker = Arc::clone(&tracker);
+                let live_send = tap_send.clone();
                 let result = CGEventTap::with_enabled(
                     CGEventTapLocation::Session,
                     CGEventTapPlacement::HeadInsertEventTap,
@@ -668,6 +716,16 @@ mod imp {
                         // to announce it, not the moment it is torn down.
                         TAP_CREATED.store(true, Ordering::SeqCst);
                         tracing::info!("dictation: the right-shift event tap is live");
+                        // A key released while the tap was being rebuilt sent
+                        // no event anyone saw. Now that this tap is live,
+                        // re-seed from the physical state and reconcile: a
+                        // release before this point is settled here, one after
+                        // it reaches the freshly seeded tracker — never both.
+                        let (left_held, right_held) = shift_keys_physically_held();
+                        if let Ok(mut tracker) = live_tracker.lock() {
+                            *tracker = ShiftTracker::seeded(left_held, right_held);
+                        }
+                        let _ = live_send.try_send(Input::Reset);
                         // Run the tap's run loop in one-second slices so this
                         // thread can notice a pending recreation request
                         // instead of blocking forever on it.
@@ -700,6 +758,61 @@ mod imp {
             })
             .expect("spawn dictation keytap");
         spawn_watchdog();
+    }
+
+    /// Settle the gesture from the physical key state after the tap missed
+    /// transitions, logging what was decided so a lost dictation can be
+    /// traced to it.
+    fn reconcile_after_restart(app: &AppHandle, state: &Mutex<TapState>) {
+        if !uses_right_shift(app) {
+            // Another trigger owns the recording; this gesture state is inert.
+            if let Ok(mut state) = state.lock() {
+                state.reset();
+            }
+            return;
+        }
+        let (_, right_held) = shift_keys_physically_held();
+        let (was_active, action) = state
+            .lock()
+            .map(|mut state| {
+                let was_active = state.mode != super::TapMode::Idle;
+                (
+                    was_active,
+                    state.after_listener_restart(right_held, Instant::now()),
+                )
+            })
+            .unwrap_or((false, TapAction::None));
+        if was_active {
+            tracing::warn!(
+                right_shift_held = right_held,
+                action = ?action,
+                "dictation: the right-shift tap missed transitions mid-gesture; reconciled from the physical key state"
+            );
+        } else {
+            tracing::debug!("dictation: the right-shift tap was rebuilt while idle");
+        }
+        dispatch(app, state, action);
+    }
+
+    /// `kCGEventSourceStateHIDSystemState`: keys physically down right now.
+    const HID_SYSTEM_STATE: i32 = 1;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        /// Whether `key` is physically down on the given event-source state.
+        /// Declared `bool` in the SDK header.
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    }
+
+    /// Whether the left and right Shift keys are physically held right now.
+    fn shift_keys_physically_held() -> (bool, bool) {
+        // SAFETY: pure queries with no pointers or ownership.
+        unsafe {
+            (
+                CGEventSourceKeyState(HID_SYSTEM_STATE, super::LEFT_SHIFT_KEYCODE as u16),
+                CGEventSourceKeyState(HID_SYSTEM_STATE, super::RIGHT_SHIFT_KEYCODE as u16),
+            )
+        }
     }
 
     /// Whether a key event uses the held Right Shift as a modifier: a key
@@ -767,9 +880,9 @@ mod imp {
         fn abort_tap(&self) {
             self.service.abort_tap_capture(self.app);
         }
-        fn finish(&self) {
+        fn finish(&self, reason: StopReason) {
             if let Some(pool) = self.app.try_state::<SqlitePool>() {
-                self.service.finish(self.app, pool.inner().clone());
+                self.service.finish(self.app, pool.inner().clone(), reason);
             }
         }
         fn announce_hands_free(&self, on: bool) {
@@ -1258,11 +1371,15 @@ mod tests {
         busy: std::cell::Cell<bool>,
         recording: std::cell::Cell<bool>,
         calls: std::cell::RefCell<Vec<&'static str>>,
+        reasons: std::cell::RefCell<Vec<StopReason>>,
     }
 
     impl FakeControls {
         fn take(&self) -> Vec<&'static str> {
             std::mem::take(&mut self.calls.borrow_mut())
+        }
+        fn reasons(&self) -> Vec<StopReason> {
+            std::mem::take(&mut self.reasons.borrow_mut())
         }
     }
 
@@ -1282,8 +1399,9 @@ mod tests {
             self.calls.borrow_mut().push("abort_tap");
             self.recording.set(false);
         }
-        fn finish(&self) {
+        fn finish(&self, reason: StopReason) {
             self.calls.borrow_mut().push("finish");
+            self.reasons.borrow_mut().push(reason);
             if self.recording.replace(false) {
                 self.busy.set(true);
             }
@@ -1417,5 +1535,109 @@ mod tests {
         shift(&controls, &state, true, t0 + ms(250));
         assert_eq!(controls.take(), ["begin"], "no hands-free event");
         assert_eq!(state.lock().unwrap().mode, TapMode::Latched);
+    }
+
+    // Listener restarts: macOS can disable the event tap mid-gesture, and the
+    // tap is then rebuilt. The physical key state decides what happened.
+
+    fn restart(controls: &FakeControls, state: &Mutex<TapState>, held: bool, at: Instant) {
+        let action = state.lock().unwrap().after_listener_restart(held, at);
+        perform(controls, state, action);
+    }
+
+    #[test]
+    fn a_listener_restart_while_right_shift_is_still_held_keeps_recording() {
+        let controls = FakeControls::default();
+        let state = Mutex::new(TapState::default());
+        let t0 = Instant::now();
+        shift(&controls, &state, true, t0);
+        restart(&controls, &state, true, t0 + ms(20_000));
+        assert_eq!(controls.take(), ["begin"], "the user is still talking");
+        assert!(controls.is_recording());
+        // The rebuilt tap then delivers the real release, which finishes it.
+        shift(&controls, &state, false, t0 + ms(60_000));
+        assert_eq!(controls.take(), ["finish"]);
+        assert_eq!(controls.reasons(), [StopReason::KeyReleased]);
+    }
+
+    #[test]
+    fn a_listener_restart_after_a_swallowed_release_finishes_and_says_why() {
+        let controls = FakeControls::default();
+        let state = Mutex::new(TapState::default());
+        let t0 = Instant::now();
+        shift(&controls, &state, true, t0);
+        restart(&controls, &state, false, t0 + ms(5_000));
+        assert_eq!(controls.take(), ["begin", "finish"]);
+        assert_eq!(controls.reasons(), [StopReason::ListenerInterrupted]);
+        assert_eq!(state.lock().unwrap().mode, TapMode::Idle);
+    }
+
+    #[test]
+    fn a_listener_restart_after_a_swallowed_short_release_discards_like_a_tap() {
+        let controls = FakeControls::default();
+        let state = Mutex::new(TapState::default());
+        let t0 = Instant::now();
+        shift(&controls, &state, true, t0);
+        restart(&controls, &state, false, t0 + ms(100));
+        assert_eq!(controls.take(), ["begin", "abort_tap"]);
+        // A lost short press must not pair with the next one into hands-free.
+        shift(&controls, &state, true, t0 + ms(200));
+        assert_eq!(state.lock().unwrap().mode, TapMode::Holding);
+    }
+
+    #[test]
+    fn a_listener_restart_keeps_hands_free_running() {
+        let controls = FakeControls::default();
+        let state = Mutex::new(TapState::default());
+        let t0 = Instant::now();
+        shift(&controls, &state, true, t0);
+        shift(&controls, &state, false, t0 + ms(80));
+        shift(&controls, &state, true, t0 + ms(250));
+        shift(&controls, &state, false, t0 + ms(300));
+        controls.take();
+        restart(&controls, &state, false, t0 + ms(30_000));
+        assert!(controls.take().is_empty(), "hands-free survives a restart");
+        assert!(controls.is_recording());
+        shift(&controls, &state, true, t0 + ms(60_000));
+        assert_eq!(controls.take(), ["finish", "hands_free_off"]);
+        assert_eq!(controls.reasons(), [StopReason::HandsFreeStopped]);
+    }
+
+    #[test]
+    fn a_press_swallowed_during_hands_free_stops_it_like_a_seen_press() {
+        let controls = FakeControls::default();
+        let state = Mutex::new(TapState::default());
+        let t0 = Instant::now();
+        shift(&controls, &state, true, t0);
+        shift(&controls, &state, false, t0 + ms(80));
+        shift(&controls, &state, true, t0 + ms(250));
+        shift(&controls, &state, false, t0 + ms(300));
+        controls.take();
+        // The latching press is long released; Right Shift held now is a press
+        // the listener missed, which would have stopped and delivered.
+        restart(&controls, &state, true, t0 + ms(30_000));
+        assert_eq!(controls.take(), ["finish", "hands_free_off"]);
+        assert_eq!(controls.reasons(), [StopReason::HandsFreeStopped]);
+        // A capital typed afterwards must not discard anything.
+        other_key(&controls, &state);
+        assert!(controls.take().is_empty());
+    }
+
+    #[test]
+    fn a_listener_restart_while_idle_does_nothing() {
+        let controls = FakeControls::default();
+        let state = Mutex::new(TapState::default());
+        restart(&controls, &state, false, Instant::now());
+        assert!(controls.take().is_empty());
+    }
+
+    #[test]
+    fn a_tracker_seeded_with_a_held_right_shift_sees_its_release() {
+        // A rebuilt tap starts mid-press; unseeded, the release looks like no
+        // change and the recording would never finish.
+        let mut unseeded = ShiftTracker::default();
+        assert_eq!(unseeded.on_flags_changed(RIGHT_SHIFT_KEYCODE, 0), None);
+        let mut seeded = ShiftTracker::seeded(false, true);
+        assert_eq!(seeded.on_flags_changed(RIGHT_SHIFT_KEYCODE, 0), Some(false));
     }
 }

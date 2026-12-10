@@ -33,6 +33,7 @@ struct CaptureStatus {
     limited: Arc<AtomicBool>,
     sample_loss: Arc<AtomicU64>,
     device_lost: Arc<AtomicBool>,
+    first_audio: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl CaptureStatus {
@@ -40,6 +41,7 @@ impl CaptureStatus {
         self.limited.store(false, Ordering::SeqCst);
         self.sample_loss.store(0, Ordering::SeqCst);
         self.device_lost.store(false, Ordering::SeqCst);
+        *self.first_audio.lock().expect("first audio lock") = None;
     }
 
     /// One poll of a live capture: enforce the end rule, then publish.
@@ -55,6 +57,7 @@ impl CaptureStatus {
             .store(health.sample_loss_count(), Ordering::SeqCst);
         self.device_lost
             .store(health.device_lost(), Ordering::SeqCst);
+        *self.first_audio.lock().expect("first audio lock") = health.first_audio_at();
     }
 }
 
@@ -191,6 +194,11 @@ impl CaptureWorker {
         self.status.device_lost.load(Ordering::SeqCst)
     }
 
+    /// When the current capture's device first delivered audio, if it has.
+    pub fn first_audio_at(&self) -> Option<std::time::Instant> {
+        *self.status.first_audio.lock().expect("first audio lock")
+    }
+
     pub fn level(&self) -> f32 {
         *self.level.lock().expect("level lock")
     }
@@ -213,6 +221,23 @@ impl From<CaptureError> for String {
 mod tests {
     use super::*;
     use crate::audio::test_capture_handle;
+
+    #[test]
+    fn status_publishes_when_audio_first_arrived_and_forgets_it_on_start() {
+        let status = CaptureStatus::default();
+        let (sender, mut handle) = test_capture_handle(4);
+        status.poll(&mut handle);
+        assert_eq!(*status.first_audio.lock().unwrap(), None);
+        sender.send_f32(&[0.25]);
+        status.poll(&mut handle);
+        assert_eq!(
+            *status.first_audio.lock().unwrap(),
+            handle.health().first_audio_at()
+        );
+        assert!(status.first_audio.lock().unwrap().is_some());
+        status.reset();
+        assert_eq!(*status.first_audio.lock().unwrap(), None);
+    }
 
     #[test]
     fn status_counts_sample_loss_without_ending_and_resets_on_start() {

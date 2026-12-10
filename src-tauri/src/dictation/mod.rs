@@ -9,6 +9,7 @@
 pub mod audio_store;
 pub mod capture_worker;
 pub mod commands;
+pub mod diagnostics;
 pub mod history;
 pub mod hotkey;
 pub mod keytap;

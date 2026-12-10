@@ -6,6 +6,7 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use super::diagnostics::StopReason;
 use super::profiles;
 use super::service::DictationService;
 use super::settings::{self, DictationSettings};
@@ -489,6 +490,7 @@ pub async fn clear_dictation_history(
         .map_err(crate::error::AryaError::from_display)?;
     super::history::delete(&dir, &pool, None).await?;
     super::audio_store::remove_all(&super::audio_store::dir(&dir));
+    super::diagnostics::clear(&dir);
     crate::rag::commands::delete_for_kind(&pool, "dictation").await
 }
 
@@ -634,7 +636,7 @@ pub fn dictation_stop(
     tap_state: State<'_, Arc<std::sync::Mutex<super::keytap::TapState>>>,
 ) {
     let service = service.inner().clone();
-    service.finish(&app, pool.inner().clone());
+    service.finish(&app, pool.inner().clone(), StopReason::PillStop);
     if let Ok(mut s) = tap_state.lock() {
         s.reset();
     }

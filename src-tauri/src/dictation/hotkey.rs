@@ -1,4 +1,5 @@
 //! Dictation hotkeys are replaced transactionally; the previous trigger remains usable on failure.
+use super::diagnostics::StopReason;
 use super::service::DictationService;
 use super::settings::{ActivationMode, DictationSettings};
 use std::sync::Arc;
@@ -44,7 +45,7 @@ fn install(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
                     // Missing transitions make the queued gesture ambiguous; preserve capture and reset.
                     while receive.try_recv().is_ok() {}
                     if service.is_recording() {
-                        service.finish(&worker_app, pool.clone());
+                        service.finish(&worker_app, pool.clone(), StopReason::ListenerInterrupted);
                     }
                     continue;
                 }
@@ -63,11 +64,11 @@ fn install(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
                         service.begin(&worker_app);
                     }
                     (ActivationMode::PushToTalk, ShortcutState::Released) => {
-                        service.finish(&worker_app, pool)
+                        service.finish(&worker_app, pool, StopReason::ShortcutStop)
                     }
                     (ActivationMode::Toggle, ShortcutState::Pressed) => {
                         if service.is_recording() {
-                            service.finish(&worker_app, pool);
+                            service.finish(&worker_app, pool, StopReason::ShortcutStop);
                         } else {
                             service.begin(&worker_app);
                         }

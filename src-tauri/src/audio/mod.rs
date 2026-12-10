@@ -13,6 +13,7 @@ pub mod wav_file;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -36,13 +37,53 @@ pub enum CaptureError {
 ///
 /// Sample loss (a dropped callback block or a transient stream error) is
 /// counted but never ends the capture; only a device loss does.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CaptureHealth {
     sample_loss: Arc<AtomicU64>,
     device_lost: Arc<AtomicBool>,
+    /// Reference point for `first_audio_ns`; an `Instant` cannot be atomic.
+    created: Instant,
+    /// Nanoseconds after `created` that the first audio arrived, plus one so
+    /// zero can mean "not yet".
+    first_audio_ns: Arc<AtomicU64>,
+}
+
+impl Default for CaptureHealth {
+    fn default() -> Self {
+        Self {
+            sample_loss: Arc::default(),
+            device_lost: Arc::default(),
+            created: Instant::now(),
+            first_audio_ns: Arc::default(),
+        }
+    }
 }
 
 impl CaptureHealth {
+    /// When the device first delivered audio, if it has.
+    ///
+    /// Devices take a moment to start (Bluetooth mics most of a second), so a
+    /// recording's expected length is measured from here, not from the
+    /// request to open the microphone.
+    pub fn first_audio_at(&self) -> Option<Instant> {
+        match self.first_audio_ns.load(Ordering::Relaxed) {
+            0 => None,
+            ns => Some(self.created + std::time::Duration::from_nanos(ns - 1)),
+        }
+    }
+
+    /// Lock- and allocation-free, so it is safe on the realtime audio thread.
+    fn mark_audio(&self) {
+        if self.first_audio_ns.load(Ordering::Relaxed) == 0 {
+            let ns = u64::try_from(self.created.elapsed().as_nanos())
+                .unwrap_or(u64::MAX - 1)
+                .saturating_add(1);
+            let _ =
+                self.first_audio_ns
+                    .compare_exchange(0, ns, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
     /// Number of dropped callback blocks plus non-fatal stream errors.
     pub fn sample_loss_count(&self) -> u64 {
         self.sample_loss.load(Ordering::Relaxed)
@@ -417,11 +458,13 @@ impl CallbackSampleSender {
     }
 
     pub(crate) fn send_f32(&self, data: &[f32]) {
+        self.health.mark_audio();
         self.store_level(sample_rms(data));
         self.with_block(data.len(), |block| block.extend_from_slice(data));
     }
 
     pub(crate) fn send_i16(&self, data: &[i16]) {
+        self.health.mark_audio();
         self.store_level(sample_rms_i16(data));
         self.with_block(data.len(), |block| {
             block.extend(data.iter().map(|s| *s as f32 / 32768.0));
@@ -555,6 +598,27 @@ mod tests {
         sender.send_f32(&[0.75]);
         assert!(sender.capture_gap_flag().load(Ordering::Relaxed));
         assert_eq!(rx.try_recv().unwrap(), vec![0.25]);
+    }
+
+    #[test]
+    fn the_first_audio_from_the_device_is_marked_once() {
+        // A Bluetooth mic can take most of a second to start; the moment audio
+        // actually arrives is what a recording's length is measured against.
+        let (sender, handle) = test_capture_handle(4);
+        assert_eq!(handle.health().first_audio_at(), None);
+        sender.send_f32(&[0.25]);
+        let first = handle.health().first_audio_at().expect("marked");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        sender.send_f32(&[0.5]);
+        assert_eq!(handle.health().first_audio_at(), Some(first));
+    }
+
+    #[test]
+    fn audio_that_arrives_but_is_dropped_still_marks_the_start() {
+        let (sender, handle) = test_capture_handle(0);
+        sender.send_f32(&[0.25]);
+        assert_eq!(handle.health().sample_loss_count(), 1);
+        assert!(handle.health().first_audio_at().is_some());
     }
 
     #[test]

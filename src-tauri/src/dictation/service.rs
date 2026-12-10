@@ -14,6 +14,7 @@ use tracing::warn;
 
 use super::audio_store;
 use super::capture_worker::CaptureWorker;
+use super::diagnostics::{self, StopReason};
 use super::history::{self, Attempt};
 use super::profiles::{self, AppProfile};
 use super::settings::DictationSettings;
@@ -507,7 +508,7 @@ impl DictationService {
     /// (`worker.stop()` drains + downmixes + resamples up to 30s of audio, then
     /// transcription/cleanup/paste) onto a pipeline thread so the key release
     /// returns immediately.
-    pub fn finish(self: &Arc<Self>, app: &AppHandle, pool: SqlitePool) {
+    pub fn finish(self: &Arc<Self>, app: &AppHandle, pool: SqlitePool, reason: StopReason) {
         if self
             .busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -554,6 +555,7 @@ impl DictationService {
             return;
         }
 
+        let released_at = Instant::now();
         let held_for_ms = started.elapsed().as_millis();
         self.busy.store(true, Ordering::SeqCst);
         emit_state(app, DictationState::Processing, None, None);
@@ -567,6 +569,8 @@ impl DictationService {
                 // Stop the microphone before waiting for cancelled inference;
                 // the capture worker serializes any already queued snapshot.
                 let stopped = service.worker.stop();
+                let expected_ms =
+                    recorded_span_ms(started, service.worker.first_audio_at(), released_at);
                 join_ticker(handle);
                 let bundle_id_str = target_for_history.bundle_id.clone();
                 let mut attempt = Attempt::new(bundle_id_str.clone());
@@ -586,6 +590,7 @@ impl DictationService {
                         warn!(error = %message, held_ms = held_for_ms, "dictation: capture stop failed");
                         attempt.clean_text = "(capture failed)".into();
                         report_failed_attempt(&app, &pool, &mut attempt, message.to_string());
+                        record_diagnostics(&app, &service.worker, &attempt, reason, held_for_ms, expected_ms);
                         return;
                     }
                 };
@@ -594,6 +599,7 @@ impl DictationService {
                 // this is the one place to stop a clip before ASR.
                 if let Some(message) = reject_before_asr(&clip, held_for_ms, &mut attempt) {
                     report_failed_attempt(&app, &pool, &mut attempt, message);
+                    record_diagnostics(&app, &service.worker, &attempt, reason, held_for_ms, expected_ms);
                     return;
                 }
                 // Keep the audio before ASR so a wrong or undelivered transcript
@@ -616,6 +622,10 @@ impl DictationService {
                             attempt.database_saved,
                             service.worker.limit_reached(),
                             capture.device_lost,
+                            diagnostics::missing_audio_ms(
+                                expected_ms,
+                                u64::try_from(attempt.duration_ms).unwrap_or(0),
+                            ),
                         );
                         emit_state(&app, completion.state, completion.message, Some(text));
                         if let Some(delay) = completion.hide_after_ms {
@@ -624,6 +634,7 @@ impl DictationService {
                     }
                     Err(message) => report_failed_attempt(&app, &pool, &mut attempt, message.to_string()),
                 }
+                record_diagnostics(&app, &service.worker, &attempt, reason, held_for_ms, expected_ms);
                 if let Some(dir) = audio_dir {
                     if let Err(error) = tauri::async_runtime::block_on(audio_store::prune(&dir, &pool)) {
                         warn!(%error, "dictation: stored audio could not be pruned");
@@ -1037,10 +1048,8 @@ impl DictationService {
                 while service.is_recording()
                     && service.recording_gen.load(Ordering::SeqCst) == generation
                 {
-                    if should_end_capture(
-                        service.worker.limit_reached(),
-                        service.worker.device_lost(),
-                    ) {
+                    let limit_reached = service.worker.limit_reached();
+                    if should_end_capture(limit_reached, service.worker.device_lost()) {
                         if let Some(state) = app.try_state::<Arc<Mutex<super::keytap::TapState>>>()
                         {
                             if let Ok(mut state) = state.lock() {
@@ -1049,7 +1058,12 @@ impl DictationService {
                         }
                         let _ = app.emit("dictation:hands-free", false);
                         if let Some(pool) = app.try_state::<SqlitePool>() {
-                            service.finish(&app, pool.inner().clone());
+                            let reason = if limit_reached {
+                                StopReason::LimitReached
+                            } else {
+                                StopReason::MicrophoneLost
+                            };
+                            service.finish(&app, pool.inner().clone(), reason);
                         }
                         break;
                     }
@@ -1146,6 +1160,10 @@ fn is_graze(started: Instant) -> bool {
     started.elapsed().as_millis() < MIN_HOLD_MS
 }
 
+/// Hold time the recording must miss before the user is told: well above the
+/// capture's start-up and scheduling jitter, well below a lost sentence.
+const MISSING_AUDIO_NOTICE_MS: u64 = 1_000;
+
 /// How a dictation that produced text is reported in the HUD.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Completion {
@@ -1169,6 +1187,7 @@ fn completion_for(
     database_saved: bool,
     limit_reached: bool,
     device_lost: bool,
+    missing_audio_ms: u64,
 ) -> Completion {
     let error = |message: String| Completion {
         state: DictationState::Error,
@@ -1201,6 +1220,17 @@ fn completion_for(
             )
         });
     }
+    if missing_audio_ms >= MISSING_AUDIO_NOTICE_MS {
+        let seconds = (missing_audio_ms + 500) / 1000;
+        let lead = format!(
+            "About {seconds} s of what you said was not recorded, so the text may be missing words."
+        );
+        return error(if confirmed {
+            format!("{lead} Captured text was saved and inserted.")
+        } else {
+            format!("{lead} {}", delivery_verdict_hint(delivery_verdict))
+        });
+    }
     if confirmed || matches!(delivery_verdict, Some("unverified" | "anchor_mismatch")) {
         return Completion {
             state: DictationState::Idle,
@@ -1209,6 +1239,80 @@ fn completion_for(
         };
     }
     error(delivery_verdict_hint(delivery_verdict).to_string())
+}
+
+/// Appends this dictation's stop facts to the diagnostics file. Best effort:
+/// a diagnostics write never affects the dictation itself.
+fn record_diagnostics(
+    app: &AppHandle,
+    worker: &CaptureWorker,
+    attempt: &Attempt,
+    reason: StopReason,
+    held_ms: u128,
+    expected_ms: u64,
+) {
+    let capture = CaptureFacts {
+        lost_blocks: worker.sample_loss_count(),
+        microphone_lost: worker.device_lost(),
+        limit_reached: worker.limit_reached(),
+    };
+    let record = diagnostics_record(attempt, capture, reason, held_ms, expected_ms);
+    info!(
+        attempt_id = %record.attempt_id,
+        stop_reason = ?reason,
+        held_ms = record.held_ms,
+        captured_ms = record.captured_ms,
+        expected_ms = record.expected_ms,
+        missing_ms = diagnostics::missing_audio_ms(record.expected_ms, record.captured_ms),
+        lost_blocks = record.lost_blocks,
+        "dictation: stopped"
+    );
+    let Ok(dir) = app.path().app_data_dir() else {
+        return;
+    };
+    if let Err(error) = diagnostics::append(&dir, &record) {
+        warn!(%error, "dictation: diagnostics could not be written");
+    }
+}
+
+/// How much audio a recording should hold: from the device's first audio (or,
+/// if none ever arrived, the moment the microphone went live) until the stop.
+fn recorded_span_ms(started: Instant, first_audio: Option<Instant>, released: Instant) -> u64 {
+    let from = first_audio.filter(|at| *at >= started).unwrap_or(started);
+    u64::try_from(released.saturating_duration_since(from).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What the capture worker reports about a finished recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CaptureFacts {
+    lost_blocks: u64,
+    microphone_lost: bool,
+    limit_reached: bool,
+}
+
+/// The diagnostics record for a finished attempt; `captured_ms` is the length
+/// of the clip the attempt was transcribed from (zero if capture failed).
+fn diagnostics_record(
+    attempt: &Attempt,
+    capture: CaptureFacts,
+    reason: StopReason,
+    held_ms: u128,
+    expected_ms: u64,
+) -> diagnostics::DictationRecord {
+    diagnostics::DictationRecord {
+        attempt_id: attempt.id.clone(),
+        stop_reason: reason,
+        held_ms: u64::try_from(held_ms).unwrap_or(u64::MAX),
+        expected_ms,
+        captured_ms: u64::try_from(attempt.duration_ms).unwrap_or(0),
+        lost_blocks: capture.lost_blocks,
+        microphone_lost: capture.microphone_lost,
+        limit_reached: capture.limit_reached,
+        delivery_status: attempt.delivery_status.clone(),
+        delivery_verdict: attempt.delivery_verdict.clone(),
+        delivery_mechanism: attempt.delivery_mechanism.clone(),
+        app_bundle_id: attempt.app_bundle_id.clone(),
+    }
 }
 
 /// Loss facts about the capture a transcript came from.
@@ -1917,7 +2021,7 @@ mod tests {
         fn abort_tap(&self) {
             self.service.abort_tap_capture(self.app.handle());
         }
-        fn finish(&self) {
+        fn finish(&self, _reason: StopReason) {
             self.finished.set(self.finished.get() + 1);
         }
         fn announce_hands_free(&self, on: bool) {
@@ -2079,7 +2183,7 @@ mod tests {
             ("unconfirmed", "anchor_mismatch"),
         ] {
             assert_eq!(
-                completion_for(status, Some(verdict), true, false, false),
+                completion_for(status, Some(verdict), true, false, false, 0),
                 idle_after(900),
                 "{verdict}"
             );
@@ -2095,7 +2199,8 @@ mod tests {
                 Some(report.verdict.as_str()),
                 true,
                 false,
-                false
+                false,
+                0
             ),
             idle_after(900)
         );
@@ -2105,7 +2210,7 @@ mod tests {
     fn real_delivery_problems_stay_up_as_errors() {
         for verdict in ["failed", "blocked", "transcript_region_removed"] {
             assert_eq!(
-                completion_for("failed", Some(verdict), true, false, false),
+                completion_for("failed", Some(verdict), true, false, false, 0),
                 error_notice(delivery_verdict_hint(Some(verdict))),
                 "{verdict}"
             );
@@ -2117,18 +2222,18 @@ mod tests {
             ("failed", "failed"),
         ] {
             assert_eq!(
-                completion_for(status, Some(verdict), false, false, false),
+                completion_for(status, Some(verdict), false, false, false, 0),
                 error_notice(recovery),
                 "{verdict} reached only local recovery"
             );
         }
         assert_eq!(
-            completion_for("confirmed", Some("inserted"), true, true, false),
+            completion_for("confirmed", Some("inserted"), true, true, false, 0),
             error_notice("Recording reached its limit and stopped. Captured text was saved and inserted. Start a new dictation to continue.")
         );
         for (status, verdict) in [("unconfirmed", "unverified"), ("failed", "failed")] {
             assert_eq!(
-                completion_for(status, Some(verdict), true, true, false),
+                completion_for(status, Some(verdict), true, true, false, 0),
                 error_notice(&format!(
                     "Recording reached its limit and stopped. {}",
                     delivery_verdict_hint(Some(verdict))
@@ -2138,15 +2243,46 @@ mod tests {
     }
 
     #[test]
+    fn speech_the_recording_did_not_capture_is_reported() {
+        // Twenty seconds of a one-minute hold never reached the recording:
+        // the user must learn that the text is incomplete.
+        assert_eq!(
+            completion_for("confirmed", Some("inserted"), true, false, false, 20_000),
+            error_notice(
+                "About 20 s of what you said was not recorded, so the text may be missing words. Captured text was saved and inserted."
+            )
+        );
+        for (status, verdict) in [("unconfirmed", "unverified"), ("failed", "failed")] {
+            assert_eq!(
+                completion_for(status, Some(verdict), true, false, false, 4_400),
+                error_notice(&format!(
+                    "About 4 s of what you said was not recorded, so the text may be missing words. {}",
+                    delivery_verdict_hint(Some(verdict))
+                ))
+            );
+        }
+        // Normal capture jitter is not a loss.
+        assert_eq!(
+            completion_for("confirmed", Some("inserted"), true, false, false, 600),
+            idle_after(900)
+        );
+        // A stop with its own explanation keeps it.
+        assert_eq!(
+            completion_for("confirmed", Some("inserted"), true, true, false, 30_000),
+            error_notice("Recording reached its limit and stopped. Captured text was saved and inserted. Start a new dictation to continue.")
+        );
+    }
+
+    #[test]
     fn a_microphone_lost_mid_dictation_is_reported_with_the_delivery_outcome() {
         assert_eq!(
-            completion_for("confirmed", Some("inserted"), true, false, true),
+            completion_for("confirmed", Some("inserted"), true, false, true, 0),
             error_notice(
                 "The microphone stopped during recording. Captured text was saved and inserted."
             )
         );
         for (status, verdict) in [("unconfirmed", "unverified"), ("failed", "failed")] {
-            let completion = completion_for(status, Some(verdict), true, false, true);
+            let completion = completion_for(status, Some(verdict), true, false, true, 0);
             assert_eq!(
                 completion,
                 error_notice(&format!(
@@ -2521,5 +2657,51 @@ mod tests {
         assert!(!should_end_capture(false, false));
         assert!(should_end_capture(false, true));
         assert!(should_end_capture(true, false));
+    }
+
+    #[test]
+    fn a_diagnostics_record_carries_the_stop_facts_of_its_attempt() {
+        let mut attempt = Attempt::new(Some("com.brave.Browser".into()));
+        attempt.duration_ms = 40_000;
+        attempt.delivery_status = "unconfirmed".into();
+        attempt.delivery_verdict = Some("unverified".into());
+        attempt.raw_text = "private words".into();
+        let capture = CaptureFacts {
+            lost_blocks: 7,
+            microphone_lost: false,
+            limit_reached: false,
+        };
+        let record = diagnostics_record(
+            &attempt,
+            capture,
+            StopReason::ListenerInterrupted,
+            61_234,
+            61_000,
+        );
+        assert_eq!(record.attempt_id, attempt.id);
+        assert_eq!(record.stop_reason, StopReason::ListenerInterrupted);
+        assert_eq!(record.held_ms, 61_234);
+        assert_eq!(record.captured_ms, 40_000);
+        assert_eq!(record.lost_blocks, 7);
+        assert_eq!(record.delivery_verdict.as_deref(), Some("unverified"));
+        assert_eq!(record.app_bundle_id.as_deref(), Some("com.brave.Browser"));
+        assert_eq!(record.expected_ms, 61_000);
+        assert_eq!(
+            diagnostics::missing_audio_ms(record.expected_ms, record.captured_ms),
+            21_000
+        );
+    }
+
+    #[test]
+    fn a_recording_is_measured_from_its_first_audio_not_from_the_mic_request() {
+        let started = Instant::now();
+        let first_audio = started + std::time::Duration::from_millis(800);
+        let released = started + std::time::Duration::from_millis(60_000);
+        assert_eq!(
+            recorded_span_ms(started, Some(first_audio), released),
+            59_200
+        );
+        // No audio ever arrived: the whole hold is what was missed.
+        assert_eq!(recorded_span_ms(started, None, released), 60_000);
     }
 }
