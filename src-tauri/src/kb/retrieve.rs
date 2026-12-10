@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use serde::Serialize;
 use sqlx::SqlitePool;
 
-use super::embedding::INDEX_VERSION;
-use crate::rag::embed::OllamaEmbedder;
+use super::embedding::Scheme;
+use crate::rag::embed::{Embedder, OllamaEmbedder};
 use crate::vecmath::{blob_to_f32, cosine};
 
 /// Reciprocal-Rank Fusion constant. 60 is the value from the original RRF paper
@@ -94,46 +94,66 @@ async fn search_at(
     endpoint: String,
     timeout: std::time::Duration,
 ) -> crate::error::AryaResult<Vec<KbHit>> {
+    search_with(pool, collection_id, query, limit, move || {
+        Box::new(OllamaEmbedder::new(endpoint.clone()).with_timeout(timeout))
+    })
+    .await
+}
+
+/// Search with embedders from `make_embedder`, each built, used and dropped
+/// entirely outside Tokio (a blocking HTTP client must not be dropped inside
+/// the runtime).
+async fn search_with(
+    pool: &SqlitePool,
+    collection_id: &str,
+    query: &str,
+    limit: usize,
+    make_embedder: impl Fn() -> Box<dyn Embedder> + Send + Sync + Clone + 'static,
+) -> crate::error::AryaResult<Vec<KbHit>> {
     let limit = limit.clamp(1, 50);
     let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let owned_query = query.to_string();
-    let stale = super::embedding::has_stale(pool, collection_id).await?;
-    let upgrade_pool = pool.clone();
-    let upgrade_collection = collection_id.to_string();
-    // Construct, use and drop the blocking HTTP client entirely outside Tokio.
-    let query_vec = tauri::async_runtime::spawn_blocking(move || {
-        let embedder = OllamaEmbedder::new(endpoint).with_timeout(timeout);
-        if stale {
-            // Passages from an older embedding scheme are invisible to search
-            // until re-embedded; doing it here means a collection is never
-            // left unsearchable because the startup upgrade could not run.
-            super::embedding::upgrade_stale_blocking(
-                &upgrade_pool,
-                Some(&upgrade_collection),
-                &embedder,
-            )?;
-        }
-        super::embedding::embed(&embedder, &[owned_query], super::embedding::Purpose::Query)?
+    // A scheme switch can commit between embedding the question and loading
+    // the chunks; the chunks are then all on the new scheme and none match,
+    // so search once more with the scheme now current.
+    for _ in 0..2 {
+        let scheme = super::embedding::collection_scheme(pool, collection_id).await?;
+        let owned_query = query.to_string();
+        let make = make_embedder.clone();
+        let query_vec = tauri::async_runtime::spawn_blocking(move || {
+            super::embedding::embed(
+                make().as_ref(),
+                scheme,
+                &[owned_query],
+                super::embedding::Purpose::Query,
+            )?
             .into_iter()
             .next()
             .ok_or_else(|| crate::error::AryaError::message("no embedding for query"))
-    })
-    .await
-    .map_err(crate::error::AryaError::from_display)??;
+        })
+        .await
+        .map_err(crate::error::AryaError::from_display)??;
 
-    let rows = load_chunks(pool, collection_id).await?;
-    if rows.is_empty() {
-        return Ok(Vec::new());
+        let rows = load_chunks(pool, collection_id, scheme).await?;
+        if rows.is_empty() {
+            if super::embedding::collection_scheme(pool, collection_id)
+                .await?
+                .id
+                != scheme.id
+            {
+                continue;
+            }
+            return Ok(Vec::new());
+        }
+        // Candidate pool per leg — generous enough that a hit strong in only one
+        // leg still surfaces, bounded so fusion stays cheap.
+        let pool_size = (limit * 5).max(20);
+        let fts_ranked = fts_search(pool, collection_id, scheme, query, pool_size as i64).await?;
+        return Ok(rank(&rows, &query_vec, &fts_ranked, pool_size, limit));
     }
-    // Candidate pool per leg — generous enough that a hit strong in only one leg
-    // still surfaces, bounded so fusion stays cheap.
-    let pool_size = (limit * 5).max(20);
-    let fts_ranked = fts_search(pool, collection_id, query, pool_size as i64).await?;
-
-    Ok(rank(&rows, &query_vec, &fts_ranked, pool_size, limit))
+    Ok(Vec::new())
 }
 
 /// Rank `rows` by fusing a vector-cosine ordering with the FTS ordering
@@ -261,9 +281,12 @@ pub(crate) async fn expand_to_passages(
     Ok(out)
 }
 
+/// The collection's searchable chunks: of `ready` documents, embedded with
+/// `scheme` — the one the question was embedded with.
 async fn load_chunks(
     pool: &SqlitePool,
     collection_id: &str,
+    scheme: &Scheme,
 ) -> crate::error::AryaResult<Vec<ChunkRow>> {
     #[allow(clippy::type_complexity)]
     let rows = sqlx::query_as::<
@@ -275,7 +298,7 @@ async fn load_chunks(
          WHERE c.collection_id = ?1 AND d.status = 'ready' AND c.model = ?2",
     )
     .bind(collection_id)
-    .bind(INDEX_VERSION)
+    .bind(scheme.id)
     .fetch_all(pool)
     .await
     .map_err(crate::error::AryaError::from_display)?;
@@ -304,6 +327,7 @@ async fn load_chunks(
 async fn fts_search(
     pool: &SqlitePool,
     collection_id: &str,
+    scheme: &Scheme,
     query: &str,
     limit: i64,
 ) -> crate::error::AryaResult<Vec<String>> {
@@ -321,7 +345,7 @@ async fn fts_search(
     .bind(match_query)
     .bind(collection_id)
     .bind(limit)
-    .bind(INDEX_VERSION)
+    .bind(scheme.id)
     .fetch_all(pool)
     .await
     .map_err(crate::error::AryaError::from_display)
@@ -346,6 +370,7 @@ fn fts_match_query(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rag::embed::NOMIC_V1;
 
     fn row(id: &str, embedding: Vec<f32>) -> ChunkRow {
         ChunkRow {
@@ -360,6 +385,69 @@ mod tests {
         }
     }
 
+    /// Hands out embedders sharing one recorder.
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<crate::rag::embed::tests::RecordingEmbedder>);
+
+    impl Embedder for Shared {
+        fn embed(
+            &self,
+            scheme: &Scheme,
+            texts: &[String],
+        ) -> crate::error::AryaResult<Vec<Vec<f32>>> {
+            self.0.embed(scheme, texts)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_is_embedded_and_compared_only_within_the_collection_s_scheme() {
+        use crate::rag::embed::GEMMA_300M;
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO kb_collections (id, name, embed_scheme) VALUES ('c1', 'C', ?1)")
+            .bind(GEMMA_300M.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO kb_documents (id, collection_id, filename, status) \
+             VALUES ('d', 'c1', 'Book.pdf', 'ready')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The recorder answers a question "q?" with [len, 1.0]; both chunks
+        // point the same way, so only the scheme filter can tell them apart.
+        let question_len = GEMMA_300M
+            .prepare("q?", super::super::embedding::Purpose::Query)
+            .len();
+        for (id, model) in [("gemma", GEMMA_300M.id), ("nomic", NOMIC_V1.id)] {
+            sqlx::query(
+                "INSERT INTO kb_chunks (id, collection_id, document_id, ordinal, content, embedding, model) \
+                 VALUES (?1, 'c1', 'd', 0, 'text', ?2, ?3)",
+            )
+            .bind(id)
+            .bind(crate::vecmath::f32_to_blob(&[question_len as f32, 1.0]))
+            .bind(model)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let shared = Shared::default();
+        let make = {
+            let shared = shared.clone();
+            move || Box::new(shared.clone()) as Box<dyn Embedder>
+        };
+        let hits = search_with(&pool, "c1", "q?", 5, make).await.unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
+        assert_eq!(ids, ["gemma"]);
+        assert_eq!(*shared.0 .1.lock().unwrap(), ["embeddinggemma"]);
+        assert_eq!(
+            *shared.0 .0.lock().unwrap(),
+            ["task: search result | query: q?"]
+        );
+    }
+
     #[test]
     fn unrelated_vectors_without_lexical_evidence_abstain() {
         assert!(rank(&[row("unrelated", vec![0.0, 1.0])], &[1.0, 0.0], &[], 20, 5).is_empty());
@@ -369,6 +457,10 @@ mod tests {
     async fn real_http_search_is_safe_inside_async_runtime_and_times_out() {
         use std::io::{Read, Write};
         let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO kb_collections (id, name) VALUES ('empty', 'Empty')")
+            .execute(&pool)
+            .await
+            .unwrap();
         for slow in [false, false, true] {
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = format!("http://{}", server.local_addr().unwrap());
@@ -380,7 +472,7 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(150));
                     return;
                 }
-                let body = serde_json::json!({"embeddings": [vec![0.1_f32; crate::rag::embed::EMBED_DIM]]}).to_string();
+                let body = serde_json::json!({"embeddings": [vec![0.1_f32; crate::rag::embed::NOMIC_V1.dim]]}).to_string();
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             });
             let result = search_at(
@@ -471,7 +563,7 @@ mod tests {
                 .bind(format!("d-{cid}"))
                 .bind(text)
                 .bind(crate::vecmath::f32_to_blob(&[1.0, 0.0]))
-                .bind(INDEX_VERSION)
+                .bind(NOMIC_V1.id)
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -488,10 +580,14 @@ mod tests {
                 .unwrap();
             }
             // Only c1's chunk is returned even though c2 has identical text.
-            let hits = fts_search(&pool, "c1", "revenue", 10).await.unwrap();
+            let hits = fts_search(&pool, "c1", &NOMIC_V1, "revenue", 10)
+                .await
+                .unwrap();
             assert_eq!(hits, vec!["k1".to_string()]);
             // A non-matching term returns nothing.
-            let none = fts_search(&pool, "c1", "unrelated", 10).await.unwrap();
+            let none = fts_search(&pool, "c1", &NOMIC_V1, "unrelated", 10)
+                .await
+                .unwrap();
             assert!(none.is_empty());
         });
     }
@@ -553,13 +649,13 @@ mod tests {
                  VALUES ('k1', 'c1', 'd1', 0, 'hello', ?1, ?2)",
             )
             .bind(crate::vecmath::f32_to_blob(&[1.0, 0.0]))
-            .bind(INDEX_VERSION)
+            .bind(NOMIC_V1.id)
             .execute(&pool)
             .await
             .unwrap();
         });
 
-        let first = tauri::async_runtime::block_on(load_chunks(&pool, "c1")).unwrap();
+        let first = tauri::async_runtime::block_on(load_chunks(&pool, "c1", &NOMIC_V1)).unwrap();
         assert_eq!(first.len(), 1);
 
         // A later request sees committed additions without explicit invalidation.
@@ -569,19 +665,19 @@ mod tests {
                  VALUES ('k2', 'c1', 'd1', 1, 'world', ?1, ?2)",
             )
             .bind(crate::vecmath::f32_to_blob(&[0.0, 1.0]))
-            .bind(INDEX_VERSION)
+            .bind(NOMIC_V1.id)
             .execute(&pool)
             .await
             .unwrap();
         });
-        let stale = tauri::async_runtime::block_on(load_chunks(&pool, "c1")).unwrap();
+        let stale = tauri::async_runtime::block_on(load_chunks(&pool, "c1", &NOMIC_V1)).unwrap();
         assert_eq!(
             stale.len(),
             2,
             "each search must read current committed rows"
         );
 
-        let fresh = tauri::async_runtime::block_on(load_chunks(&pool, "c1")).unwrap();
+        let fresh = tauri::async_runtime::block_on(load_chunks(&pool, "c1", &NOMIC_V1)).unwrap();
         assert_eq!(fresh.len(), 2, "invalidation must force a reload");
     }
 
@@ -612,10 +708,10 @@ mod tests {
                 .unwrap();
             }
             for (id, doc, model) in [
-                ("good", "ready", INDEX_VERSION),
+                ("good", "ready", NOMIC_V1.id),
                 ("stale", "ready", "nomic-embed-text"),
-                ("busy-chunk", "busy", INDEX_VERSION),
-                ("gone-chunk", "gone", INDEX_VERSION),
+                ("busy-chunk", "busy", NOMIC_V1.id),
+                ("gone-chunk", "gone", NOMIC_V1.id),
             ] {
                 sqlx::query(
                     "INSERT INTO kb_chunks (id, collection_id, document_id, ordinal, content, embedding, model) \
@@ -639,7 +735,7 @@ mod tests {
                 .unwrap();
             }
         });
-        let loaded = tauri::async_runtime::block_on(load_chunks(&pool, "c1")).unwrap();
+        let loaded = tauri::async_runtime::block_on(load_chunks(&pool, "c1", &NOMIC_V1)).unwrap();
         assert_eq!(
             loaded
                 .iter()
@@ -647,7 +743,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["good"]
         );
-        let fts = tauri::async_runtime::block_on(fts_search(&pool, "c1", "almond", 10)).unwrap();
+        let fts = tauri::async_runtime::block_on(fts_search(&pool, "c1", &NOMIC_V1, "almond", 10))
+            .unwrap();
         assert_eq!(fts, ["good"]);
     }
 
@@ -759,6 +856,7 @@ mod tests {
         let embedder = OllamaEmbedder::new(crate::provider::ollama_url());
         let embeddings = embed(
             &embedder,
+            &NOMIC_V1,
             &sentences.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             Purpose::Document,
         )
@@ -776,7 +874,7 @@ mod tests {
                 .bind(i as i64)
                 .bind(*text)
                 .bind(f32_to_blob(emb))
-                .bind(INDEX_VERSION)
+                .bind(NOMIC_V1.id)
                 .execute(&pool)
                 .await
                 .unwrap();

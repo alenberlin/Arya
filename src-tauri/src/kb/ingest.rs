@@ -197,7 +197,7 @@ struct IndexJob<'a> {
 
 /// The title a document's chunks are indexed under: its filename without the
 /// extension.
-fn document_title(filename: &str) -> &str {
+pub(crate) fn document_title(filename: &str) -> &str {
     std::path::Path::new(filename)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -235,39 +235,52 @@ fn index_document(
                 .collect::<Vec<_>>()
         })
         .collect();
-    let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
-    for batch in texts.chunks(EMBED_BATCH) {
-        if !keep_going() {
-            return Err("ingestion cancelled or document removed".into());
+    // A background scheme switch can land while this document embeds; the
+    // write then refuses the stale vectors and the document is embedded again
+    // under the collection's new scheme.
+    for _ in 0..3 {
+        let scheme = tauri::async_runtime::block_on(super::embedding::collection_scheme(
+            job.pool,
+            job.collection_id,
+        ))?;
+        let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(EMBED_BATCH) {
+            if !keep_going() {
+                return Err("ingestion cancelled or document removed".into());
+            }
+            if started.elapsed() > std::time::Duration::from_secs(600) {
+                return Err("ingestion exceeded the 10-minute processing budget".into());
+            }
+            embeddings.extend(super::embedding::embed(
+                job.embedder,
+                scheme,
+                batch,
+                super::embedding::Purpose::Document,
+            )?);
         }
-        if started.elapsed() > std::time::Duration::from_secs(600) {
-            return Err("ingestion exceeded the 10-minute processing budget".into());
+        if embeddings.len() != texts.len() {
+            return Err(crate::error::AryaError::message(format!(
+                "embedding model returned {} rows for {} chunks",
+                embeddings.len(),
+                texts.len()
+            )));
         }
-        embeddings.extend(super::embedding::embed(
-            job.embedder,
-            batch,
-            super::embedding::Purpose::Document,
-        )?);
+        match write_chunks(
+            job.pool,
+            job.document_id,
+            job.collection_id,
+            &passages,
+            &embeddings,
+            scheme,
+            extracted.extractor,
+            extracted.page_count,
+            job.mode,
+        )? {
+            Written::Done => return Ok(()),
+            Written::SchemeChanged => continue,
+        }
     }
-    if embeddings.len() != texts.len() {
-        return Err(crate::error::AryaError::message(format!(
-            "embedding model returned {} rows for {} chunks",
-            embeddings.len(),
-            texts.len()
-        )));
-    }
-
-    write_chunks(
-        job.pool,
-        job.document_id,
-        job.collection_id,
-        &passages,
-        &embeddings,
-        super::embedding::INDEX_VERSION,
-        extracted.extractor,
-        extracted.page_count,
-        job.mode,
-    )
+    Err("the collection's embedding model kept changing during indexing; try again".into())
 }
 
 /// Recover text for a document: text formats via [`extract`], image files via
@@ -318,9 +331,18 @@ pub(crate) enum WriteMode {
     Refresh { generation: i64 },
 }
 
+/// Outcome of [`write_chunks`].
+#[derive(Debug, PartialEq, Eq)]
+enum Written {
+    Done,
+    /// The collection moved to another scheme after `embeddings` were made;
+    /// nothing was written.
+    SchemeChanged,
+}
+
 /// Replace a document's passages and chunks (index + FTS mirror) and mark it
 /// ready, all in one transaction. `embeddings` has one row per child, in
-/// passage order.
+/// passage order, made with `scheme`.
 #[allow(clippy::too_many_arguments)]
 fn write_chunks(
     pool: &SqlitePool,
@@ -328,11 +350,11 @@ fn write_chunks(
     collection_id: &str,
     passages: &[Passage],
     embeddings: &[Vec<f32>],
-    model: &str,
+    scheme: &super::embedding::Scheme,
     extractor: &str,
     page_count: i64,
     mode: WriteMode,
-) -> crate::error::AryaResult<()> {
+) -> crate::error::AryaResult<Written> {
     let chunk_count = passages.iter().map(|p| p.children.len()).sum::<usize>();
     if chunk_count != embeddings.len() {
         return Err("embedding count does not match the chunks".into());
@@ -361,6 +383,14 @@ fn write_chunks(
             return Err(crate::error::AryaError::message(
                 "ingestion cancelled or document removed",
             ));
+        }
+        let collection_scheme: Option<String> =
+            sqlx::query_scalar("SELECT embed_scheme FROM kb_collections WHERE id = ?1")
+                .bind(collection_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if collection_scheme.as_deref() != Some(scheme.id) {
+            return Ok(Written::SchemeChanged);
         }
         for table in ["kb_chunks", "kb_chunks_fts", "kb_passages"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE document_id = ?1"))
@@ -405,7 +435,7 @@ fn write_chunks(
                 .bind(passage.page_start)
                 .bind(child.as_str())
                 .bind(f32_to_blob(embedding))
-                .bind(model)
+                .bind(scheme.id)
                 .bind(&passage_id)
                 .bind(&path)
                 .execute(&mut *tx)
@@ -447,9 +477,9 @@ fn write_chunks(
         .map_err(crate::error::AryaError::from_display)?;
         tx.commit()
             .await
-            .map_err(crate::error::AryaError::from_display)
-    })?;
-    Ok(())
+            .map_err(crate::error::AryaError::from_display)?;
+        Ok(Written::Done)
+    })
 }
 
 /// Ready documents whose index an older pipeline built, oldest first.
@@ -530,22 +560,24 @@ pub async fn recover_unfinished(app: AppHandle, pool: SqlitePool) {
         let pool = pool.clone();
         run_queued(app, pool.clone(), id).await;
     }
-    // Bring passages embedded under an older scheme up to date in the
-    // background, so the first question after an update is not the one that
-    // pays for it. Search also upgrades on demand if this cannot run now.
+    // Move collections to the current embedding scheme in the background;
+    // each keeps answering from its old vectors until its switch commits, and
+    // an interrupted move resumes on the next launch.
     let upgrade_pool = pool.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || {
         let embedder = OllamaEmbedder::new(crate::provider::ollama_url());
         if !embedder.is_available() {
             return;
         }
-        match super::embedding::upgrade_stale_blocking(&upgrade_pool, None, &embedder) {
+        match super::embedding::reembed_outdated_blocking(&upgrade_pool, &embedder) {
             Ok(0) => {}
             Ok(n) => tracing::info!(
                 chunks = n,
-                "kb: re-embedded passages for the current scheme"
+                "kb: moved passages to the current embedding scheme"
             ),
-            Err(e) => tracing::warn!(error = %e, "kb: embedding upgrade deferred to first search"),
+            Err(e) => {
+                tracing::warn!(error = %e, "kb: embedding scheme move deferred to next launch")
+            }
         }
     })
     .await;
@@ -654,7 +686,7 @@ mod tests {
             "c",
             &recipe(),
             &[vec![1.0, 0.0], vec![0.0, 1.0]],
-            "m",
+            &crate::rag::embed::NOMIC_V1,
             "text",
             90,
             WriteMode::Ingest {
@@ -722,7 +754,7 @@ mod tests {
             "c",
             &flat(&[(Some(1), "old")]),
             &[vec![1.0, 0.0]],
-            "m",
+            &crate::rag::embed::NOMIC_V1,
             "text",
             1,
             WriteMode::Ingest {
@@ -736,7 +768,7 @@ mod tests {
             "c",
             &recipe(),
             &[vec![1.0, 0.0], vec![0.0, 1.0]],
-            "m",
+            &crate::rag::embed::NOMIC_V1,
             "text",
             90,
             WriteMode::Refresh { generation: 3 },
@@ -782,7 +814,7 @@ mod tests {
                 "c",
                 &recipe(),
                 &[vec![1.0, 0.0], vec![0.0, 1.0]],
-                "m",
+                &crate::rag::embed::NOMIC_V1,
                 "text",
                 90,
                 WriteMode::Refresh { generation: 3 },
@@ -865,6 +897,92 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[test]
+    fn a_write_embedded_under_a_scheme_the_collection_left_is_refused() {
+        let pool = tauri::async_runtime::block_on(test_pool());
+        tauri::async_runtime::block_on(seed_doc(&pool, "processing", 0));
+        let written = write_chunks(
+            &pool,
+            "d",
+            "c",
+            &recipe(),
+            &[vec![1.0, 0.0], vec![0.0, 1.0]],
+            &crate::rag::embed::GEMMA_300M,
+            "text",
+            90,
+            WriteMode::Ingest {
+                generation: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(written, Written::SchemeChanged);
+        tauri::async_runtime::block_on(async {
+            let chunks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM kb_chunks")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM kb_documents WHERE id = 'd'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!((chunks, status.as_str()), (0, "processing"));
+        });
+    }
+
+    /// Moves collection `c` to EmbeddingGemma during its first embed call, as
+    /// a background scheme switch would.
+    struct SwitchingEmbedder<'a> {
+        pool: &'a SqlitePool,
+        inner: crate::rag::embed::tests::RecordingEmbedder,
+    }
+
+    impl crate::rag::embed::Embedder for SwitchingEmbedder<'_> {
+        fn embed(
+            &self,
+            scheme: &crate::rag::embed::Scheme,
+            texts: &[String],
+        ) -> crate::error::AryaResult<Vec<Vec<f32>>> {
+            if self.inner.1.lock().unwrap().is_empty() {
+                tauri::async_runtime::block_on(
+                    sqlx::query("UPDATE kb_collections SET embed_scheme = ?1 WHERE id = 'c'")
+                        .bind(crate::rag::embed::GEMMA_300M.id)
+                        .execute(self.pool),
+                )
+                .unwrap();
+            }
+            self.inner.embed(scheme, texts)
+        }
+    }
+
+    #[test]
+    fn a_document_indexed_across_a_scheme_switch_is_stored_under_the_new_scheme() {
+        let pool = tauri::async_runtime::block_on(test_pool());
+        tauri::async_runtime::block_on(seed_library(&pool));
+        let embedder = SwitchingEmbedder {
+            pool: &pool,
+            inner: Default::default(),
+        };
+        refresh_document(
+            &pool,
+            "old",
+            std::path::Path::new("/tmp"),
+            &embedder,
+            &structured,
+        )
+        .unwrap();
+        assert_eq!(
+            *embedder.inner.1.lock().unwrap(),
+            ["nomic-embed-text", "embeddinggemma"]
+        );
+        let model: String = tauri::async_runtime::block_on(
+            sqlx::query_scalar("SELECT model FROM kb_chunks WHERE document_id = 'old'")
+                .fetch_one(&pool),
+        )
+        .unwrap();
+        assert_eq!(model, crate::rag::embed::GEMMA_300M.id);
     }
 
     #[test]
@@ -954,7 +1072,7 @@ mod tests {
             "c1",
             &chunks,
             &embeddings,
-            "nomic-embed-text",
+            &crate::rag::embed::NOMIC_V1,
             "text",
             1,
             WriteMode::Ingest { generation: None },
@@ -1004,7 +1122,7 @@ mod tests {
             "c",
             &flat(&[(None, "stale text")]),
             &[vec![1.0, 0.0]],
-            "m",
+            &crate::rag::embed::NOMIC_V1,
             "text",
             1,
             WriteMode::Ingest {
@@ -1032,7 +1150,7 @@ mod tests {
             "c",
             &flat(&[(None, "current text")]),
             &[vec![1.0, 0.0]],
-            "m",
+            &crate::rag::embed::NOMIC_V1,
             "text",
             1,
             WriteMode::Ingest {
@@ -1065,7 +1183,7 @@ mod tests {
             "c1",
             &flat(&[(None, "first")]),
             &emb,
-            "m",
+            &crate::rag::embed::NOMIC_V1,
             "text",
             1,
             WriteMode::Ingest { generation: None },
@@ -1077,7 +1195,7 @@ mod tests {
             "c1",
             &flat(&[(None, "second")]),
             &emb,
-            "m",
+            &crate::rag::embed::NOMIC_V1,
             "text",
             1,
             WriteMode::Ingest { generation: None },

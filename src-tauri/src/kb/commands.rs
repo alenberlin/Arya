@@ -65,13 +65,18 @@ pub async fn kb_create_collection(
         return Err("a collection name is required".into());
     }
     let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO kb_collections (id, name, description) VALUES (?1, ?2, ?3)")
-        .bind(&id)
-        .bind(name)
-        .bind(description.unwrap_or_default().trim())
-        .execute(&*pool)
-        .await
-        .map_err(crate::error::AryaError::from_display)?;
+    sqlx::query(
+        "INSERT INTO kb_collections (id, name, description, embed_scheme) VALUES (?1, ?2, ?3, ?4)",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(description.unwrap_or_default().trim())
+    // New collections start on the current default rather than being
+    // moved to it later.
+    .bind(super::embedding::KB_DEFAULT_SCHEME.id)
+    .execute(&*pool)
+    .await
+    .map_err(crate::error::AryaError::from_display)?;
     fetch_collection(&pool, &id).await
 }
 

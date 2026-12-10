@@ -392,18 +392,46 @@ mod runner {
         crate::kb::ingest::extract_with_ocr(ext, &bytes, app_data_dir)
     }
 
-    /// Re-indexes documents an older pipeline built, as the app does at launch,
-    /// so the score reflects the current pipeline rather than a stale index.
+    /// Moves collections to the default embedding scheme and re-indexes
+    /// documents an older pipeline built, as the app does at launch, so the
+    /// score reflects what the app runs rather than a stale index.
     fn bring_index_up_to_date(pool: &sqlx::SqlitePool, scratch: &Path) {
+        let embedder = crate::rag::embed::OllamaEmbedder::new(crate::provider::ollama_url());
+        let moved = crate::kb::embedding::reembed_outdated_blocking(pool, &embedder)
+            .unwrap_or_else(|e| panic!("could not move to the default scheme: {e}"));
+        eprintln!("moved {moved} chunks to the default scheme");
         let outdated =
             tauri::async_runtime::block_on(crate::kb::ingest::outdated_documents(pool)).unwrap();
-        let embedder = crate::rag::embed::OllamaEmbedder::new(crate::provider::ollama_url());
         for id in outdated {
             match crate::kb::ingest::refresh_document(pool, &id, scratch, &embedder, &in_process) {
                 Ok(()) => eprintln!("re-indexed {id}"),
                 Err(e) => eprintln!("could not re-index {id}: {e}"),
             }
         }
+    }
+
+    /// Moves the scratch collection to `ARYA_EVAL_SCHEME` (a scheme id) when
+    /// set, through the app's own staged switch, and returns the scheme scored.
+    fn switch_scheme(
+        pool: &sqlx::SqlitePool,
+        collection_id: &str,
+    ) -> &'static crate::rag::embed::Scheme {
+        if let Ok(id) = std::env::var("ARYA_EVAL_SCHEME") {
+            let target = crate::rag::embed::scheme_by_id(&id)
+                .unwrap_or_else(|| panic!("unknown embedding scheme {id:?}"));
+            let embedder = crate::rag::embed::OllamaEmbedder::new(crate::provider::ollama_url());
+            let started = std::time::Instant::now();
+            let moved = crate::kb::embedding::reembed_collection_blocking(
+                pool,
+                collection_id,
+                target,
+                &embedder,
+            )
+            .unwrap_or_else(|e| panic!("could not move to {id}: {e}"));
+            eprintln!("moved {moved} chunks to {id} in {:.0?}", started.elapsed());
+        }
+        tauri::async_runtime::block_on(crate::kb::embedding::collection_scheme(pool, collection_id))
+            .unwrap()
     }
 
     fn collection_id(pool: &sqlx::SqlitePool, name: &str) -> String {
@@ -673,6 +701,7 @@ mod runner {
         let pool = open_copy(&data, &scratch);
         let collection_id = collection_id(&pool, &collection);
         bring_index_up_to_date(&pool, &scratch);
+        let scheme = switch_scheme(&pool, &collection_id);
 
         let mut tally = Tally::default();
         for case in &cases {
@@ -735,7 +764,8 @@ mod runner {
         );
         let _ = writeln!(
             report,
-            "- Collection: {collection}; answer model: {model}; judge: {judge_model}"
+            "- Collection: {collection}; embedding: {}; answer model: {model}; judge: {judge_model}",
+            scheme.id
         );
         let _ = writeln!(
             report,

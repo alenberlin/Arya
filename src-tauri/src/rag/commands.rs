@@ -7,7 +7,8 @@ use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, State};
 
 use super::embed::{
-    embed, upgrade_stale_blocking, Embedder, Index, OllamaEmbedder, Purpose, EMBED_SCHEME,
+    embed, upgrade_stale_blocking, Embedder, OllamaEmbedder, Purpose, EMBED_SCHEME,
+    WORKSPACE_SCHEME,
 };
 use super::{blob_to_f32, chunk_text, cosine, f32_to_blob, SearchHit};
 
@@ -140,7 +141,7 @@ fn replace_index(
         if chunks.is_empty() {
             continue;
         }
-        let embeddings = embed(embedder, &chunks, Purpose::Document)?;
+        let embeddings = embed(embedder, WORKSPACE_SCHEME, &chunks, Purpose::Document)?;
         if embeddings.len() != chunks.len() {
             return Err(crate::error::AryaError::message(format!(
                 "embedding model returned {} rows for {} chunks",
@@ -247,11 +248,16 @@ fn search_with(
     // Chunks from an older embedding scheme are invisible to search until
     // re-embedded; doing it here keeps an existing index searchable after an
     // update without waiting for a manual reindex.
-    upgrade_stale_blocking(pool, Index::Workspace, embedder)?;
-    let query_embedding = embed(embedder, &[query.to_string()], Purpose::Query)?
-        .into_iter()
-        .next()
-        .ok_or("no embedding for query")?;
+    upgrade_stale_blocking(pool, embedder)?;
+    let query_embedding = embed(
+        embedder,
+        WORKSPACE_SCHEME,
+        &[query.to_string()],
+        Purpose::Query,
+    )?
+    .into_iter()
+    .next()
+    .ok_or("no embedding for query")?;
 
     // Each request owns its snapshot; deletion cannot republish a global cache.
     let chunks = load_chunks(pool)?;
@@ -582,7 +588,11 @@ mod tests {
     struct FailingEmbedder;
 
     impl Embedder for FailingEmbedder {
-        fn embed(&self, _texts: &[String]) -> crate::error::AryaResult<Vec<Vec<f32>>> {
+        fn embed(
+            &self,
+            _scheme: &crate::rag::embed::Scheme,
+            _texts: &[String],
+        ) -> crate::error::AryaResult<Vec<Vec<f32>>> {
             Err("embedding backend failed".into())
         }
     }
@@ -592,7 +602,11 @@ mod tests {
         note_id: String,
     }
     impl Embedder for DeletingEmbedder {
-        fn embed(&self, texts: &[String]) -> crate::error::AryaResult<Vec<Vec<f32>>> {
+        fn embed(
+            &self,
+            _scheme: &crate::rag::embed::Scheme,
+            texts: &[String],
+        ) -> crate::error::AryaResult<Vec<Vec<f32>>> {
             tauri::async_runtime::block_on(async {
                 sqlx::query("DELETE FROM notes WHERE id = ?1")
                     .bind(&self.note_id)

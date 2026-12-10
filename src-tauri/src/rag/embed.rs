@@ -1,32 +1,95 @@
-//! Local embedding client (Ollama) and the embedding scheme shared by the
+//! Local embedding client (Ollama) and the embedding schemes used by the
 //! workspace index (`rag_chunks`) and the Knowledge index (`kb_chunks`).
 //!
-//! nomic-embed-text v1.5 is trained with task prefixes: passages must be
-//! embedded as `search_document: …` and questions as `search_query: …`, or
-//! query and passage vectors land in mismatched regions of the space. Every
-//! stored chunk records the scheme it was embedded with ([`EMBED_SCHEME`]) in
-//! its `model` column, so retrieval only compares a query with passages
-//! embedded the same way, and chunks from an older scheme are re-embedded in
-//! place ([`upgrade_stale_blocking`]).
+//! A [`Scheme`] is a model together with the task prefixes it was trained
+//! with (nomic: `search_document: …` / `search_query: …`), or query and
+//! passage vectors land in mismatched regions of the space. Every embedding
+//! call names its scheme, so a model is never used with another's prefixes or
+//! dimension. Every stored chunk records its scheme id in its `model` column,
+//! so retrieval only compares a query with passages embedded the same way.
 
 use std::sync::Mutex;
 
 use serde_json::json;
 use sqlx::SqlitePool;
 
-pub const EMBED_MODEL: &str = "nomic-embed-text";
-/// Dimension of nomic-embed-text output; validated on every embed so a swapped
-/// model can't silently produce wrong-width vectors.
-pub const EMBED_DIM: usize = 768;
+/// An embedding model and the exact way text must be presented to it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Scheme {
+    /// Stored in each chunk's `model` column. Change it whenever anything that
+    /// changes vectors changes (model, prefixes, dimension).
+    pub id: &'static str,
+    /// The Ollama model name.
+    pub model: &'static str,
+    /// Output dimension, validated on every embed so a swapped model cannot
+    /// silently produce wrong-width vectors.
+    pub dim: usize,
+    query_prefix: &'static str,
+    document_prefix: &'static str,
+}
 
+impl Scheme {
+    /// The text exactly as this scheme's model must see it.
+    pub(crate) fn prepare(&self, text: &str, purpose: Purpose) -> String {
+        let prefix = match purpose {
+            Purpose::Document => self.document_prefix,
+            Purpose::Query => self.query_prefix,
+        };
+        format!("{prefix}{text}")
+    }
+}
+
+/// nomic-embed-text v1.5 with its search task prefixes.
+pub const NOMIC_V1: Scheme = Scheme {
+    id: "nomic-embed-text/search-prefix-v1",
+    model: "nomic-embed-text",
+    dim: 768,
+    query_prefix: "search_query: ",
+    document_prefix: "search_document: ",
+};
+
+/// Qwen3-Embedding 0.6B: an instruction on queries, plain documents (model
+/// card, Qwen/Qwen3-Embedding-0.6B).
+pub const QWEN3_06B: Scheme = Scheme {
+    id: "qwen3-embedding:0.6b/instruct-v1",
+    model: "qwen3-embedding:0.6b",
+    dim: 1024,
+    query_prefix: "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:",
+    document_prefix: "",
+};
+
+/// EmbeddingGemma 300M with its retrieval prompts (model card,
+/// google/embeddinggemma-300m). The title is part of the indexed text, so the
+/// prompt's title slot stays "none".
+pub const GEMMA_300M: Scheme = Scheme {
+    id: "embeddinggemma/search-v1",
+    model: "embeddinggemma",
+    dim: 768,
+    query_prefix: "task: search result | query: ",
+    document_prefix: "title: none | text: ",
+};
+
+/// Every scheme an index may be on.
+pub const SCHEMES: [&Scheme; 3] = [&NOMIC_V1, &QWEN3_06B, &GEMMA_300M];
+
+/// The scheme with this id, if it is one this build knows.
+pub fn scheme_by_id(id: &str) -> Option<&'static Scheme> {
+    SCHEMES.into_iter().find(|s| s.id == id)
+}
+
+/// The workspace index's scheme (notes, transcripts, dictations, sessions).
+pub(crate) const WORKSPACE_SCHEME: &Scheme = &NOMIC_V1;
+
+/// Turns texts into vectors with a scheme's model. Implementations must use
+/// `scheme.model` and return `scheme.dim`-wide rows; prefixes are applied by
+/// [`embed`] before this is called.
 pub trait Embedder: Send + Sync {
-    fn embed(&self, texts: &[String]) -> crate::error::AryaResult<Vec<Vec<f32>>>;
+    fn embed(&self, scheme: &Scheme, texts: &[String]) -> crate::error::AryaResult<Vec<Vec<f32>>>;
 }
 
 /// Embeds via Ollama's `/api/embed` endpoint. Free, offline, local.
 pub struct OllamaEmbedder {
     base_url: String,
-    model: String,
     client: reqwest::blocking::Client,
     timeout: std::time::Duration,
 }
@@ -35,7 +98,6 @@ impl OllamaEmbedder {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            model: EMBED_MODEL.to_string(),
             client: crate::http::blocking_client(),
             timeout: std::time::Duration::from_secs(120),
         }
@@ -58,7 +120,7 @@ impl OllamaEmbedder {
 }
 
 impl Embedder for OllamaEmbedder {
-    fn embed(&self, texts: &[String]) -> crate::error::AryaResult<Vec<Vec<f32>>> {
+    fn embed(&self, scheme: &Scheme, texts: &[String]) -> crate::error::AryaResult<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -66,9 +128,16 @@ impl Embedder for OllamaEmbedder {
             .client
             .post(format!("{}/api/embed", self.base_url))
             .timeout(self.timeout)
-            .json(&json!({ "model": self.model, "input": texts }))
+            .json(&json!({ "model": scheme.model, "input": texts }))
             .send()
-            .map_err(crate::error::AryaError::from_display)?
+            .map_err(crate::error::AryaError::from_display)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(crate::error::AryaError::message(format!(
+                "the embedding model {model} is not installed in Ollama; install it with `ollama pull {model}`",
+                model = scheme.model
+            )));
+        }
+        let response = response
             .error_for_status()
             .map_err(crate::error::AryaError::from_display)?;
         #[derive(serde::Deserialize, specta::Type)]
@@ -84,7 +153,7 @@ impl Embedder for OllamaEmbedder {
             || parsed
                 .embeddings
                 .iter()
-                .any(|row| row.len() != EMBED_DIM || row.iter().any(|v| !v.is_finite()))
+                .any(|row| row.len() != scheme.dim || row.iter().any(|v| !v.is_finite()))
         {
             return Err(
                 "embedding response has invalid row count, dimensions, or non-finite values".into(),
@@ -94,10 +163,8 @@ impl Embedder for OllamaEmbedder {
     }
 }
 
-/// Identity of the current embedding scheme, stored in each chunk's `model`
-/// column. Bump it whenever the model, prefixes or anything else that changes
-/// vectors changes.
-pub(crate) const EMBED_SCHEME: &str = "nomic-embed-text/search-prefix-v1";
+/// The workspace index's scheme id, stored in each `rag_chunks.model`.
+pub(crate) const EMBED_SCHEME: &str = WORKSPACE_SCHEME.id;
 
 /// What a text is embedded as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,98 +175,55 @@ pub(crate) enum Purpose {
     Query,
 }
 
-/// The text exactly as the embedding model must see it.
-pub(crate) fn with_prefix(text: &str, purpose: Purpose) -> String {
-    let prefix = match purpose {
-        Purpose::Document => "search_document: ",
-        Purpose::Query => "search_query: ",
-    };
-    format!("{prefix}{text}")
-}
-
-/// Embeds `texts` for `purpose` with the scheme's prefixes.
+/// Embeds `texts` for `purpose` with `scheme`'s model and prefixes.
 pub(crate) fn embed(
     embedder: &dyn Embedder,
+    scheme: &Scheme,
     texts: &[String],
     purpose: Purpose,
 ) -> crate::error::AryaResult<Vec<Vec<f32>>> {
-    let prefixed: Vec<String> = texts.iter().map(|t| with_prefix(t, purpose)).collect();
-    embedder.embed(&prefixed)
-}
-
-/// Which stored index an upgrade rewrites.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Index<'a> {
-    /// `kb_chunks`, optionally limited to one collection.
-    Knowledge { collection_id: Option<&'a str> },
-    /// `rag_chunks`: notes, transcripts, dictations and sessions.
-    Workspace,
+    let prepared: Vec<String> = texts.iter().map(|t| scheme.prepare(t, purpose)).collect();
+    embedder.embed(scheme, &prepared)
 }
 
 /// Chunks re-embedded per request and per transaction.
 const UPGRADE_BATCH: i64 = 32;
 
-/// Serialize upgrades per table so concurrent searches do not embed the same
-/// chunks twice.
-static KNOWLEDGE_UPGRADE: Mutex<()> = Mutex::new(());
+/// Serializes upgrades so concurrent searches do not embed the same chunks
+/// twice.
 static WORKSPACE_UPGRADE: Mutex<()> = Mutex::new(());
 
-async fn fetch_stale_batch(
-    pool: &SqlitePool,
-    index: Index<'_>,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
-    match index {
-        Index::Knowledge { collection_id } => {
-            sqlx::query_as(
-                "SELECT id, content FROM kb_chunks \
-                 WHERE model != ?1 AND (?2 IS NULL OR collection_id = ?2) LIMIT ?3",
-            )
-            .bind(EMBED_SCHEME)
-            .bind(collection_id)
-            .bind(UPGRADE_BATCH)
-            .fetch_all(pool)
-            .await
-        }
-        Index::Workspace => {
-            sqlx::query_as("SELECT id, content FROM rag_chunks WHERE model != ?1 LIMIT ?2")
-                .bind(EMBED_SCHEME)
-                .bind(UPGRADE_BATCH)
-                .fetch_all(pool)
-                .await
-        }
-    }
+async fn fetch_stale_batch(pool: &SqlitePool) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, content FROM rag_chunks WHERE model != ?1 LIMIT ?2")
+        .bind(EMBED_SCHEME)
+        .bind(UPGRADE_BATCH)
+        .fetch_all(pool)
+        .await
 }
 
-/// Re-embeds every chunk of `index` not on [`EMBED_SCHEME`]. Blocking: call
-/// off the async runtime. Returns how many chunks were upgraded.
+/// Re-embeds every workspace chunk (`rag_chunks`: notes, transcripts,
+/// dictations and sessions) not on [`EMBED_SCHEME`], in place. Blocking: call
+/// off the async runtime. Returns how many chunks were upgraded. (The
+/// Knowledge index moves schemes through a staged switch instead; see
+/// `kb::embedding`.)
 ///
 /// Content is unchanged, so keyword indexes need no update. Each batch is
 /// committed on its own: an interrupted upgrade resumes where it stopped.
 pub(crate) fn upgrade_stale_blocking(
     pool: &SqlitePool,
-    index: Index<'_>,
     embedder: &dyn Embedder,
 ) -> crate::error::AryaResult<usize> {
-    let (lock, update) = match index {
-        Index::Knowledge { .. } => (
-            &KNOWLEDGE_UPGRADE,
-            "UPDATE kb_chunks SET embedding = ?2, model = ?3 WHERE id = ?1 AND model != ?3",
-        ),
-        Index::Workspace => (
-            &WORKSPACE_UPGRADE,
-            "UPDATE rag_chunks SET embedding = ?2, model = ?3 WHERE id = ?1 AND model != ?3",
-        ),
-    };
-    let _serialized = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let update = "UPDATE rag_chunks SET embedding = ?2, model = ?3 WHERE id = ?1 AND model != ?3";
+    let _serialized = WORKSPACE_UPGRADE.lock().unwrap_or_else(|e| e.into_inner());
     let mut upgraded = 0;
     loop {
-        let rows = tauri::async_runtime::block_on(fetch_stale_batch(pool, index))
+        let rows = tauri::async_runtime::block_on(fetch_stale_batch(pool))
             .map_err(crate::error::AryaError::from_display)?;
         if rows.is_empty() {
             return Ok(upgraded);
         }
         let texts: Vec<String> = rows.iter().map(|(_, content)| content.clone()).collect();
-        let vectors = embed(embedder, &texts, Purpose::Document)?;
+        let vectors = embed(embedder, WORKSPACE_SCHEME, &texts, Purpose::Document)?;
         if vectors.len() != rows.len() {
             return Err("embedding model returned the wrong number of rows".into());
         }
@@ -232,30 +256,105 @@ pub(crate) fn upgrade_stale_blocking(
 pub(crate) mod tests {
     use super::*;
 
-    /// Records what it was asked to embed; returns `[len, 1.0]` per text.
+    /// Records what it was asked to embed (texts, and the model per call);
+    /// returns `[len, 1.0]` per text.
     #[derive(Default)]
-    pub(crate) struct RecordingEmbedder(pub Mutex<Vec<String>>);
+    pub(crate) struct RecordingEmbedder(pub Mutex<Vec<String>>, pub Mutex<Vec<String>>);
 
     impl Embedder for RecordingEmbedder {
-        fn embed(&self, texts: &[String]) -> crate::error::AryaResult<Vec<Vec<f32>>> {
+        fn embed(
+            &self,
+            scheme: &Scheme,
+            texts: &[String],
+        ) -> crate::error::AryaResult<Vec<Vec<f32>>> {
+            self.1.lock().unwrap().push(scheme.model.to_string());
             self.0.lock().unwrap().extend(texts.iter().cloned());
             Ok(texts.iter().map(|t| vec![t.len() as f32, 1.0]).collect())
         }
     }
 
     #[test]
+    fn a_model_ollama_does_not_have_is_named_with_how_to_install_it() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut request = [0; 8192];
+            let _ = stream.read(&mut request);
+            let body = r#"{"error":"model \"embeddinggemma\" not found, try pulling it first"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let error = OllamaEmbedder::new(endpoint)
+            .embed(&GEMMA_300M, &["x".into()])
+            .unwrap_err()
+            .to_string();
+        thread.join().unwrap();
+        assert!(error.contains("ollama pull embeddinggemma"), "{error}");
+    }
+
+    #[test]
+    fn each_scheme_formats_text_as_its_model_card_requires() {
+        assert_eq!(
+            QWEN3_06B.prepare("Soak almonds.", Purpose::Document),
+            "Soak almonds."
+        );
+        assert_eq!(
+            QWEN3_06B.prepare("how long?", Purpose::Query),
+            "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:how long?"
+        );
+        assert_eq!(
+            GEMMA_300M.prepare("Soak almonds.", Purpose::Document),
+            "title: none | text: Soak almonds."
+        );
+        assert_eq!(
+            GEMMA_300M.prepare("how long?", Purpose::Query),
+            "task: search result | query: how long?"
+        );
+        for scheme in SCHEMES {
+            assert_eq!(scheme_by_id(scheme.id).map(|s| s.id), Some(scheme.id));
+        }
+        assert!(
+            scheme_by_id("nomic-embed-text").is_none(),
+            "legacy ids are not schemes"
+        );
+    }
+
+    #[test]
+    fn the_embedder_is_asked_for_the_scheme_s_own_model() {
+        let embedder = RecordingEmbedder::default();
+        embed(&embedder, &GEMMA_300M, &["a".into()], Purpose::Query).unwrap();
+        embed(&embedder, &NOMIC_V1, &["b".into()], Purpose::Document).unwrap();
+        assert_eq!(
+            *embedder.1.lock().unwrap(),
+            ["embeddinggemma", "nomic-embed-text"]
+        );
+    }
+
+    #[test]
     fn passages_and_questions_get_the_model_s_task_prefixes() {
         assert_eq!(
-            with_prefix("Soak almonds.", Purpose::Document),
+            NOMIC_V1.prepare("Soak almonds.", Purpose::Document),
             "search_document: Soak almonds."
         );
         assert_eq!(
-            with_prefix("how long to soak?", Purpose::Query),
+            NOMIC_V1.prepare("how long to soak?", Purpose::Query),
             "search_query: how long to soak?"
         );
         let embedder = RecordingEmbedder::default();
-        embed(&embedder, &["a".into(), "b".into()], Purpose::Document).unwrap();
-        embed(&embedder, &["q".into()], Purpose::Query).unwrap();
+        embed(
+            &embedder,
+            &NOMIC_V1,
+            &["a".into(), "b".into()],
+            Purpose::Document,
+        )
+        .unwrap();
+        embed(&embedder, &NOMIC_V1, &["q".into()], Purpose::Query).unwrap();
         assert_eq!(
             *embedder.0.lock().unwrap(),
             [

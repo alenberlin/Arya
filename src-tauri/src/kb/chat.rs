@@ -1075,14 +1075,15 @@ mod tests {
     #[ignore = "requires a local Ollama with nomic-embed-text + the chat model"]
     #[test]
     fn real_grounded_answer_carries_the_document_fact() {
-        use crate::kb::embedding::{embed, Purpose, INDEX_VERSION};
+        use crate::kb::embedding::{embed, Purpose};
         use crate::rag::embed::OllamaEmbedder;
+        use crate::rag::embed::NOMIC_V1;
         use crate::vecmath::f32_to_blob;
 
         let pool = tauri::async_runtime::block_on(test_pool());
         let fact = "The office guest WiFi password is banana-hotel-42.";
         let embedder = OllamaEmbedder::new(crate::provider::ollama_url());
-        let emb = embed(&embedder, &[fact.to_string()], Purpose::Document)
+        let emb = embed(&embedder, &NOMIC_V1, &[fact.to_string()], Purpose::Document)
             .expect("embed")
             .remove(0);
 
@@ -1104,7 +1105,7 @@ mod tests {
             )
             .bind(fact)
             .bind(f32_to_blob(&emb))
-            .bind(INDEX_VERSION)
+            .bind(NOMIC_V1.id)
             .execute(&pool)
             .await
             .unwrap();
