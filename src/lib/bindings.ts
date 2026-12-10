@@ -640,6 +640,10 @@ export type KbHit = {
 	filename: string,
 	page: number | null,
 	content: string,
+	/**
+	 *  Fused (RRF) relevance. After reranking, hits are ordered by the
+	 *  cross-encoder instead, so this is no longer descending.
+	 */
 	score: number | null,
 	/**  The passage this chunk is a search key for; `None` for legacy chunks. */
 	passageId: string | null,

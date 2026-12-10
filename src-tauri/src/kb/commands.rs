@@ -395,6 +395,7 @@ async fn delete_document_inner(pool: &SqlitePool, id: &str) -> crate::error::Ary
 #[specta::specta]
 #[tauri::command]
 pub async fn kb_search(
+    app: AppHandle,
     pool: State<'_, SqlitePool>,
     collection_id: String,
     query: String,
@@ -402,7 +403,8 @@ pub async fn kb_search(
 ) -> crate::error::AryaResult<Vec<super::retrieve::KbHit>> {
     let limit = limit.unwrap_or(8).clamp(1, 50) as usize;
     let pool = pool.inner().clone();
-    super::retrieve::search(&pool, &collection_id, &query, limit).await
+    let reranker = super::rerank::shared(app.path().app_data_dir());
+    super::retrieve::search(&pool, &collection_id, &query, limit, reranker).await
 }
 
 /// Cancel pending/running ingestion. The original staged file is retained for retry.

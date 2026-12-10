@@ -434,6 +434,50 @@ mod runner {
             .unwrap()
     }
 
+    /// The production cross-encoder, unless `ARYA_EVAL_RERANK=0`. Loaded here
+    /// directly and strict: a missing model, a failed load or a scoring error
+    /// fails the run, where the app would quietly fall back to fused order and
+    /// the report would claim reranking that never happened.
+    fn reranker(data: &Path) -> (std::sync::Arc<dyn crate::kb::rerank::Rerank>, &'static str) {
+        use crate::kb::rerank::{NoRerank, Rerank, Scorer};
+        if std::env::var("ARYA_EVAL_RERANK").as_deref() == Ok("0") {
+            return (std::sync::Arc::new(NoRerank), "off");
+        }
+        struct Strict(std::sync::Mutex<crate::kb::cross_encoder::CrossEncoder>);
+        impl Rerank for Strict {
+            fn scores(&self, query: &str, passages: &[String]) -> Option<Vec<f32>> {
+                Some(
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .score(query, passages)
+                        .unwrap_or_else(|e| panic!("reranking failed: {e}")),
+                )
+            }
+        }
+        let dir = crate::kb::rerank::models_dir(data);
+        let model = crate::kb::cross_encoder::CrossEncoder::load(&dir).unwrap_or_else(|e| {
+            panic!(
+                "could not load the reranker from {}: {e} — run one Knowledge search in the \
+                 app to fetch it, or set ARYA_EVAL_RERANK=0",
+                dir.display()
+            )
+        });
+        (
+            std::sync::Arc::new(Strict(std::sync::Mutex::new(model))),
+            crate::kb::cross_encoder::MODEL_ID,
+        )
+    }
+
+    /// Nearest-rank percentile; 0 for no samples.
+    fn percentile(samples: &mut [f64], p: f64) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[((samples.len() as f64 - 1.0) * p).round() as usize]
+    }
+
     fn collection_id(pool: &sqlx::SqlitePool, name: &str) -> String {
         tauri::async_runtime::block_on(
             sqlx::query_scalar::<_, String>("SELECT id FROM kb_collections WHERE name = ?1")
@@ -702,18 +746,33 @@ mod runner {
         let collection_id = collection_id(&pool, &collection);
         bring_index_up_to_date(&pool, &scratch);
         let scheme = switch_scheme(&pool, &collection_id);
+        let (reranker, reranker_label) = reranker(&data);
 
         let mut tally = Tally::default();
+        let mut search_ms: Vec<f64> = Vec::new();
+        // One untimed search first: Metal compiles its kernels on first use,
+        // a one-off cost no later question pays.
+        tauri::async_runtime::block_on(retrieve::search(
+            &pool,
+            &collection_id,
+            "warm-up",
+            RETRIEVAL_DEPTH,
+            reranker.clone(),
+        ))
+        .expect("warm-up retrieval");
         for case in &cases {
             let mut row = format!("| {} | {:?} |", case.id, case.kind);
             if case.kind == CaseKind::Lookup {
+                let started = std::time::Instant::now();
                 let hits = tauri::async_runtime::block_on(retrieve::search(
                     &pool,
                     &collection_id,
                     &case.question,
                     RETRIEVAL_DEPTH,
+                    reranker.clone(),
                 ))
                 .expect("retrieval");
+                search_ms.push(started.elapsed().as_secs_f64() * 1000.0);
                 let run: Vec<bool> = hits
                     .iter()
                     .map(|h| {
@@ -738,6 +797,7 @@ mod runner {
                     &case.question,
                     &[],
                     Some(model.clone()),
+                    reranker.clone(),
                 ) {
                     Ok(trace) => {
                         let verdict = evaluate_answer(case, &trace, &judge_model, &mut tally);
@@ -764,7 +824,7 @@ mod runner {
         );
         let _ = writeln!(
             report,
-            "- Collection: {collection}; embedding: {}; answer model: {model}; judge: {judge_model}",
+            "- Collection: {collection}; embedding: {}; reranker: {reranker_label}; answer model: {model}; judge: {judge_model}",
             scheme.id
         );
         let _ = writeln!(
@@ -777,7 +837,13 @@ mod runner {
             let _ = writeln!(report, "- Recall@{k}: {:.3}", recall_at(runs, k));
         }
         let _ = writeln!(report, "- MRR: {:.3}", mean_reciprocal_rank(runs));
-        let _ = writeln!(report, "- nDCG@10: {:.3}\n", mean_ndcg_at(runs, 10));
+        let _ = writeln!(report, "- nDCG@10: {:.3}", mean_ndcg_at(runs, 10));
+        let _ = writeln!(
+            report,
+            "- Search latency (embed + hybrid + rerank): p50 {:.0} ms, p95 {:.0} ms\n",
+            percentile(&mut search_ms, 0.50),
+            percentile(&mut search_ms, 0.95)
+        );
         if !retrieval_only {
             let t = &tally;
             let _ = writeln!(report, "## Answers\n");

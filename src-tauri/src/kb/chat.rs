@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
+use super::rerank::Rerank;
 use super::retrieve::KbHit;
 
 /// The guardrail that keeps answers grounded — while still producing a real,
@@ -184,6 +185,7 @@ pub async fn kb_get_messages(
 #[specta::specta]
 #[tauri::command]
 pub async fn kb_ask(
+    app: AppHandle,
     pool: State<'_, SqlitePool>,
     session_id: String,
     query: String,
@@ -202,6 +204,7 @@ pub async fn kb_ask(
             .ok_or("chat session not found")?;
 
     let history = conversation_context(&pool, &session_id).await?;
+    let reranker = super::rerank::shared(app.path().app_data_dir());
 
     // Retrieve + answer off the async runtime; only persist once it succeeds so
     // a failed answer never leaves a dangling question in the history.
@@ -211,7 +214,7 @@ pub async fn kb_ask(
         let collection_id = collection_id.clone();
         let query = query.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            answer_with_context(&pool, &collection_id, &query, &history, model)
+            answer_with_context(&pool, &collection_id, &query, &history, model, reranker)
         })
         .await
         .map_err(crate::error::AryaError::from_display)??
@@ -279,7 +282,14 @@ fn answer_blocking(
     query: &str,
     model: Option<String>,
 ) -> crate::error::AryaResult<(String, Vec<Citation>)> {
-    answer_with_context(pool, collection_id, query, &[], model)
+    answer_with_context(
+        pool,
+        collection_id,
+        query,
+        &[],
+        model,
+        super::rerank::tests::off(),
+    )
 }
 
 /// Recent conversation is context, never a substitute for retrieved evidence.
@@ -302,8 +312,9 @@ fn answer_with_context(
     query: &str,
     history: &[(String, String)],
     model: Option<String>,
+    reranker: std::sync::Arc<dyn Rerank>,
 ) -> crate::error::AryaResult<(String, Vec<Citation>)> {
-    answer_traced(pool, collection_id, query, history, model)
+    answer_traced(pool, collection_id, query, history, model, reranker)
         .map(|trace| (trace.answer, trace.citations))
 }
 
@@ -328,6 +339,7 @@ pub(crate) fn answer_traced(
     query: &str,
     history: &[(String, String)],
     model: Option<String>,
+    reranker: std::sync::Arc<dyn Rerank>,
 ) -> crate::error::AryaResult<AnswerTrace> {
     let model = model.unwrap_or_else(|| crate::translate::DEFAULT_LOCAL_MODEL.to_string());
     let num_ctx = model_context_window(&model);
@@ -349,6 +361,7 @@ pub(crate) fn answer_traced(
         collection_id,
         &retrieval_query,
         RETRIEVE_K,
+        reranker,
     ))?;
     let hits = tauri::async_runtime::block_on(super::retrieve::expand_to_passages(pool, hits))?;
     if hits.is_empty() {

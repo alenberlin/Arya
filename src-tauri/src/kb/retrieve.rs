@@ -13,6 +13,7 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 
 use super::embedding::Scheme;
+use super::rerank::{Rerank, RERANK_DEPTH};
 use crate::rag::embed::{Embedder, OllamaEmbedder};
 use crate::vecmath::{blob_to_f32, cosine};
 
@@ -43,6 +44,8 @@ pub struct KbHit {
     pub filename: String,
     pub page: Option<i64>,
     pub content: String,
+    /// Fused (RRF) relevance. After reranking, hits are ordered by the
+    /// cross-encoder instead, so this is no longer descending.
     pub score: f32,
     /// The passage this chunk is a search key for; `None` for legacy chunks.
     pub passage_id: Option<String>,
@@ -65,15 +68,17 @@ struct ChunkRow {
     heading_path: String,
 }
 
-/// Search one collection for the `limit` most relevant chunks. Awaited
-/// directly from Tauri commands — keeping it async lets the two SQL legs chain
-/// without nested `block_on`, which would otherwise spin up an extra runtime
-/// per call and could deadlock against the worker pool.
-pub async fn search(
+/// Search one collection for the `limit` most relevant chunks, reordered by
+/// `reranker` when it is ready. Awaited directly from Tauri commands — keeping
+/// it async lets the two SQL legs chain without nested `block_on`, which would
+/// otherwise spin up an extra runtime per call and could deadlock against the
+/// worker pool.
+pub(crate) async fn search(
     pool: &SqlitePool,
     collection_id: &str,
     query: &str,
     limit: usize,
+    reranker: std::sync::Arc<dyn Rerank>,
 ) -> crate::error::AryaResult<Vec<KbHit>> {
     search_at(
         pool,
@@ -82,6 +87,7 @@ pub async fn search(
         limit,
         crate::provider::ollama_url(),
         std::time::Duration::from_secs(120),
+        reranker,
     )
     .await
 }
@@ -93,10 +99,16 @@ async fn search_at(
     limit: usize,
     endpoint: String,
     timeout: std::time::Duration,
+    reranker: std::sync::Arc<dyn Rerank>,
 ) -> crate::error::AryaResult<Vec<KbHit>> {
-    search_with(pool, collection_id, query, limit, move || {
-        Box::new(OllamaEmbedder::new(endpoint.clone()).with_timeout(timeout))
-    })
+    search_with(
+        pool,
+        collection_id,
+        query,
+        limit,
+        move || Box::new(OllamaEmbedder::new(endpoint.clone()).with_timeout(timeout)),
+        reranker,
+    )
     .await
 }
 
@@ -109,6 +121,7 @@ async fn search_with(
     query: &str,
     limit: usize,
     make_embedder: impl Fn() -> Box<dyn Embedder> + Send + Sync + Clone + 'static,
+    reranker: std::sync::Arc<dyn Rerank>,
 ) -> crate::error::AryaResult<Vec<KbHit>> {
     let limit = limit.clamp(1, 50);
     let query = query.trim();
@@ -151,7 +164,23 @@ async fn search_with(
         // leg still surfaces, bounded so fusion stays cheap.
         let pool_size = (limit * 5).max(20);
         let fts_ranked = fts_search(pool, collection_id, scheme, query, pool_size as i64).await?;
-        return Ok(rank(&rows, &query_vec, &fts_ranked, pool_size, limit));
+        // The reranker always sees a full candidate set, however few hits
+        // the caller wants; without it the first `limit` are today's order.
+        let candidates = rank(
+            &rows,
+            &query_vec,
+            &fts_ranked,
+            pool_size,
+            limit.max(RERANK_DEPTH),
+        );
+        let owned_query = query.to_string();
+        let mut hits = tauri::async_runtime::spawn_blocking(move || {
+            super::rerank::apply(candidates, &owned_query, reranker.as_ref())
+        })
+        .await
+        .map_err(crate::error::AryaError::from_display)?;
+        hits.truncate(limit);
+        return Ok(hits);
     }
     Ok(Vec::new())
 }
@@ -438,7 +467,9 @@ mod tests {
             let shared = shared.clone();
             move || Box::new(shared.clone()) as Box<dyn Embedder>
         };
-        let hits = search_with(&pool, "c1", "q?", 5, make).await.unwrap();
+        let hits = search_with(&pool, "c1", "q?", 5, make, crate::kb::rerank::tests::off())
+            .await
+            .unwrap();
         let ids: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
         assert_eq!(ids, ["gemma"]);
         assert_eq!(*shared.0 .1.lock().unwrap(), ["embeddinggemma"]);
@@ -446,6 +477,78 @@ mod tests {
             *shared.0 .0.lock().unwrap(),
             ["task: search result | query: q?"]
         );
+    }
+
+    #[tokio::test]
+    async fn the_reranker_orders_the_candidates_and_the_limit_applies_after() {
+        use crate::kb::rerank::tests::TableRerank;
+        let pool = crate::db::test_pool().await;
+        sqlx::query("INSERT INTO kb_collections (id, name, embed_scheme) VALUES ('c1', 'C', ?1)")
+            .bind(NOMIC_V1.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO kb_documents (id, collection_id, filename, status) \
+             VALUES ('d', 'c1', 'Book.pdf', 'ready')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let question_len = NOMIC_V1
+            .prepare("q?", super::super::embedding::Purpose::Query)
+            .len() as f32;
+        // Vector order: a (exact direction), b, c (furthest). The reranker
+        // prefers c, then b.
+        for (id, y) in [("a", 0.0f32), ("b", 0.2), ("c", 0.4)] {
+            sqlx::query(
+                "INSERT INTO kb_chunks (id, collection_id, document_id, ordinal, content, embedding, model, heading_path) \
+                 VALUES (?1, 'c1', 'd', 0, ?2, ?3, ?4, 'H')",
+            )
+            .bind(id)
+            .bind(format!("passage {id}"))
+            .bind(crate::vecmath::f32_to_blob(&[question_len, 1.0 + y]))
+            .bind(NOMIC_V1.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let make = move || Box::new(Shared::default()) as Box<dyn Embedder>;
+
+        let off = std::sync::Arc::new(TableRerank {
+            absent: true,
+            ..Default::default()
+        });
+        let fused = search_with(&pool, "c1", "q?", 2, make, off.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            fused
+                .iter()
+                .map(|h| h.chunk_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        // The reranker saw every candidate, not just the two returned.
+        assert_eq!(off.seen.lock().unwrap().len(), 3);
+
+        let on = std::sync::Arc::new(TableRerank {
+            table: vec![("passage c".into(), 2.0), ("passage b".into(), 1.0)],
+            ..Default::default()
+        });
+        let hits = search_with(&pool, "c1", "q?", 2, make, on.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.chunk_id.as_str()).collect::<Vec<_>>(),
+            ["c", "b"]
+        );
+        assert!(on
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|t| t.starts_with("H\npassage ")));
     }
 
     #[test]
@@ -486,6 +589,7 @@ mod tests {
                 } else {
                     std::time::Duration::from_secs(2)
                 },
+                crate::kb::rerank::tests::off(),
             )
             .await;
             if slow {
@@ -891,9 +995,14 @@ mod tests {
         });
 
         // No keyword overlap with "revenue/grew/twenty" — pure semantic match.
-        let hits =
-            tauri::async_runtime::block_on(search(&pool, "c1", "how much did sales increase?", 3))
-                .unwrap();
+        let hits = tauri::async_runtime::block_on(search(
+            &pool,
+            "c1",
+            "how much did sales increase?",
+            3,
+            crate::kb::rerank::tests::off(),
+        ))
+        .unwrap();
         assert!(!hits.is_empty(), "expected retrieval hits");
         assert!(
             hits[0].content.contains("revenue"),

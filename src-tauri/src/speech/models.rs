@@ -134,6 +134,44 @@ pub async fn download_verified_with_progress<F: Fn(u64, u64)>(
     name: &str,
     on_progress: F,
 ) -> Result<(), SpeechError> {
+    download_verified_with_limits(
+        url,
+        target,
+        expected_sha256,
+        name,
+        DownloadLimits::SPEECH,
+        on_progress,
+    )
+    .await
+}
+
+/// Size and time bounds for one model download.
+#[derive(Debug, Clone, Copy)]
+pub struct DownloadLimits {
+    /// Larger bodies are refused before and during the transfer.
+    pub max_bytes: u64,
+    /// Cap on the whole transfer; `None` for files too large to bound by a
+    /// fixed time, which then rely on the 30 s read-stall timeout alone.
+    pub total_timeout: Option<Duration>,
+}
+
+impl DownloadLimits {
+    /// The bounds speech models have always used.
+    pub const SPEECH: Self = Self {
+        max_bytes: 2 * 1024 * 1024 * 1024,
+        total_timeout: Some(Duration::from_secs(600)),
+    };
+}
+
+/// As [`download_verified_with_progress`], within `limits`.
+pub async fn download_verified_with_limits<F: Fn(u64, u64)>(
+    url: &str,
+    target: &Path,
+    expected_sha256: &str,
+    name: &str,
+    limits: DownloadLimits,
+    on_progress: F,
+) -> Result<(), SpeechError> {
     let active = flight(target);
     let _guard = tokio::select! {
         guard = active.lock.lock() => guard,
@@ -148,10 +186,13 @@ pub async fn download_verified_with_progress<F: Fn(u64, u64)>(
     }
     let partial = target.with_extension(format!("partial-{}", uuid::Uuid::new_v4()));
     let transfer = async {
-        let client = reqwest::Client::builder()
+        let mut client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(600))
+            .read_timeout(Duration::from_secs(30));
+        if let Some(total) = limits.total_timeout {
+            client = client.timeout(total);
+        }
+        let client = client
             .build()
             .map_err(|e| SpeechError::Download(e.to_string()))?;
         let response = client
@@ -162,8 +203,7 @@ pub async fn download_verified_with_progress<F: Fn(u64, u64)>(
             .error_for_status()
             .map_err(|e| SpeechError::Download(e.to_string()))?;
         let total = response.content_length().unwrap_or(0);
-        const MAX_MODEL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-        if total > MAX_MODEL_BYTES {
+        if total > limits.max_bytes {
             return Err(SpeechError::Download("Model exceeds download limit".into()));
         }
         let mut file = tokio::fs::File::create(&partial).await?;
@@ -173,7 +213,7 @@ pub async fn download_verified_with_progress<F: Fn(u64, u64)>(
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| SpeechError::Download(e.to_string()))?;
             received += chunk.len() as u64;
-            if received > MAX_MODEL_BYTES {
+            if received > limits.max_bytes {
                 return Err(SpeechError::Download("Model exceeds download limit".into()));
             }
             hasher.update(&chunk);
@@ -359,6 +399,48 @@ mod tests {
         assert!(!slow.exists());
         assert!(fast.exists());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_size_limit_is_the_callers_and_bodies_above_it_are_refused() {
+        let dir = std::env::temp_dir().join(format!("arya-limit-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let body: &'static [u8] = b"ten bytes!";
+        let hash = format!("{:x}", Sha256::digest(body));
+        let small = DownloadLimits {
+            max_bytes: 4,
+            total_timeout: None,
+        };
+        let refused = dir.join("refused.bin");
+        let err = download_verified_with_limits(
+            &server(body, Duration::ZERO),
+            &refused,
+            &hash,
+            "t",
+            small,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds download limit"), "{err}");
+        assert!(!refused.exists());
+        let roomy = DownloadLimits {
+            max_bytes: 100,
+            total_timeout: None,
+        };
+        let kept = dir.join("kept.bin");
+        download_verified_with_limits(
+            &server(body, Duration::ZERO),
+            &kept,
+            &hash,
+            "t",
+            roomy,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), body);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

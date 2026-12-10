@@ -14,6 +14,7 @@ pub mod chat;
 mod chunk;
 mod cite;
 pub mod commands;
+pub(crate) mod cross_encoder;
 pub(crate) mod embedding;
 mod pdf_layout;
 // Measurement harness only (`make rag-eval`); never part of the shipped app.
@@ -23,6 +24,7 @@ pub mod extract;
 pub mod extract_worker;
 pub mod ingest;
 pub mod ocr;
+pub(crate) mod rerank;
 pub mod retrieve;
 
 use serde::Serialize;
