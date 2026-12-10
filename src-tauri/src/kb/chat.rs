@@ -367,10 +367,14 @@ pub(crate) fn answer_traced(
         pool,
         collection_id,
         &retrieval_query,
-        RETRIEVE_K,
+        // Twice what the model gets, so passages dropped as near-duplicates
+        // are replaced by the next distinct ones.
+        RETRIEVE_K * 2,
         reranker,
     ))?;
     let hits = tauri::async_runtime::block_on(super::retrieve::expand_to_passages(pool, hits))?;
+    let mut hits = super::retrieve::drop_near_duplicates(hits);
+    hits.truncate(RETRIEVE_K);
     if no_evidence(&hits) {
         return Ok(AnswerTrace {
             answer: NOT_FOUND.to_string(),

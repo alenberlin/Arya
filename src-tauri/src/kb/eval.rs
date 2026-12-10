@@ -469,6 +469,42 @@ mod runner {
         )
     }
 
+    /// What the model would read for a lookup, as the chat builds it (top 20
+    /// expanded to passages, near-duplicates dropped, first 10), compared with
+    /// the same context without dropping duplicates. The answer counts as
+    /// present when any passage holds the quote, in whichever book, since a
+    /// reprinted passage answers equally well.
+    fn context_check(
+        pool: &sqlx::SqlitePool,
+        case: &GoldenCase,
+        hits: Vec<crate::kb::retrieve::KbHit>,
+        tally: &mut Tally,
+    ) {
+        const MODEL_PASSAGES: usize = 10;
+        let passages =
+            tauri::async_runtime::block_on(retrieve::expand_to_passages(pool, hits)).unwrap();
+        let mut plain = passages.clone();
+        plain.truncate(MODEL_PASSAGES);
+        let mut deduped = retrieve::drop_near_duplicates(passages.clone());
+        let dropped = passages.len() - deduped.len();
+        deduped.truncate(MODEL_PASSAGES);
+        let holds = |context: &[crate::kb::retrieve::KbHit]| {
+            context.iter().any(|h| {
+                case.evidence.iter().any(|e| {
+                    let anywhere = Evidence {
+                        document: h.filename.clone(),
+                        ..e.clone()
+                    };
+                    holds_evidence(&h.filename, &h.content, &anywhere)
+                })
+            })
+        };
+        tally.context_duplicates += dropped;
+        tally.context_with_duplicates_dropped += usize::from(dropped > 0);
+        tally.context_holds_answer += usize::from(holds(&deduped));
+        tally.context_holds_answer_without_dedupe += usize::from(holds(&plain));
+    }
+
     /// The best cross-encoder score among `hits`, for calibrating the gate.
     fn best_score(hits: &[crate::kb::retrieve::KbHit]) -> String {
         hits.iter()
@@ -524,6 +560,13 @@ mod runner {
     #[derive(Default)]
     struct Tally {
         lookup_runs: Vec<Vec<bool>>,
+        /// Passages dropped as near-duplicates from the model's context, and
+        /// lookups whose context holds the answer (any book) with / without
+        /// that step.
+        context_duplicates: usize,
+        context_with_duplicates_dropped: usize,
+        context_holds_answer: usize,
+        context_holds_answer_without_dedupe: usize,
         /// Whether the evidence gate abstained, per lookup / unanswerable case.
         gate_lookup: Vec<bool>,
         gate_unanswerable: Vec<bool>,
@@ -811,6 +854,7 @@ mod runner {
                     .map_or("miss".into(), |p| (p + 1).to_string());
                 let gated = crate::kb::rerank::lacks_evidence(&hits);
                 tally.gate_lookup.push(gated);
+                context_check(&pool, case, hits.clone(), &mut tally);
                 let _ = write!(
                     row,
                     " rank {rank} best {} gated={gated} |",
@@ -873,6 +917,14 @@ mod runner {
             "- Search latency (embed + hybrid + rerank): p50 {:.0} ms, p95 {:.0} ms",
             percentile(&mut search_ms, 0.50),
             percentile(&mut search_ms, 0.95)
+        );
+        let _ = writeln!(
+            report,
+            "- Model context: {} near-duplicate passages dropped across {} questions; answer present in {} (without dropping: {})",
+            tally.context_duplicates,
+            tally.context_with_duplicates_dropped,
+            pct(tally.context_holds_answer, runs.len()),
+            pct(tally.context_holds_answer_without_dedupe, runs.len()),
         );
         let count = |v: &[bool]| v.iter().filter(|&&g| g).count();
         let _ = writeln!(

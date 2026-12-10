@@ -389,6 +389,49 @@ impl ChunkCache {
 /// The app's chunk cache.
 static CHUNKS: ChunkCache = ChunkCache::new();
 
+/// Word run length for comparing passages: long enough that shared phrasing
+/// ("soak the almonds overnight") is not mistaken for duplication.
+const SHINGLE_WORDS: usize = 5;
+/// Share of the smaller passage's word runs found in a better-ranked one
+/// above which it is a duplicate: catches a recipe reprinted in another book
+/// and an excerpt of a longer passage, while passages on one topic survive.
+const DUPLICATE_OVERLAP: f64 = 0.8;
+
+fn shingles(text: &str) -> std::collections::HashSet<Vec<String>> {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if words.len() < SHINGLE_WORDS {
+        return std::iter::once(words).collect();
+    }
+    words
+        .windows(SHINGLE_WORDS)
+        .map(<[String]>::to_vec)
+        .collect()
+}
+
+/// Drops hits whose text is mostly already present in a better-ranked hit,
+/// keeping rank order. The Satvic books reprint recipes across volumes: 19 of
+/// 48 golden questions had such near-copies among their top 20, each taking
+/// a context slot the model could use for something new.
+pub(crate) fn drop_near_duplicates(hits: Vec<KbHit>) -> Vec<KbHit> {
+    let mut kept: Vec<(KbHit, std::collections::HashSet<Vec<String>>)> = Vec::new();
+    for hit in hits {
+        let own = shingles(&hit.content);
+        let duplicate = kept.iter().any(|(_, other)| {
+            let shared = own.intersection(other).count();
+            let smaller = own.len().min(other.len()).max(1);
+            shared as f64 / smaller as f64 >= DUPLICATE_OVERLAP
+        });
+        if !duplicate {
+            kept.push((hit, own));
+        }
+    }
+    kept.into_iter().map(|(hit, _)| hit).collect()
+}
+
 /// The collection's searchable chunks: of `ready` documents, embedded with
 /// `scheme` — the one the question was embedded with.
 async fn load_chunks(
@@ -808,6 +851,81 @@ mod tests {
         // Single-letter tokens and pure punctuation are dropped.
         assert_eq!(fts_match_query("a b"), None);
         assert_eq!(fts_match_query("...,,,"), None);
+    }
+
+    fn passage(id: &str, filename: &str, content: &str) -> KbHit {
+        KbHit {
+            filename: filename.into(),
+            content: content.into(),
+            ..row_hit(id)
+        }
+    }
+
+    fn row_hit(id: &str) -> KbHit {
+        KbHit {
+            chunk_id: id.into(),
+            document_id: "d".into(),
+            filename: "f.pdf".into(),
+            page: None,
+            content: String::new(),
+            score: 0.0,
+            passage_id: None,
+            heading_path: String::new(),
+            page_end: None,
+            rerank_score: None,
+        }
+    }
+
+    const RECIPE: &str = "Soak the almonds overnight in water then peel them and blend with \
+        three cups of fresh water until smooth and creamy before straining";
+
+    #[test]
+    fn a_passage_repeated_in_another_book_is_handed_over_once() {
+        let hits = vec![
+            passage("a", "Book 1.pdf", RECIPE),
+            passage(
+                "b",
+                "Book 2.pdf",
+                "Lemon water in the morning wakes up digestion gently",
+            ),
+            passage("c", "Book 2.pdf", &RECIPE.to_uppercase()),
+        ];
+        let kept = drop_near_duplicates(hits);
+        assert_eq!(
+            kept.iter().map(|h| h.chunk_id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn a_passage_mostly_contained_in_a_better_ranked_one_is_dropped() {
+        let excerpt = RECIPE
+            .split_whitespace()
+            .take(14)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let kept = drop_near_duplicates(vec![
+            passage("full", "Book 1.pdf", RECIPE),
+            passage("excerpt", "Book 3.pdf", &excerpt),
+        ]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].chunk_id, "full");
+    }
+
+    #[test]
+    fn passages_that_merely_share_a_topic_are_all_kept() {
+        let kept = drop_near_duplicates(vec![
+            passage("a", "Book 1.pdf", RECIPE),
+            passage(
+                "b",
+                "Book 1.pdf",
+                "Soak the almonds overnight; the soaked almonds then keep for two days in the fridge \
+                 and make a quick snack with dates",
+            ),
+            passage("c", "Book 1.pdf", "Ghee"),
+            passage("d", "Book 1.pdf", "Jaggery"),
+        ]);
+        assert_eq!(kept.len(), 4);
     }
 
     #[test]
