@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Manager, State};
 
+use super::mode::{choose_mode, AnswerMode};
 use super::rerank::Rerank;
 use super::retrieve::KbHit;
 
@@ -37,6 +38,9 @@ const SYSTEM_PROMPT: &str = "You are Arya's knowledge-base assistant. Using ONLY
 /// rather than starved of context — and so a recipe/section split across several
 /// chunks arrives whole rather than half-retrieved.
 const RETRIEVE_K: usize = 10;
+/// Passages for an Apply answer: it draws on several topics at once, so it
+/// gets more (still trimmed to the model's context window by `fit_hits`).
+const APPLY_K: usize = 16;
 /// Longest a cited quote is shown/stored (citation card only).
 const QUOTE_CHARS: usize = 280;
 /// Longest passage text handed to the model per source. Chunks are already
@@ -190,6 +194,7 @@ pub async fn kb_ask(
     session_id: String,
     query: String,
     model: Option<String>,
+    mode: Option<AnswerMode>,
 ) -> crate::error::AryaResult<KbAnswer> {
     let query = query.trim().to_string();
     if query.is_empty() {
@@ -214,7 +219,15 @@ pub async fn kb_ask(
         let collection_id = collection_id.clone();
         let query = query.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            answer_with_context(&pool, &collection_id, &query, &history, model, reranker)
+            answer_with_context(
+                &pool,
+                &collection_id,
+                &query,
+                &history,
+                model,
+                mode,
+                reranker,
+            )
         })
         .await
         .map_err(crate::error::AryaError::from_display)??
@@ -288,6 +301,7 @@ fn answer_blocking(
         query,
         &[],
         model,
+        None,
         super::rerank::tests::off(),
     )
 }
@@ -312,10 +326,49 @@ fn answer_with_context(
     query: &str,
     history: &[(String, String)],
     model: Option<String>,
+    mode: Option<AnswerMode>,
     reranker: std::sync::Arc<dyn Rerank>,
 ) -> crate::error::AryaResult<(String, Vec<Citation>)> {
-    answer_traced(pool, collection_id, query, history, model, reranker)
+    answer_traced(pool, collection_id, query, history, model, mode, reranker)
         .map(|trace| (trace.answer, trace.citations))
+}
+
+/// The passages the model answers from. A Lookup is one search; an Apply is
+/// split into sub-queries (`decompose` asks the chat model), each searched,
+/// with the rankings merged round-robin so every topic is represented.
+/// `search(query, limit)` returns ranked, passage-expanded hits.
+fn gather_passages(
+    mode: AnswerMode,
+    query: &str,
+    decompose: impl FnOnce(&str) -> Option<String>,
+    mut search: impl FnMut(&str, usize) -> crate::error::AryaResult<Vec<KbHit>>,
+) -> crate::error::AryaResult<Vec<KbHit>> {
+    let (hits, keep) = match mode {
+        // Twice what the model gets, so passages dropped as near-duplicates
+        // are replaced by the next distinct ones.
+        AnswerMode::Lookup => (search(query, RETRIEVE_K * 2)?, RETRIEVE_K),
+        AnswerMode::Apply => {
+            let reply = decompose(&format!("Request: {query}\n\nSearch queries:"));
+            let rankings = super::mode::subqueries(query, reply.as_deref())
+                .iter()
+                .map(|sub| search(sub, super::rerank::RERANK_DEPTH))
+                .collect::<crate::error::AryaResult<Vec<_>>>()?;
+            (super::mode::merge_rankings(rankings), APPLY_K)
+        }
+    };
+    let mut hits = super::retrieve::drop_near_duplicates(hits);
+    hits.truncate(keep);
+    Ok(hits)
+}
+
+/// Whether to answer "not found" without asking the model. An Apply request
+/// whose topics the books do not cover still gets an answer, with Arya's own
+/// part labelled as such; only a Lookup without a relevant passage is refused.
+fn is_unsupported(mode: AnswerMode, hits: &[KbHit]) -> bool {
+    match mode {
+        AnswerMode::Lookup => no_evidence(hits),
+        AnswerMode::Apply => hits.is_empty(),
+    }
 }
 
 /// Whether to answer "not found" without asking the model: nothing was
@@ -337,6 +390,8 @@ pub(crate) struct AnswerTrace {
     pub hits: Vec<KbHit>,
     /// The model's reply before validation; `None` when no model was called.
     pub model_reply: Option<String>,
+    /// How the question was answered.
+    pub mode: AnswerMode,
 }
 
 /// The production answer path, returning its full trace.
@@ -346,15 +401,16 @@ pub(crate) fn answer_traced(
     query: &str,
     history: &[(String, String)],
     model: Option<String>,
+    mode: Option<AnswerMode>,
     reranker: std::sync::Arc<dyn Rerank>,
 ) -> crate::error::AryaResult<AnswerTrace> {
     let model = model.unwrap_or_else(|| crate::translate::DEFAULT_LOCAL_MODEL.to_string());
     let num_ctx = model_context_window(&model);
-    let retrieval_query = retrieval_query(history, query, |prompt| {
+    let ask = |system: &str, prompt: &str| {
         crate::provider::chat_ex(
             &format!("ollama:{model}"),
             &crate::provider::ollama_url(),
-            REWRITE_SYSTEM,
+            system,
             prompt,
             0.0,
             Duration::from_secs(30),
@@ -362,25 +418,32 @@ pub(crate) fn answer_traced(
             None,
         )
         .ok()
-    });
-    let hits = tauri::async_runtime::block_on(super::retrieve::search(
-        pool,
-        collection_id,
+    };
+    let retrieval_query = retrieval_query(history, query, |prompt| ask(REWRITE_SYSTEM, prompt));
+    let mode = choose_mode(&retrieval_query, mode, ask);
+    let hits = gather_passages(
+        mode,
         &retrieval_query,
-        // Twice what the model gets, so passages dropped as near-duplicates
-        // are replaced by the next distinct ones.
-        RETRIEVE_K * 2,
-        reranker,
-    ))?;
-    let hits = tauri::async_runtime::block_on(super::retrieve::expand_to_passages(pool, hits))?;
-    let mut hits = super::retrieve::drop_near_duplicates(hits);
-    hits.truncate(RETRIEVE_K);
-    if no_evidence(&hits) {
+        |prompt| ask(super::mode::DECOMPOSE_SYSTEM, prompt),
+        |q, limit| {
+            let hits = tauri::async_runtime::block_on(super::retrieve::search(
+                pool,
+                collection_id,
+                q,
+                limit,
+                reranker.clone(),
+            ))?;
+            tauri::async_runtime::block_on(super::retrieve::expand_to_passages(pool, hits))
+        },
+    )?;
+    let unsupported = is_unsupported(mode, &hits);
+    if unsupported {
         return Ok(AnswerTrace {
             answer: NOT_FOUND.to_string(),
             citations: Vec::new(),
             hits,
             model_reply: None,
+            mode,
         });
     }
     let hits = order_for_attention(fit_hits(hits, num_ctx));
@@ -409,6 +472,7 @@ pub(crate) fn answer_traced(
         citations,
         hits,
         model_reply: Some(answer),
+        mode,
     })
 }
 
@@ -754,6 +818,70 @@ mod tests {
         ]));
         // Without reranker scores (model not ready yet) the gate stays open.
         assert!(!no_evidence(&[scored("a", None)]));
+    }
+
+    fn distinct(id: &str) -> KbHit {
+        // Distinct wording per id, so near-duplicate removal keeps them all.
+        hit(
+            id,
+            "book.pdf",
+            None,
+            &format!("passage {id} {}", id.repeat(6)),
+        )
+    }
+
+    #[test]
+    fn a_lookup_is_one_search_and_never_decomposed() {
+        let mut searched = Vec::new();
+        let hits = gather_passages(
+            AnswerMode::Lookup,
+            "soak almonds",
+            |_| panic!("a lookup is not decomposed"),
+            |q, limit| {
+                searched.push((q.to_string(), limit));
+                Ok((0..limit).map(|i| distinct(&format!("h{i}"))).collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(searched, [("soak almonds".to_string(), RETRIEVE_K * 2)]);
+        assert_eq!(hits.len(), RETRIEVE_K);
+    }
+
+    #[test]
+    fn an_apply_searches_each_subquery_and_merges_them_fairly() {
+        let mut searched = Vec::new();
+        let hits = gather_passages(
+            AnswerMode::Apply,
+            "plan a lunch menu",
+            |prompt| {
+                assert!(prompt.contains("plan a lunch menu"));
+                Some("1. lunch recipes\n2. combining rules".into())
+            },
+            |q, _| {
+                searched.push(q.to_string());
+                let tag = q.split_whitespace().next().unwrap().to_string();
+                Ok((0..3).map(|i| distinct(&format!("{tag}{i}"))).collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            searched,
+            ["plan a lunch menu", "lunch recipes", "combining rules"]
+        );
+        let ids: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
+        assert_eq!(ids[..3], ["plan0", "lunch0", "combining0"]);
+        assert_eq!(hits.len(), 9);
+    }
+
+    #[test]
+    fn only_a_lookup_is_refused_for_lack_of_relevant_passages() {
+        let weak = [scored(
+            "a",
+            Some(super::super::rerank::NO_EVIDENCE_BELOW - 1.0),
+        )];
+        assert!(is_unsupported(AnswerMode::Lookup, &weak));
+        assert!(!is_unsupported(AnswerMode::Apply, &weak));
+        assert!(is_unsupported(AnswerMode::Apply, &[]));
     }
 
     fn three_sources() -> Vec<Citation> {

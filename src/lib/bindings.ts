@@ -200,7 +200,11 @@ export const commands = {
 	 *  Ask a grounded question in a session: retrieve, answer from the passages
 	 *  only, and persist the exchange. Returns both messages.
 	 */
-	kbAsk: (sessionId: string, query: string, model: string | null) => typedError<KbAnswer, AryaError>(__TAURI_INVOKE("kb_ask", { sessionId, query, model })),
+	kbAsk: (sessionId: string, query: string, model: string | null, mode: 
+/**  What do the books say? */
+"lookup" | 
+/**  Use the books' principles to make something new. */
+"apply" | null) => typedError<KbAnswer, AryaError>(__TAURI_INVOKE("kb_ask", { sessionId, query, model, mode })),
 	/**  Literal title+content search across all node kinds (F14). Works offline. */
 	searchAll: (query: string, limit: number | null) => typedError<TextHit[], AryaError>(__TAURI_INVOKE("search_all", { query, limit })),
 	/**  Assemble the Galaxy graph for the whole workspace (F10). */
@@ -348,6 +352,13 @@ export type AgentSession = {
 	createdAt: string,
 	updatedAt: string,
 };
+
+/**  The two answer modes (blueprint D1). */
+export type AnswerMode = 
+/**  What do the books say? */
+"lookup" | 
+/**  Use the books' principles to make something new. */
+"apply";
 
 /**
  *  A user-facing error message. Commands return [`AryaResult`]; Tauri serializes

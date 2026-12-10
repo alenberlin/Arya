@@ -1,5 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { AnswerMode } from "./bindings";
 import { commands, run } from "./ipc";
+
+export type { AnswerMode };
 
 /**
  * Knowledge Base IPC wrappers. The KB is an on-device RAG surface: uploaded
@@ -202,5 +205,9 @@ export const kbDeleteSession = (id: string) => invoke<void>("kb_delete_session",
 export const kbGetMessages = (sessionId: string) =>
   invoke<KbMessage[]>("kb_get_messages", { sessionId });
 
-export const kbAsk = (sessionId: string, query: string, model?: string) =>
-  invoke<KbAnswer>("kb_ask", { sessionId, query, model: model ?? null });
+/**
+ * Asks a grounded question in a session. Without `mode`, the backend's
+ * classifier picks Lookup or Apply.
+ */
+export const kbAsk = (sessionId: string, query: string, model?: string, mode?: AnswerMode) =>
+  invoke<KbAnswer>("kb_ask", { sessionId, query, model: model ?? null, mode: mode ?? null });

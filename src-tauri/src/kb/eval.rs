@@ -582,6 +582,10 @@ mod runner {
         unanswerable_abstained: usize,
         rubric_items: usize,
         rubric_met: usize,
+        /// Questions the classifier routed to the expected mode (Apply cases
+        /// to Apply, every other case to Lookup), out of those answered.
+        mode_correct: usize,
+        mode_total: usize,
         /// Cases whose answer could not be produced (e.g. model unreachable).
         errors: usize,
         rows: Vec<String>,
@@ -871,11 +875,19 @@ mod runner {
                     &case.question,
                     &[],
                     Some(model.clone()),
+                    None,
                     reranker.clone(),
                 ) {
                     Ok(trace) => {
+                        let expected = if case.kind == CaseKind::Apply {
+                            crate::kb::mode::AnswerMode::Apply
+                        } else {
+                            crate::kb::mode::AnswerMode::Lookup
+                        };
+                        tally.mode_total += 1;
+                        tally.mode_correct += usize::from(trace.mode == expected);
                         let verdict = evaluate_answer(case, &trace, &judge_model, &mut tally);
-                        let _ = write!(row, " {verdict} |");
+                        let _ = write!(row, " {:?}: {verdict} |", trace.mode);
                     }
                     Err(e) => {
                         tally.errors += 1;
@@ -979,8 +991,13 @@ mod runner {
             );
             let _ = writeln!(
                 report,
-                "- Apply rubric items met: {}\n",
+                "- Apply rubric items met: {}",
                 pct(t.rubric_met, t.rubric_items)
+            );
+            let _ = writeln!(
+                report,
+                "- Mode classified as expected: {}\n",
+                pct(t.mode_correct, t.mode_total)
             );
         }
         let _ = writeln!(
