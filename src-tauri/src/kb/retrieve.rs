@@ -23,8 +23,12 @@ const RRF_K: f32 = 60.0;
 /// Weight of the keyword (FTS/BM25) leg relative to the vector leg. Kept below
 /// 1.0 so keyword matches *support* semantic relevance rather than dominate it:
 /// table-of-contents / index pages repeat a query's terms and otherwise score
-/// so high on BM25 that RRF buries the actual content page a query is about.
-const FTS_WEIGHT: f32 = 0.3;
+/// so high on BM25 that RRF buries the actual content page a query is about
+/// (the top-vector guarantee below also covers that). Not lower: a sentence
+/// inside a longer child (a note under a recipe) embeds diluted, and then its
+/// exact-term match is what finds it. 0.3 → 0.5 on the Health eval moved such
+/// cases from rank 17/9/6 to 8/6/4, with no case worse.
+const FTS_WEIGHT: f32 = 0.5;
 /// Always keep the top few pure-vector (semantic) hits, whatever fusion does, so
 /// the single most relevant passage can never be crowded out by keyword-dense
 /// noise. Belt-and-suspenders alongside the down-weighted keyword leg.
