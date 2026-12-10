@@ -766,14 +766,14 @@ mod tests {
     #[ignore = "requires a local Ollama with nomic-embed-text + the chat model"]
     #[test]
     fn real_grounded_answer_carries_the_document_fact() {
-        use crate::rag::embed::{Embedder, OllamaEmbedder};
+        use crate::kb::embedding::{embed, Purpose, INDEX_VERSION};
+        use crate::rag::embed::OllamaEmbedder;
         use crate::vecmath::f32_to_blob;
 
         let pool = tauri::async_runtime::block_on(test_pool());
         let fact = "The office guest WiFi password is banana-hotel-42.";
         let embedder = OllamaEmbedder::new(crate::provider::ollama_url());
-        let emb = embedder
-            .embed(&[fact.to_string()])
+        let emb = embed(&embedder, &[fact.to_string()], Purpose::Document)
             .expect("embed")
             .remove(0);
 
@@ -791,10 +791,11 @@ mod tests {
             .unwrap();
             sqlx::query(
                 "INSERT INTO kb_chunks (id, collection_id, document_id, ordinal, page, content, embedding, model) \
-                 VALUES ('k1', 'c1', 'd1', 0, 7, ?1, ?2, 'nomic-embed-text')",
+                 VALUES ('k1', 'c1', 'd1', 0, 7, ?1, ?2, ?3)",
             )
             .bind(fact)
             .bind(f32_to_blob(&emb))
+            .bind(INDEX_VERSION)
             .execute(&pool)
             .await
             .unwrap();

@@ -11,7 +11,7 @@ use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::{extract, ocr};
-use crate::rag::embed::{Embedder, OllamaEmbedder};
+use crate::rag::embed::OllamaEmbedder;
 use crate::vecmath::f32_to_blob;
 
 /// Embed in bounded batches so one huge document doesn't build a single massive
@@ -182,7 +182,11 @@ fn ingest_inner(
         if started.elapsed() > std::time::Duration::from_secs(600) {
             return Err("ingestion exceeded the 10-minute processing budget".into());
         }
-        embeddings.extend(embedder.embed(batch)?);
+        embeddings.extend(super::embedding::embed(
+            &embedder,
+            batch,
+            super::embedding::Purpose::Document,
+        )?);
     }
     if embeddings.len() != chunks.len() {
         return Err(crate::error::AryaError::message(format!(
@@ -192,7 +196,7 @@ fn ingest_inner(
         )));
     }
 
-    let model = embedder.model().to_string();
+    let model = super::embedding::INDEX_VERSION.to_string();
     write_chunks(
         pool,
         document_id,
@@ -360,8 +364,26 @@ pub async fn recover_unfinished(app: AppHandle, pool: SqlitePool) {
     for id in ids {
         let app = app.clone();
         let pool = pool.clone();
-        run_queued(app, pool, id).await;
+        run_queued(app, pool.clone(), id).await;
     }
+    // Bring passages embedded under an older scheme up to date in the
+    // background, so the first question after an update is not the one that
+    // pays for it. Search also upgrades on demand if this cannot run now.
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let embedder = OllamaEmbedder::new(crate::provider::ollama_url());
+        if !embedder.is_available() {
+            return;
+        }
+        match super::embedding::upgrade_stale_blocking(&pool, None, &embedder) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(
+                chunks = n,
+                "kb: re-embedded passages for the current scheme"
+            ),
+            Err(e) => tracing::warn!(error = %e, "kb: embedding upgrade deferred to first search"),
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]

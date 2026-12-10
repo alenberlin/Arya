@@ -13,6 +13,7 @@
 pub mod chat;
 mod cite;
 pub mod commands;
+pub(crate) mod embedding;
 // Measurement harness only (`make rag-eval`); never part of the shipped app.
 #[cfg(test)]
 mod eval;

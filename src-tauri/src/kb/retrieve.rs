@@ -12,7 +12,8 @@ use std::collections::HashMap;
 use serde::Serialize;
 use sqlx::SqlitePool;
 
-use crate::rag::embed::{Embedder, OllamaEmbedder};
+use super::embedding::INDEX_VERSION;
+use crate::rag::embed::OllamaEmbedder;
 use crate::vecmath::{blob_to_f32, cosine};
 
 /// Reciprocal-Rank Fusion constant. 60 is the value from the original RRF paper
@@ -87,11 +88,23 @@ async fn search_at(
         return Ok(Vec::new());
     }
     let owned_query = query.to_string();
+    let stale = super::embedding::has_stale(pool, collection_id).await?;
+    let upgrade_pool = pool.clone();
+    let upgrade_collection = collection_id.to_string();
     // Construct, use and drop the blocking HTTP client entirely outside Tokio.
     let query_vec = tauri::async_runtime::spawn_blocking(move || {
-        OllamaEmbedder::new(endpoint)
-            .with_timeout(timeout)
-            .embed(&[owned_query])?
+        let embedder = OllamaEmbedder::new(endpoint).with_timeout(timeout);
+        if stale {
+            // Passages from an older embedding scheme are invisible to search
+            // until re-embedded; doing it here means a collection is never
+            // left unsearchable because the startup upgrade could not run.
+            super::embedding::upgrade_stale_blocking(
+                &upgrade_pool,
+                Some(&upgrade_collection),
+                &embedder,
+            )?;
+        }
+        super::embedding::embed(&embedder, &[owned_query], super::embedding::Purpose::Query)?
             .into_iter()
             .next()
             .ok_or_else(|| crate::error::AryaError::message("no embedding for query"))
@@ -203,9 +216,10 @@ async fn load_chunks(
     let rows = sqlx::query_as::<_, (String, String, String, Option<i64>, String, Vec<u8>)>(
         "SELECT c.id, c.document_id, d.filename, c.page, c.content, c.embedding \
          FROM kb_chunks c JOIN kb_documents d ON d.id = c.document_id \
-         WHERE c.collection_id = ?1",
+         WHERE c.collection_id = ?1 AND d.status = 'ready' AND c.model = ?2",
     )
     .bind(collection_id)
+    .bind(INDEX_VERSION)
     .fetch_all(pool)
     .await
     .map_err(crate::error::AryaError::from_display)?;
@@ -237,13 +251,17 @@ async fn fts_search(
         return Ok(Vec::new());
     };
     sqlx::query_scalar::<_, String>(
-        "SELECT chunk_id FROM kb_chunks_fts \
-         WHERE kb_chunks_fts MATCH ?1 AND collection_id = ?2 \
+        "SELECT kb_chunks_fts.chunk_id FROM kb_chunks_fts \
+         JOIN kb_chunks c ON c.id = kb_chunks_fts.chunk_id \
+         JOIN kb_documents d ON d.id = c.document_id \
+         WHERE kb_chunks_fts MATCH ?1 AND kb_chunks_fts.collection_id = ?2 \
+           AND d.status = 'ready' AND c.model = ?4 \
          ORDER BY bm25(kb_chunks_fts) LIMIT ?3",
     )
     .bind(match_query)
     .bind(collection_id)
     .bind(limit)
+    .bind(INDEX_VERSION)
     .fetch_all(pool)
     .await
     .map_err(crate::error::AryaError::from_display)
@@ -367,11 +385,40 @@ mod tests {
                 ("c1", "k1", "quarterly revenue growth"),
                 ("c2", "k2", "quarterly revenue growth"),
             ] {
+                // Keyword hits must be backed by a searchable chunk of a ready document.
+                sqlx::query("INSERT INTO kb_collections (id, name) VALUES (?1, ?1)")
+                    .bind(cid)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
                 sqlx::query(
-                    "INSERT INTO kb_chunks_fts (chunk_id, document_id, collection_id, content) \
-                     VALUES (?1, 'd', ?2, ?3)",
+                    "INSERT INTO kb_documents (id, collection_id, filename, status) \
+                     VALUES (?1, ?2, 'f.txt', 'ready')",
+                )
+                .bind(format!("d-{cid}"))
+                .bind(cid)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO kb_chunks (id, collection_id, document_id, ordinal, content, embedding, model) \
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
                 )
                 .bind(chunk)
+                .bind(cid)
+                .bind(format!("d-{cid}"))
+                .bind(text)
+                .bind(crate::vecmath::f32_to_blob(&[1.0, 0.0]))
+                .bind(INDEX_VERSION)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO kb_chunks_fts (chunk_id, document_id, collection_id, content) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .bind(chunk)
+                .bind(format!("d-{cid}"))
                 .bind(cid)
                 .bind(text)
                 .execute(&pool)
@@ -433,17 +480,18 @@ mod tests {
                 .await
                 .unwrap();
             sqlx::query(
-                "INSERT INTO kb_documents (id, collection_id, filename) \
-                 VALUES ('d1', 'c1', 'f.txt')",
+                "INSERT INTO kb_documents (id, collection_id, filename, status) \
+                 VALUES ('d1', 'c1', 'f.txt', 'ready')",
             )
             .execute(&pool)
             .await
             .unwrap();
             sqlx::query(
                 "INSERT INTO kb_chunks (id, collection_id, document_id, ordinal, content, embedding, model) \
-                 VALUES ('k1', 'c1', 'd1', 0, 'hello', ?1, 'm')",
+                 VALUES ('k1', 'c1', 'd1', 0, 'hello', ?1, ?2)",
             )
             .bind(crate::vecmath::f32_to_blob(&[1.0, 0.0]))
+            .bind(INDEX_VERSION)
             .execute(&pool)
             .await
             .unwrap();
@@ -456,9 +504,10 @@ mod tests {
         tauri::async_runtime::block_on(async {
             sqlx::query(
                 "INSERT INTO kb_chunks (id, collection_id, document_id, ordinal, content, embedding, model) \
-                 VALUES ('k2', 'c1', 'd1', 1, 'world', ?1, 'm')",
+                 VALUES ('k2', 'c1', 'd1', 1, 'world', ?1, ?2)",
             )
             .bind(crate::vecmath::f32_to_blob(&[0.0, 1.0]))
+            .bind(INDEX_VERSION)
             .execute(&pool)
             .await
             .unwrap();
@@ -474,6 +523,72 @@ mod tests {
         assert_eq!(fresh.len(), 2, "invalidation must force a reload");
     }
 
+    /// Only passages of finished documents, embedded with the current scheme,
+    /// are searchable: a document mid-re-index or cancelled, or a chunk from an
+    /// older embedding scheme, never reaches an answer.
+    #[test]
+    fn only_ready_documents_on_the_current_scheme_are_searchable() {
+        let pool = tauri::async_runtime::block_on(crate::db::test_pool());
+        tauri::async_runtime::block_on(async {
+            sqlx::query("INSERT INTO kb_collections (id, name) VALUES ('c1', 'C')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            for (doc, status) in [
+                ("ready", "ready"),
+                ("busy", "processing"),
+                ("gone", "cancelled"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO kb_documents (id, collection_id, filename, status) \
+                     VALUES (?1, 'c1', 'f.txt', ?2)",
+                )
+                .bind(doc)
+                .bind(status)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            for (id, doc, model) in [
+                ("good", "ready", INDEX_VERSION),
+                ("stale", "ready", "nomic-embed-text"),
+                ("busy-chunk", "busy", INDEX_VERSION),
+                ("gone-chunk", "gone", INDEX_VERSION),
+            ] {
+                sqlx::query(
+                    "INSERT INTO kb_chunks (id, collection_id, document_id, ordinal, content, embedding, model) \
+                     VALUES (?1, 'c1', ?2, 0, 'almond soaking time', ?3, ?4)",
+                )
+                .bind(id)
+                .bind(doc)
+                .bind(crate::vecmath::f32_to_blob(&[1.0, 0.0]))
+                .bind(model)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO kb_chunks_fts (chunk_id, document_id, collection_id, content) \
+                     VALUES (?1, ?2, 'c1', 'almond soaking time')",
+                )
+                .bind(id)
+                .bind(doc)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        });
+        let loaded = tauri::async_runtime::block_on(load_chunks(&pool, "c1")).unwrap();
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|c| c.chunk_id.as_str())
+                .collect::<Vec<_>>(),
+            ["good"]
+        );
+        let fts = tauri::async_runtime::block_on(fts_search(&pool, "c1", "almond", 10)).unwrap();
+        assert_eq!(fts, ["good"]);
+    }
+
     /// End-to-end retrieval against a real local embedder (Ollama +
     /// nomic-embed-text). A paraphrased query with no shared keywords must still
     /// surface the semantically-matching chunk first — proving the dense leg,
@@ -482,7 +597,8 @@ mod tests {
     #[ignore = "requires a local Ollama with nomic-embed-text"]
     #[test]
     fn real_hybrid_retrieval_finds_the_relevant_chunk() {
-        use crate::rag::embed::{Embedder, OllamaEmbedder};
+        use crate::kb::embedding::{embed, Purpose};
+        use crate::rag::embed::OllamaEmbedder;
         use crate::vecmath::f32_to_blob;
 
         let pool = tauri::async_runtime::block_on(crate::db::test_pool());
@@ -506,9 +622,12 @@ mod tests {
             "The new engineer starts work next Monday morning.",
         ];
         let embedder = OllamaEmbedder::new(crate::provider::ollama_url());
-        let embeddings = embedder
-            .embed(&sentences.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-            .expect("embed via Ollama");
+        let embeddings = embed(
+            &embedder,
+            &sentences.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            Purpose::Document,
+        )
+        .expect("embed via Ollama");
 
         tauri::async_runtime::block_on(async {
             for (i, (text, emb)) in sentences.iter().zip(&embeddings).enumerate() {
@@ -516,12 +635,13 @@ mod tests {
                 sqlx::query(
                     "INSERT INTO kb_chunks \
                          (id, collection_id, document_id, ordinal, content, embedding, model) \
-                     VALUES (?1, 'c1', 'd1', ?2, ?3, ?4, 'nomic-embed-text')",
+                     VALUES (?1, 'c1', 'd1', ?2, ?3, ?4, ?5)",
                 )
                 .bind(&id)
                 .bind(i as i64)
                 .bind(*text)
                 .bind(f32_to_blob(emb))
+                .bind(INDEX_VERSION)
                 .execute(&pool)
                 .await
                 .unwrap();
