@@ -2603,3 +2603,7 @@ mark {
   border-radius: 50%;
   animation: ar-spin 0.8s linear infinite;
 }
+.kb-paste-text {
+  min-height: 12rem;
+  margin-bottom: var(--sp-3);
+}

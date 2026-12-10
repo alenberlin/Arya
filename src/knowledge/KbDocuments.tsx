@@ -9,12 +9,14 @@ import {
   kbAccepts,
   kbAddDocuments,
   kbAddDroppedDocument,
+  kbAddPastedText,
   kbCancelDocument,
   kbDeleteDocument,
   kbListDocuments,
   kbReindexDocument,
 } from "../lib/kb";
 import { FileIcon, PlusIcon, TrashIcon } from "../ui/icons";
+import { KbPasteDialog } from "./KbPasteDialog";
 
 /** Human-readable file size. */
 function formatSize(bytes: number): string {
@@ -43,6 +45,7 @@ export function KbDocuments({
   const [documents, setDocuments] = useState<KbDocument[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [pasting, setPasting] = useState(false);
   // Read the current collection inside stable event callbacks without
   // resubscribing on every change.
   const collectionRef = useRef(collectionId);
@@ -144,6 +147,16 @@ export function KbDocuments({
     [load, onChanged, onFilesDropped],
   );
 
+  const addPasted = useCallback(
+    async (title: string, text: string) => {
+      await kbAddPastedText(collectionRef.current, title, text);
+      setPasting(false);
+      await load();
+      onChanged();
+    },
+    [load, onChanged],
+  );
+
   // Accept files dropped anywhere in the window while this collection is open.
   const dragActive = useWindowFileDrop((files) => void addFiles(files));
 
@@ -186,8 +199,16 @@ export function KbDocuments({
         >
           <PlusIcon /> Add documents
         </button>
+        <button
+          type="button"
+          className="btn-sm btn-ghost"
+          onClick={() => setPasting(true)}
+          disabled={busy}
+        >
+          Paste text
+        </button>
         <span className="muted kb-docs-hint">
-          or drop files here — PDF, Word, Excel, CSV, images (up to 64 MiB each)
+          or drop files here — PDF, EPUB, Word, Markdown, Excel, CSV, images (up to 64 MiB each)
         </span>
       </div>
 
@@ -207,8 +228,8 @@ export function KbDocuments({
         <div className="kb-docs-empty">
           <FileIcon className="kb-docs-empty-icon" />
           <p className="muted">
-            No documents yet. Add PDFs, Word/Excel files, CSVs, or images and Arya will read them
-            through your configured Ollama endpoint.
+            No documents yet. Add PDFs, EPUBs, Word/Excel files, CSVs, images or pasted text and
+            Arya will read them through your configured Ollama endpoint.
           </p>
         </div>
       ) : (
@@ -261,6 +282,8 @@ export function KbDocuments({
           ))}
         </ul>
       )}
+
+      <KbPasteDialog open={pasting} onSubmit={addPasted} onCancel={() => setPasting(false)} />
 
       {dragActive ? (
         <div className="kb-dropzone-overlay">Drop to add to this collection</div>

@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -99,5 +100,65 @@ describe("documents panel collapse", () => {
     });
 
     await waitFor(() => expect(docsPanel()).not.toHaveClass("collapsed"));
+  });
+});
+
+describe("pasted text", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.mocked(invoke).mockClear();
+  });
+
+  const uploads = () =>
+    vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "kb_add_dropped_document");
+
+  it("adds pasted text to the collection as a Markdown document", async () => {
+    await openCollection();
+    await userEvent.click(screen.getByRole("button", { name: "Paste text" }));
+    const add = screen.getByRole("button", { name: "Add" });
+    expect(add).toBeDisabled();
+
+    await userEvent.type(screen.getByLabelText("Title"), "Breath / notes");
+    await userEvent.type(screen.getByLabelText("Text"), "# Box breathing{enter}Inhale for four.");
+    await userEvent.click(add);
+
+    await waitFor(() => expect(uploads()).toHaveLength(1));
+    const [, body, options] = uploads()[0] as [
+      string,
+      ArrayBuffer,
+      { headers: Record<string, string> },
+    ];
+    expect(new TextDecoder().decode(body)).toBe("# Box breathing\nInhale for four.");
+    expect(options.headers).toEqual({
+      "x-collection-id": "c1",
+      "x-filename": encodeURIComponent("Breath notes.md"),
+    });
+    await waitFor(() => expect(screen.queryByLabelText("Text")).not.toBeInTheDocument());
+  });
+
+  it("names untitled text — and keeps the dialog open when adding fails", async () => {
+    const shell = vi.mocked(invoke).getMockImplementation();
+    vi.mocked(invoke).mockImplementation(async (cmd, ...rest) => {
+      if (cmd === "kb_add_dropped_document") throw "disk full";
+      return shell?.(cmd, ...rest);
+    });
+    try {
+      await openCollection();
+      await userEvent.click(screen.getByRole("button", { name: "Paste text" }));
+      await userEvent.type(screen.getByLabelText("Text"), "Just a thought.");
+      await userEvent.click(screen.getByRole("button", { name: "Add" }));
+
+      await waitFor(() => expect(uploads()).toHaveLength(1));
+      const [, , options] = uploads()[0] as [
+        string,
+        ArrayBuffer,
+        { headers: Record<string, string> },
+      ];
+      expect(options.headers["x-filename"]).toBe(encodeURIComponent("Pasted text.md"));
+      expect(await screen.findByText(/disk full/)).toBeInTheDocument();
+      expect(screen.getByLabelText("Text")).toHaveValue("Just a thought.");
+    } finally {
+      if (shell) vi.mocked(invoke).mockImplementation(shell);
+    }
   });
 });

@@ -67,6 +67,7 @@ export interface KbProgress {
 /** Extensions the ingestion pipeline can read (used for the file-picker filter). */
 export const KB_ACCEPT_EXTENSIONS = [
   "pdf",
+  "epub",
   "docx",
   "xlsx",
   "xls",
@@ -94,21 +95,53 @@ export function kbAccepts(filename: string): boolean {
   return KB_ACCEPT_EXTENSIONS.includes(ext.toLowerCase());
 }
 
+const KB_MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+
 /**
- * Add one file dropped onto the window. A dropped file exposes its contents but
- * never its path, so the bytes travel as the raw IPC body with the metadata in
- * headers — percent-encoded, since header values must be ASCII and filenames
- * are not.
+ * Upload a document's bytes. They travel as the raw IPC body with the metadata
+ * in headers — percent-encoded, since header values must be ASCII and
+ * filenames are not.
  */
-export async function kbAddDroppedDocument(collectionId: string, file: File): Promise<KbDocument> {
-  if (file.size > 64 * 1024 * 1024) throw new Error("File exceeds the 64 MiB limit");
-  const bytes = await file.arrayBuffer();
+function kbUploadBytes(
+  collectionId: string,
+  filename: string,
+  bytes: ArrayBuffer,
+): Promise<KbDocument> {
+  if (bytes.byteLength > KB_MAX_UPLOAD_BYTES) throw new Error("File exceeds the 64 MiB limit");
   return invoke<KbDocument>("kb_add_dropped_document", bytes, {
     headers: {
       "x-collection-id": encodeURIComponent(collectionId),
-      "x-filename": encodeURIComponent(file.name),
+      "x-filename": encodeURIComponent(filename),
     },
   });
+}
+
+/**
+ * Add one file dropped onto the window. A dropped file exposes its contents but
+ * never its path, so its bytes are uploaded directly.
+ */
+export async function kbAddDroppedDocument(collectionId: string, file: File): Promise<KbDocument> {
+  if (file.size > KB_MAX_UPLOAD_BYTES) throw new Error("File exceeds the 64 MiB limit");
+  return kbUploadBytes(collectionId, file.name, await file.arrayBuffer());
+}
+
+/**
+ * Add pasted text as a Markdown document, so its `#` headings structure it like
+ * any other file. The title (default "Pasted text") becomes the filename.
+ */
+export async function kbAddPastedText(
+  collectionId: string,
+  title: string,
+  text: string,
+): Promise<KbDocument> {
+  const name = title.replace(/[/\\]/g, "").replace(/\s+/g, " ").trim() || "Pasted text";
+  const filename = /\.md$/i.test(name) ? name : `${name}.md`;
+  const bytes = new TextEncoder().encode(text);
+  return kbUploadBytes(
+    collectionId,
+    filename,
+    bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+  );
 }
 
 export const kbListDocuments = (collectionId: string) =>

@@ -303,7 +303,9 @@ pub(crate) fn extract_with_ocr(
 
 /// Version of the ingestion pipeline (extraction + chunking). Documents
 /// indexed by an older one are re-indexed in the background.
-pub(crate) const PIPELINE_VERSION: i64 = 1;
+/// 1: PDF structure and parent/child passages. 2: headings from Markdown,
+/// HTML and DOCX; EPUB.
+pub(crate) const PIPELINE_VERSION: i64 = 2;
 
 /// Which document states a write may replace.
 #[derive(Debug, Clone, Copy)]

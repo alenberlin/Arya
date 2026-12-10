@@ -19,13 +19,14 @@ pub fn validate_extracted(extracted: &Extracted) -> crate::error::AryaResult<()>
     if extracted.pages.len() > MAX_PAGES || extracted.page_count > MAX_PAGES as i64 {
         return Err("document exceeds the 1000-page limit".into());
     }
-    if extracted
-        .pages
-        .iter()
-        .map(|p| p.text.len())
-        .chain(extracted.blocks.iter().map(|b| b.text.len()))
-        .try_fold(0_usize, |n, len| n.checked_add(len))
-        .is_none_or(|n| n > MAX_TEXT_BYTES)
+    // Structured formats carry their text twice (pages and blocks), so each
+    // representation is held to the budget on its own.
+    let within_budget = |mut lens: Box<dyn Iterator<Item = usize> + '_>| {
+        lens.try_fold(0_usize, |n, len| n.checked_add(len))
+            .is_some_and(|n| n <= MAX_TEXT_BYTES)
+    };
+    if !within_budget(Box::new(extracted.pages.iter().map(|p| p.text.len())))
+        || !within_budget(Box::new(extracted.blocks.iter().map(|b| b.text.len())))
     {
         return Err("extracted text exceeds the 8 MiB limit".into());
     }
@@ -117,6 +118,30 @@ fn single(text: String) -> Extracted {
     }
 }
 
+/// A document without pages whose structure is known: its blocks, plus the
+/// whole text as one unpaged page for the length checks.
+fn structured(blocks: Vec<Block>) -> Extracted {
+    let text = blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Extracted {
+        pages: vec![Page { page: None, text }],
+        blocks,
+        extractor: "text",
+        page_count: 1,
+    }
+}
+
+fn block(kind: BlockKind, text: String) -> Block {
+    Block {
+        page: None,
+        kind,
+        text,
+    }
+}
+
 fn decode_utf8(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -128,6 +153,7 @@ pub fn is_text_ext(ext: &str) -> bool {
         ext,
         "pdf"
             | "docx"
+            | "epub"
             | "xlsx"
             | "xlsm"
             | "xls"
@@ -147,17 +173,19 @@ pub fn is_text_ext(ext: &str) -> bool {
 /// Extract text from `bytes` according to `ext` (lowercase, no leading dot).
 pub fn extract(ext: &str, bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
     crate::filestage::validate_size(bytes.len() as u64)?;
-    if matches!(ext, "docx" | "xlsx" | "xlsm") {
+    if matches!(ext, "docx" | "epub" | "xlsx" | "xlsm") {
         validate_archive(bytes)?;
     }
     let result = match ext {
         "pdf" => extract_pdf(bytes),
         "docx" => extract_docx(bytes),
+        "epub" => extract_epub(bytes),
         "xlsx" | "xlsm" | "xls" => extract_spreadsheet(bytes),
         "csv" => Ok(single(extract_delimited(bytes, b','))),
         "tsv" => Ok(single(extract_delimited(bytes, b'\t'))),
-        "html" | "htm" => Ok(single(strip_html(&decode_utf8(bytes)))),
-        "txt" | "md" | "markdown" | "text" | "log" | "json" => Ok(single(decode_utf8(bytes))),
+        "html" | "htm" => Ok(structured(html_blocks(&decode_utf8(bytes)))),
+        "md" | "markdown" => Ok(structured(markdown_blocks(&decode_utf8(bytes)))),
+        "txt" | "text" | "log" | "json" => Ok(single(decode_utf8(bytes))),
         other => Err(crate::error::AryaError::message(format!(
             "unsupported file type: .{other}"
         ))),
@@ -264,8 +292,8 @@ fn extract_pdf_plain(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
     })
 }
 
-/// DOCX text: unzip and pull the runs out of `word/document.xml`. Paragraphs
-/// become newlines so chunk boundaries land on real breaks.
+/// DOCX text: unzip and pull the runs out of `word/document.xml`, one block per
+/// paragraph, with Title and Heading styles as headings.
 fn extract_docx(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
     let mut archive =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("not a valid .docx: {e}"))?;
@@ -279,16 +307,30 @@ fn extract_docx(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
     if xml.len() as u64 > MAX_EXPANDED_BYTES {
         return Err("DOCX XML exceeds the decompression limit".into());
     }
-    Ok(single(docx_xml_to_text(&xml)?))
+    Ok(structured(docx_blocks(&xml)?))
 }
 
-fn docx_xml_to_text(xml: &str) -> crate::error::AryaResult<String> {
+/// Heading level for a DOCX paragraph style id. Title sits above Heading 1, so
+/// a document that uses both keeps the title in every heading path.
+fn docx_style_level(style: &str) -> Option<u8> {
+    let style = style.to_ascii_lowercase();
+    if style == "title" {
+        return Some(1);
+    }
+    let n: u8 = style.strip_prefix("heading")?.trim().parse().ok()?;
+    (1..=9).contains(&n).then_some(n + 1)
+}
+
+fn docx_blocks(xml: &str) -> crate::error::AryaResult<Vec<Block>> {
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
 
     let mut reader = Reader::from_str(xml);
     reader.config_mut().check_comments = true;
-    let mut out = String::new();
+    let mut blocks = Vec::new();
+    let mut paragraph = String::new();
+    let mut level: Option<u8> = None;
+    let mut total = 0_usize;
     let mut in_text = false;
     let mut depth = 0_usize;
     let mut saw_root = false;
@@ -303,8 +345,13 @@ fn docx_xml_to_text(xml: &str) -> crate::error::AryaResult<String> {
                 }
                 saw_root = true;
                 depth += 1;
-                if e.name().as_ref() == b"w:t" {
-                    in_text = true;
+                match e.name().as_ref() {
+                    b"w:t" => in_text = true,
+                    b"w:p" => {
+                        paragraph.clear();
+                        level = None;
+                    }
+                    _ => {}
                 }
             }
             Event::End(e) => {
@@ -313,7 +360,17 @@ fn docx_xml_to_text(xml: &str) -> crate::error::AryaResult<String> {
                     .ok_or("DOCX XML has an unmatched end tag")?;
                 match e.name().as_ref() {
                     b"w:t" => in_text = false,
-                    b"w:p" => out.push('\n'),
+                    b"w:p" => {
+                        let text = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
+                        paragraph.clear();
+                        if !text.is_empty() {
+                            total += text.len();
+                            let kind = level
+                                .take()
+                                .map_or(BlockKind::Text, |level| BlockKind::Heading { level });
+                            blocks.push(block(kind, text));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -325,8 +382,18 @@ fn docx_xml_to_text(xml: &str) -> crate::error::AryaResult<String> {
                     saw_root = true;
                 }
                 match e.name().as_ref() {
-                    b"w:br" | b"w:cr" => out.push('\n'),
-                    b"w:tab" => out.push('\t'),
+                    b"w:br" | b"w:cr" | b"w:tab" => paragraph.push(' '),
+                    b"w:pStyle" => {
+                        if let Some(style) = xml_attr(&e, "val")? {
+                            level = docx_style_level(&style);
+                        }
+                    }
+                    b"w:outlineLvl" => {
+                        // Outline level 0 is Heading 1; 9 means body text.
+                        if let Some(n) = xml_attr(&e, "val")?.and_then(|v| v.parse::<u8>().ok()) {
+                            level = (n < 9).then_some(n + 2);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -338,11 +405,11 @@ fn docx_xml_to_text(xml: &str) -> crate::error::AryaResult<String> {
                     return Err("DOCX XML contains text outside its root".into());
                 }
                 if in_text {
-                    out.push_str(&decoded);
+                    paragraph.push_str(&decoded);
                 }
             }
             Event::CData(text) if in_text => {
-                out.push_str(
+                paragraph.push_str(
                     &text
                         .xml10_content()
                         .map_err(crate::error::AryaError::from_display)?,
@@ -363,7 +430,7 @@ fn docx_xml_to_text(xml: &str) -> crate::error::AryaResult<String> {
                         .to_string()
                 };
                 if in_text {
-                    out.push_str(&decoded);
+                    paragraph.push_str(&decoded);
                 }
             }
             Event::DocType(_) => return Err("DOCX XML document types are not supported".into()),
@@ -375,11 +442,262 @@ fn docx_xml_to_text(xml: &str) -> crate::error::AryaResult<String> {
             }
             _ => {}
         }
-        if out.len() > MAX_TEXT_BYTES {
+        if total.saturating_add(paragraph.len()) > MAX_TEXT_BYTES {
             return Err("extracted text exceeds the 8 MiB limit".into());
         }
     }
-    Ok(out)
+    Ok(blocks)
+}
+
+/// An attribute's value by local name (`w:val` → `val`), entities resolved.
+fn xml_attr(
+    element: &quick_xml::events::BytesStart<'_>,
+    name: &str,
+) -> crate::error::AryaResult<Option<String>> {
+    for attr in element.attributes().with_checks(false) {
+        let attr = attr.map_err(crate::error::AryaError::from_display)?;
+        if attr.key.local_name().as_ref() == name.as_bytes() {
+            let value = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map_err(crate::error::AryaError::from_display)?;
+            return Ok(Some(value.into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Calls `visit` with every element's start tag, in document order.
+fn xml_elements(
+    xml: &str,
+    mut visit: impl FnMut(&quick_xml::events::BytesStart<'_>) -> crate::error::AryaResult<()>,
+) -> crate::error::AryaResult<()> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::reader::Reader::from_str(xml);
+    loop {
+        match reader
+            .read_event()
+            .map_err(crate::error::AryaError::from_display)?
+        {
+            Event::Start(e) | Event::Empty(e) => visit(&e)?,
+            Event::Eof => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+type ZipReader<'a> = zip::ZipArchive<Cursor<&'a [u8]>>;
+
+/// One archive member as text, charged against the shared decompression
+/// `budget` so many members cannot add up past the limit.
+fn read_member(
+    archive: &mut ZipReader<'_>,
+    name: &str,
+    budget: &mut u64,
+) -> crate::error::AryaResult<String> {
+    let mut raw = Vec::new();
+    archive
+        .by_name(name)
+        .map_err(|e| format!("missing {name}: {e}"))?
+        .take(*budget + 1)
+        .read_to_end(&mut raw)
+        .map_err(crate::error::AryaError::from_display)?;
+    let len = raw.len() as u64;
+    if len > *budget {
+        return Err("archive expands beyond the 32 MiB limit".into());
+    }
+    *budget -= len;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// EPUB text: the package named by `META-INF/container.xml`, then each XHTML
+/// chapter of its spine in reading order, with HTML headings as headings.
+fn extract_epub(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("not a valid .epub: {e}"))?;
+    let mut budget = MAX_EXPANDED_BYTES;
+    let container = read_member(&mut archive, "META-INF/container.xml", &mut budget)?;
+    let mut package_path = None;
+    xml_elements(&container, |e| {
+        if package_path.is_none() && e.local_name().as_ref() == b"rootfile" {
+            package_path = xml_attr(e, "full-path")?;
+        }
+        Ok(())
+    })?;
+    let package_path = package_path.ok_or("this EPUB names no package document")?;
+    let package = read_member(&mut archive, &package_path, &mut budget)?;
+    let base = package_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let chapters = epub_spine(&package)?;
+    if chapters.is_empty() {
+        return Err("this EPUB lists no chapters".into());
+    }
+    let mut blocks = Vec::new();
+    for href in chapters {
+        let path = resolve_href(base, &href);
+        // A chapter the package lists but the archive lacks is skipped rather
+        // than failing the whole book.
+        if archive.index_for_name(&path).is_none() {
+            continue;
+        }
+        blocks.extend(html_blocks(&read_member(&mut archive, &path, &mut budget)?));
+    }
+    Ok(structured(blocks))
+}
+
+/// The package's linear XHTML chapters, as manifest hrefs in spine order.
+fn epub_spine(package: &str) -> crate::error::AryaResult<Vec<String>> {
+    let mut manifest = std::collections::HashMap::new();
+    let mut spine = Vec::new();
+    xml_elements(package, |e| {
+        match e.local_name().as_ref() {
+            b"item" => {
+                if let (Some(id), Some(href)) = (xml_attr(e, "id")?, xml_attr(e, "href")?) {
+                    let media = xml_attr(e, "media-type")?.unwrap_or_default();
+                    manifest.insert(id, (href, media));
+                }
+            }
+            b"itemref" => {
+                let linear = xml_attr(e, "linear")?.is_none_or(|v| v != "no");
+                if let (Some(idref), true) = (xml_attr(e, "idref")?, linear) {
+                    spine.push(idref);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(spine
+        .iter()
+        .filter_map(|id| manifest.get(id))
+        .filter(|(_, media)| matches!(media.as_str(), "application/xhtml+xml" | "text/html"))
+        .map(|(href, _)| href.clone())
+        .collect())
+}
+
+/// The archive path of `href` (percent-encoded, relative to the package
+/// directory `base`), without its fragment. `..` never climbs above the root.
+fn resolve_href(base: &str, href: &str) -> String {
+    let href = href.split('#').next().unwrap_or_default();
+    let href = percent_decode(href);
+    let mut parts: Vec<&str> = if href.starts_with('/') {
+        Vec::new()
+    } else {
+        base.split('/').filter(|p| !p.is_empty()).collect()
+    };
+    for part in href.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Markdown as blocks: ATX (`## Title`) and setext (underlined) headings, and
+/// paragraphs split at blank lines. Fenced code is kept as text, never read as
+/// headings.
+fn markdown_blocks(text: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut paragraph: Vec<&str> = Vec::new();
+    // The marker (``` or ~~~) of the fenced code block being read, if any.
+    let mut fence: Option<&str> = None;
+    let flush = |paragraph: &mut Vec<&str>, blocks: &mut Vec<Block>| {
+        if !paragraph.is_empty() {
+            blocks.push(block(BlockKind::Text, paragraph.join("\n")));
+            paragraph.clear();
+        }
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+                flush(&mut paragraph, &mut blocks);
+            } else if !trimmed.is_empty() {
+                paragraph.push(line.trim_end());
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            flush(&mut paragraph, &mut blocks);
+            fence = Some(&trimmed[..3]);
+        } else if trimmed.is_empty() {
+            flush(&mut paragraph, &mut blocks);
+        } else if let Some((level, title)) = atx_heading(trimmed) {
+            flush(&mut paragraph, &mut blocks);
+            if !title.is_empty() {
+                blocks.push(block(BlockKind::Heading { level }, title.to_string()));
+            }
+        } else if let (Some(level), [title]) = (setext_level(trimmed), paragraph.as_slice()) {
+            blocks.push(block(BlockKind::Heading { level }, title.to_string()));
+            paragraph.clear();
+        } else if paragraph.is_empty() && is_thematic_break(trimmed) {
+            // A horizontal rule carries no text.
+        } else {
+            paragraph.push(trimmed);
+        }
+    }
+    flush(&mut paragraph, &mut blocks);
+    blocks
+}
+
+fn atx_heading(line: &str) -> Option<(u8, &str)> {
+    let hashes = line.bytes().take_while(|b| *b == b'#').count();
+    let rest = &line[hashes..];
+    if !(1..=6).contains(&hashes) || !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        return None;
+    }
+    let title = rest.trim();
+    let unclosed = title.trim_end_matches('#');
+    let title = if unclosed.is_empty() || unclosed.ends_with([' ', '\t']) {
+        unclosed.trim_end()
+    } else {
+        title
+    };
+    Some((hashes as u8, title))
+}
+
+fn setext_level(line: &str) -> Option<u8> {
+    if line.bytes().all(|b| b == b'=') {
+        Some(1)
+    } else if line.len() >= 2 && line.bytes().all(|b| b == b'-') {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    let marks: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    marks.len() >= 3
+        && ["-", "*", "_"]
+            .iter()
+            .any(|m| marks.chars().all(|c| c.to_string() == *m))
 }
 
 /// Spreadsheet text via `calamine`: every sheet's cells joined row by row, so a
@@ -442,21 +760,43 @@ fn extract_delimited(bytes: &[u8], delimiter: u8) -> String {
     out
 }
 
-/// Strip HTML to text: drop `<script>`/`<style>` blocks whole, remove remaining
-/// tags, and decode the handful of entities that matter. Script/style bodies are
-/// skipped by jumping straight to their literal closing tag, so a raw `<` inside
-/// JS (`if (a < b)`) can't confuse the parser. All slicing happens at ASCII byte
-/// offsets (`<`, `>`, and the ASCII closing tag), so it is UTF-8-safe.
-fn strip_html(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
+/// HTML as blocks: `<h1>`–`<h6>` become headings and block elements
+/// (paragraphs, list items, table rows…) end a text block. `<script>`,
+/// `<style>` and `<title>` bodies are skipped by jumping straight to their
+/// literal closing tag, so a raw `<` inside JS (`if (a < b)`) can't confuse the
+/// parser. All slicing happens at ASCII byte offsets, so it is UTF-8-safe.
+fn html_blocks(html: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut buf = String::new();
+    let mut heading: Option<u8> = None;
+    let flush = |buf: &mut String, heading: Option<u8>, blocks: &mut Vec<Block>| {
+        let text = decode_entities(buf)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        buf.clear();
+        if !text.is_empty() {
+            let kind = heading.map_or(BlockKind::Text, |level| BlockKind::Heading { level });
+            blocks.push(block(kind, text));
+        }
+    };
     let mut rest = html;
     loop {
         let Some(lt) = rest.find('<') else {
-            out.push_str(rest);
+            buf.push_str(rest);
             break;
         };
-        out.push_str(&rest[..lt]);
+        buf.push_str(&rest[..lt]);
         let after = &rest[lt + 1..];
+        if let Some(comment) = after.strip_prefix("!--") {
+            match comment.find("-->") {
+                Some(end) => {
+                    rest = &comment[end + 3..];
+                    continue;
+                }
+                None => break,
+            }
+        }
         let closing = after.starts_with('/');
         let name: String = after
             .trim_start_matches('/')
@@ -465,29 +805,102 @@ fn strip_html(html: &str) -> String {
             .collect::<String>()
             .to_ascii_lowercase();
 
-        // A <script>/<style> element: skip its whole body by seeking the literal
-        // closing tag rather than treating inner `<`/`>` as markup.
-        if !closing && (name == "script" || name == "style") {
+        if !closing && matches!(name.as_str(), "script" | "style" | "title") {
             let close = format!("</{name}");
-            if let Some(pos) = find_ci_ascii(after, &close) {
-                if let Some(gt) = after[pos..].find('>') {
-                    out.push(' ');
-                    rest = &after[pos + gt + 1..];
-                    continue;
-                }
+            if let Some(gt) = find_ci_ascii(after, &close)
+                .and_then(|pos| after[pos..].find('>').map(|gt| pos + gt))
+            {
+                buf.push(' ');
+                rest = &after[gt + 1..];
+                continue;
             }
-            out.push(' ');
-            break; // unterminated block: drop the rest
+            if name != "title" {
+                break; // unterminated script or style: drop the rest
+            }
         }
 
-        // Ordinary tag: skip to its closing '>'.
         let Some(gt) = after.find('>') else {
             break;
         };
-        out.push(' ');
         rest = &after[gt + 1..];
+        let level = name
+            .strip_prefix('h')
+            .and_then(|n| n.parse::<u8>().ok())
+            .filter(|n| (1..=6).contains(n));
+        if let Some(level) = level {
+            flush(&mut buf, heading, &mut blocks);
+            heading = (!closing).then_some(level);
+        } else if heading.is_none() && is_html_block(&name) {
+            flush(&mut buf, None, &mut blocks);
+        } else if !is_html_inline(&name) {
+            buf.push(' ');
+        }
     }
-    decode_entities(&out)
+    flush(&mut buf, heading, &mut blocks);
+    blocks
+}
+
+/// Phrasing elements that can sit mid-word (a drop cap, partial emphasis), so
+/// their tags must not insert a space.
+fn is_html_inline(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "abbr"
+            | "b"
+            | "bdi"
+            | "bdo"
+            | "big"
+            | "cite"
+            | "code"
+            | "data"
+            | "dfn"
+            | "em"
+            | "font"
+            | "i"
+            | "kbd"
+            | "mark"
+            | "q"
+            | "s"
+            | "samp"
+            | "small"
+            | "span"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "time"
+            | "u"
+            | "var"
+    )
+}
+
+/// Elements whose boundaries end a paragraph of text.
+fn is_html_block(name: &str) -> bool {
+    matches!(
+        name,
+        "p" | "div"
+            | "br"
+            | "li"
+            | "ul"
+            | "ol"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "tr"
+            | "table"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "nav"
+            | "aside"
+            | "main"
+            | "body"
+            | "blockquote"
+            | "pre"
+            | "hr"
+            | "figure"
+            | "figcaption"
+    )
 }
 
 /// Case-insensitive ASCII substring search returning the byte offset in
@@ -501,14 +914,68 @@ fn find_ci_ascii(haystack: &str, needle: &str) -> Option<usize> {
     (0..=hb.len() - nb.len()).find(|&i| hb[i..i + nb.len()].eq_ignore_ascii_case(nb))
 }
 
+/// Decodes character references in one pass (so `&amp;lt;` stays `&lt;`):
+/// numeric ones and the named ones common in books. Anything else is kept
+/// verbatim.
 fn decode_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let decoded = after
+            .char_indices()
+            .take(12)
+            .find(|(_, c)| *c == ';')
+            .and_then(|(end, _)| entity(&after[..end]).map(|c| (c, end)));
+        match decoded {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn entity(name: &str) -> Option<char> {
+    if let Some(number) = name.strip_prefix('#') {
+        let code = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => number.parse().ok()?,
+        };
+        return char::from_u32(code).filter(|c| *c != '\0');
+    }
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "mdash" => '—',
+        "ndash" => '–',
+        "hellip" => '…',
+        "lsquo" => '‘',
+        "rsquo" => '’',
+        "ldquo" => '“',
+        "rdquo" => '”',
+        "laquo" => '«',
+        "raquo" => '»',
+        "bull" => '•',
+        "middot" => '·',
+        "deg" => '°',
+        "times" => '×',
+        "copy" => '©',
+        "reg" => '®',
+        "trade" => '™',
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -654,10 +1121,14 @@ mod tests {
             <w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t xml:space="preserve"> world</w:t></w:r></w:p>
             <w:p><w:r><w:t>Second line</w:t></w:r></w:p>
         </w:body></w:document>"#;
-        let text = docx_xml_to_text(xml).unwrap();
+        let text = structured(docx_blocks(xml).unwrap()).pages.remove(0).text;
         assert!(text.contains("Hello world"), "runs joined: {text:?}");
         assert!(text.contains("Second line"));
         assert!(text.contains('\n'), "paragraphs become newlines");
+    }
+
+    fn strip_html(html: &str) -> String {
+        structured(html_blocks(html)).pages.remove(0).text
     }
 
     #[test]
@@ -680,6 +1151,232 @@ mod tests {
         assert!(text.contains("déjà"));
         assert!(text.contains("vu"));
         assert!(!text.contains("junk"));
+    }
+
+    fn kinds(extracted: &Extracted) -> Vec<(Option<u8>, String)> {
+        extracted
+            .blocks
+            .iter()
+            .map(|b| match b.kind {
+                BlockKind::Heading { level } => (Some(level), b.text.clone()),
+                _ => (None, b.text.clone()),
+            })
+            .collect()
+    }
+
+    fn h(level: u8, text: &str) -> (Option<u8>, String) {
+        (Some(level), text.to_string())
+    }
+
+    fn t(text: &str) -> (Option<u8>, String) {
+        (None, text.to_string())
+    }
+
+    #[test]
+    fn the_text_budget_counts_structured_text_once() {
+        // Structured formats carry the same text twice (pages and blocks); the
+        // budget is about the document, so it must not count it twice.
+        let text = "word ".repeat(MAX_TEXT_BYTES / 5 - 1);
+        let extracted = Extracted {
+            pages: vec![Page {
+                page: Some(1),
+                text: text.clone(),
+            }],
+            blocks: vec![Block {
+                page: Some(1),
+                kind: BlockKind::Text,
+                text,
+            }],
+            extractor: "text",
+            page_count: 1,
+        };
+        validate_extracted(&extracted).unwrap();
+    }
+
+    #[test]
+    fn markdown_headings_and_paragraphs_become_blocks() {
+        let md = "# Soups\n\nIntro para.\n\n## Carrot soup\nSimmer carrots.\nServe warm.\n\n\
+                  ```\n# not a heading\n```\n\nSetext Title\n===\n\nBody.\n";
+        let extracted = extract("md", md.as_bytes()).unwrap();
+        assert_eq!(
+            kinds(&extracted),
+            [
+                h(1, "Soups"),
+                t("Intro para."),
+                h(2, "Carrot soup"),
+                t("Simmer carrots.\nServe warm."),
+                t("# not a heading"),
+                h(1, "Setext Title"),
+                t("Body."),
+            ]
+        );
+        assert!(extracted.pages[0].text.contains("Serve warm."));
+        let paths: Vec<String> = super::super::chunk::passages(&extracted)
+            .iter()
+            .map(|p| p.path_line())
+            .collect();
+        assert!(
+            paths.contains(&"Soups › Carrot soup".to_string()),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_closing_hashes_and_non_headings() {
+        let extracted = extract("markdown", b"## Dal ##\n#hashtag is text\n").unwrap();
+        assert_eq!(kinds(&extracted), [h(2, "Dal"), t("#hashtag is text")]);
+    }
+
+    #[test]
+    fn html_headings_and_paragraphs_become_blocks() {
+        let html = "<html><head><title>Page</title><style>h1{color:red}</style></head>\
+            <body><h1 class=\"x\">Soups &amp; Stews</h1><p>Intro&#8217;s\n  text</p>\
+            <h2>Carrot <em>soup</em></h2><p>Simmer.</p><div>Serve.</div>\
+            <script>var s = \"<h1>no</h1>\";</script></body></html>";
+        let extracted = extract("html", html.as_bytes()).unwrap();
+        assert_eq!(
+            kinds(&extracted),
+            [
+                h(1, "Soups & Stews"),
+                t("Intro’s text"),
+                h(2, "Carrot soup"),
+                t("Simmer."),
+                t("Serve."),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_elements_do_not_split_words() {
+        // Drop caps and mid-word emphasis are common in books: "<span>L</span>isten".
+        let html = "<p><span class=\"dropcap\">L</span>isten <b>care</b>fully<br/>now</p>";
+        assert_eq!(
+            kinds(&structured(html_blocks(html))),
+            [t("Listen carefully"), t("now")]
+        );
+    }
+
+    #[test]
+    fn entities_decode_once_including_numeric_references() {
+        assert_eq!(decode_entities("&amp;lt;"), "&lt;");
+        assert_eq!(decode_entities("&#x2014;&#8212;&mdash;"), "———");
+        assert_eq!(
+            decode_entities("AT&T &bogus; &#xZZ; &"),
+            "AT&T &bogus; &#xZZ; &"
+        );
+        assert_eq!(decode_entities("&ldquo;Hi&rdquo; &hellip;"), "“Hi” …");
+    }
+
+    fn epub_fixture(members: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, body) in members {
+            archive
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(body.as_bytes()).unwrap();
+        }
+        archive.finish().unwrap().into_inner()
+    }
+
+    const CONTAINER: &str = r#"<?xml version="1.0"?>
+        <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+          <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+        </container>"#;
+
+    #[test]
+    fn epub_chapters_are_read_in_spine_order_with_headings() {
+        let opf = r#"<?xml version="1.0"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+              <manifest>
+                <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+                <item id="c2" href="text/ch%202.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="css" href="style.css" media-type="text/css"/>
+              </manifest>
+              <spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="nav" linear="no"/></spine>
+            </package>"#;
+        let bytes = epub_fixture(&[
+            ("mimetype", "application/epub+zip"),
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            (
+                "OEBPS/nav.xhtml",
+                "<html><body><h1>Contents</h1></body></html>",
+            ),
+            (
+                "OEBPS/text/ch1.xhtml",
+                "<html><body><h1>Breakfast</h1><p>Oats.</p></body></html>",
+            ),
+            (
+                "OEBPS/text/ch 2.xhtml",
+                "<html><body><h1>Lunch</h1><h2>Dal</h2><p>Lentils.</p></body></html>",
+            ),
+            ("OEBPS/style.css", "h1 { color: red }"),
+        ]);
+        assert!(is_text_ext("epub"));
+        let extracted = extract("epub", &bytes).unwrap();
+        assert_eq!(
+            kinds(&extracted),
+            [
+                h(1, "Breakfast"),
+                t("Oats."),
+                h(1, "Lunch"),
+                h(2, "Dal"),
+                t("Lentils."),
+            ]
+        );
+        assert!(extracted.pages[0].text.contains("Lentils."));
+    }
+
+    #[test]
+    fn epub_without_a_package_is_rejected() {
+        let no_container = epub_fixture(&[("mimetype", "application/epub+zip")]);
+        assert!(extract("epub", &no_container).is_err());
+        let empty_spine = epub_fixture(&[
+            ("META-INF/container.xml", CONTAINER),
+            (
+                "OEBPS/content.opf",
+                "<package><manifest/><spine/></package>",
+            ),
+        ]);
+        assert!(extract("epub", &empty_spine).is_err());
+    }
+
+    #[test]
+    fn epub_hrefs_resolve_relative_to_the_package() {
+        assert_eq!(
+            resolve_href("OEBPS", "text/a.xhtml#x"),
+            "OEBPS/text/a.xhtml"
+        );
+        assert_eq!(
+            resolve_href("OEBPS/pkg", "../text/a%20b.xhtml"),
+            "OEBPS/text/a b.xhtml"
+        );
+        assert_eq!(resolve_href("", "../../a.xhtml"), "a.xhtml");
+    }
+
+    #[test]
+    fn docx_title_and_heading_styles_become_headings() {
+        let xml = r#"<w:document><w:body>
+            <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Cookbook</w:t></w:r></w:p>
+            <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Soups</w:t></w:r></w:p>
+            <w:p><w:r><w:t>Warm</w:t></w:r><w:r><w:br/><w:t>bowls.</w:t></w:r></w:p>
+            <w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>Carrot</w:t></w:r></w:p>
+            <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Simmer.</w:t></w:r></w:p>
+            <w:p></w:p>
+        </w:body></w:document>"#;
+        let extracted = extract("docx", &docx_fixture(xml)).unwrap();
+        assert_eq!(
+            kinds(&extracted),
+            [
+                h(1, "Cookbook"),
+                h(2, "Soups"),
+                t("Warm bowls."),
+                h(3, "Carrot"),
+                t("Simmer."),
+            ]
+        );
     }
 
     #[test]
