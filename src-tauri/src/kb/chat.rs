@@ -383,7 +383,7 @@ pub(crate) fn answer_traced(
             model_reply: None,
         });
     }
-    let hits = fit_hits(hits, num_ctx);
+    let hits = order_for_attention(fit_hits(hits, num_ctx));
     let (context, citations) = build_context(&hits);
     let prior = serde_json::to_string(history)?;
     let user = format!(
@@ -509,6 +509,23 @@ fn fit_hits(mut hits: Vec<KbHit>, num_ctx: u32) -> Vec<KbHit> {
         .max(1);
     hits.truncate(keep);
     hits
+}
+
+/// Reorders best-first passages so the strongest sit at both ends of the
+/// context (1, 3, 5, …, 4, 2): models read the start and end of a long prompt
+/// most reliably and the middle least ("lost in the middle", Liu et al. 2023).
+fn order_for_attention(hits: Vec<KbHit>) -> Vec<KbHit> {
+    let mut front = Vec::with_capacity(hits.len());
+    let mut back = Vec::with_capacity(hits.len() / 2);
+    for (rank, hit) in hits.into_iter().enumerate() {
+        if rank % 2 == 0 {
+            front.push(hit);
+        } else {
+            back.push(hit);
+        }
+    }
+    front.extend(back.into_iter().rev());
+    front
 }
 
 /// The window for `model` (one Ollama lookup per answer; it is local and cheap).
@@ -703,6 +720,23 @@ mod tests {
             rerank_score,
             ..hit(id, "book.pdf", Some(1), "text")
         }
+    }
+
+    #[test]
+    fn the_strongest_passages_go_to_both_ends_of_the_context() {
+        let order = |n: usize| -> Vec<String> {
+            let hits = (1..=n)
+                .map(|r| hit(&r.to_string(), "b.pdf", None, "t"))
+                .collect();
+            order_for_attention(hits)
+                .into_iter()
+                .map(|h| h.chunk_id)
+                .collect()
+        };
+        assert_eq!(order(5), ["1", "3", "5", "4", "2"]);
+        assert_eq!(order(4), ["1", "3", "4", "2"]);
+        assert_eq!(order(1), ["1"]);
+        assert!(order(0).is_empty());
     }
 
     #[test]
