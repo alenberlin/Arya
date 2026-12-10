@@ -12,6 +12,9 @@
 
 pub mod chat;
 pub mod commands;
+// Measurement harness only (`make rag-eval`); never part of the shipped app.
+#[cfg(test)]
+mod eval;
 pub mod extract;
 pub mod extract_worker;
 pub mod ingest;

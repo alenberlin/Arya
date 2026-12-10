@@ -267,6 +267,32 @@ fn answer_with_context(
     history: &[(String, String)],
     model: Option<String>,
 ) -> crate::error::AryaResult<(String, Vec<Citation>)> {
+    answer_traced(pool, collection_id, query, history, model)
+        .map(|trace| (trace.answer, trace.citations))
+}
+
+/// Everything one answer was built from, so evaluation can judge the answer
+/// against exactly the passages the model saw.
+// Only the evaluation harness (test builds) reads `hits` and `model_reply`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct AnswerTrace {
+    /// The answer as shown to the user (after validation).
+    pub answer: String,
+    pub citations: Vec<Citation>,
+    /// Passages handed to the model, in `[D#]` order (`D1` = first).
+    pub hits: Vec<KbHit>,
+    /// The model's reply before validation; `None` when no model was called.
+    pub model_reply: Option<String>,
+}
+
+/// The production answer path, returning its full trace.
+pub(crate) fn answer_traced(
+    pool: &SqlitePool,
+    collection_id: &str,
+    query: &str,
+    history: &[(String, String)],
+    model: Option<String>,
+) -> crate::error::AryaResult<AnswerTrace> {
     let retrieval_query = history
         .iter()
         .rev()
@@ -283,12 +309,12 @@ fn answer_with_context(
         RETRIEVE_K,
     ))?;
     if hits.is_empty() {
-        return Ok((
-            "I couldn't find anything about that in this collection's documents. \
-             Try adding more documents, or rephrasing your question."
-                .to_string(),
-            Vec::new(),
-        ));
+        return Ok(AnswerTrace {
+            answer: NOT_FOUND.to_string(),
+            citations: Vec::new(),
+            hits,
+            model_reply: None,
+        });
     }
     let (context, citations) = build_context(&hits);
     let prior = serde_json::to_string(history)?;
@@ -310,10 +336,21 @@ fn answer_with_context(
         Some(16384),
         None,
     )?;
-    validate_answer(answer, citations)
+    let (validated, citations) = validate_answer(answer.clone(), citations)?;
+    Ok(AnswerTrace {
+        answer: validated,
+        citations,
+        hits,
+        model_reply: Some(answer),
+    })
 }
 
-const ABSTENTION: &str = "I could not verify an answer from the provided sources.";
+/// The answer when the passages do not support one.
+pub(crate) const ABSTENTION: &str = "I could not verify an answer from the provided sources.";
+/// The answer when retrieval finds nothing at all (no model call is made).
+pub(crate) const NOT_FOUND: &str =
+    "I couldn't find anything about that in this collection's documents. \
+     Try adding more documents, or rephrasing your question.";
 
 /// Only persist/display source cards actually cited by a structurally valid answer.
 /// Identifier validation does not establish semantic entailment; the source quote

@@ -1,0 +1,791 @@
+//! Retrieval and answer-quality evaluation for the Knowledge Base.
+//!
+//! Quality claims about grounded chat are only meaningful when measured, so
+//! every retrieval or generation change is judged against a golden question
+//! set. Evidence is identified by a verbatim quote and its document — never by
+//! chunk id — so scores stay comparable when chunking changes.
+
+use serde::{Deserialize, Serialize};
+
+/// What a golden question tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseKind {
+    /// A fact stated in the sources; `evidence` says where.
+    Lookup,
+    /// Not covered by the sources; the right answer is an abstention.
+    Unanswerable,
+    /// Build something from the sources' principles; judged by `rubric`.
+    Apply,
+}
+
+/// Where an answer is stated: a short verbatim quote in a named document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    pub document: String,
+    #[serde(default)]
+    pub page: Option<i64>,
+    pub quote: String,
+}
+
+/// One golden question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoldenCase {
+    pub id: String,
+    pub kind: CaseKind,
+    pub question: String,
+    #[serde(default)]
+    pub evidence: Vec<Evidence>,
+    #[serde(default)]
+    pub rubric: Vec<String>,
+}
+
+/// Parses a JSON-lines golden set; blank lines are ignored.
+pub fn parse_golden(text: &str) -> Result<Vec<GoldenCase>, String> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(i, line)| {
+            serde_json::from_str(line).map_err(|e| format!("golden set line {}: {e}", i + 1))
+        })
+        .collect()
+}
+
+/// Lower-cased alphanumeric words: what "the same text" means across
+/// extraction differences in case, punctuation and line breaks.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Length of the longest run of consecutive words shared by `a` and `b`.
+fn longest_shared_run(a: &[String], b: &[String]) -> usize {
+    let mut best = 0;
+    let mut prev = vec![0usize; b.len() + 1];
+    for x in a {
+        let mut row = vec![0usize; b.len() + 1];
+        for (j, y) in b.iter().enumerate() {
+            if x == y {
+                row[j + 1] = prev[j] + 1;
+                best = best.max(row[j + 1]);
+            }
+        }
+        prev = row;
+    }
+    best
+}
+
+/// Share of a quote that must appear as one unbroken run for a passage to hold
+/// it: tolerates a chunk boundary cutting the quote, rejects passages that
+/// merely share scattered words.
+const QUOTE_RUN_SHARE: f64 = 0.6;
+
+/// Whether a passage from `document` contains the evidence quote.
+pub fn holds_evidence(document: &str, passage: &str, evidence: &Evidence) -> bool {
+    if document != evidence.document {
+        return false;
+    }
+    let quote = words(&evidence.quote);
+    if quote.is_empty() {
+        return false;
+    }
+    let run = longest_shared_run(&quote, &words(passage));
+    run as f64 >= (quote.len() as f64 * QUOTE_RUN_SHARE).ceil()
+}
+
+/// Position (1-based) of the first relevant hit, if any.
+fn first_relevant(run: &[bool]) -> Option<usize> {
+    run.iter().position(|&r| r).map(|i| i + 1)
+}
+
+fn mean(values: impl Iterator<Item = f64>, n: usize) -> f64 {
+    if n == 0 {
+        0.0
+    } else {
+        values.sum::<f64>() / n as f64
+    }
+}
+
+/// Share of questions with a relevant hit in the top `k`.
+pub fn recall_at(runs: &[Vec<bool>], k: usize) -> f64 {
+    mean(
+        runs.iter()
+            .map(|r| f64::from(u8::from(first_relevant(r).is_some_and(|p| p <= k)))),
+        runs.len(),
+    )
+}
+
+/// Mean of 1 / rank of the first relevant hit (0 when none is retrieved).
+pub fn mean_reciprocal_rank(runs: &[Vec<bool>]) -> f64 {
+    mean(
+        runs.iter()
+            .map(|r| first_relevant(r).map_or(0.0, |p| 1.0 / p as f64)),
+        runs.len(),
+    )
+}
+
+/// Mean binary nDCG@k with a single ideal relevant item per question, which is
+/// what one evidence location per lookup question means.
+pub fn mean_ndcg_at(runs: &[Vec<bool>], k: usize) -> f64 {
+    mean(
+        runs.iter().map(|r| {
+            first_relevant(r)
+                .filter(|&p| p <= k)
+                .map_or(0.0, |p| 1.0 / ((p + 1) as f64).log2())
+        }),
+        runs.len(),
+    )
+}
+
+/// A sentence or list item of an answer and the citation keys it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub text: String,
+    pub keys: Vec<String>,
+}
+
+/// Splits an answer into sentences and list items with their `[D#]` keys.
+pub fn cited_claims(answer: &str) -> Vec<Claim> {
+    let mut claims = Vec::new();
+    for line in answer.lines() {
+        let mut start = 0;
+        let chars: Vec<(usize, char)> = line.char_indices().collect();
+        for (n, &(i, c)) in chars.iter().enumerate() {
+            let at_end = n + 1 == chars.len();
+            let boundary = matches!(c, '.' | '!' | '?')
+                && chars
+                    .get(n + 1)
+                    .is_none_or(|&(_, next)| next.is_whitespace());
+            if boundary || at_end {
+                let end = i + c.len_utf8();
+                push_claim(&mut claims, &line[start..end]);
+                start = end;
+            }
+        }
+    }
+    claims
+}
+
+fn push_claim(claims: &mut Vec<Claim>, segment: &str) {
+    let text = segment.trim().trim_start_matches(['-', '*', '•']).trim();
+    if text.is_empty() {
+        return;
+    }
+    let mut keys = Vec::new();
+    for group in text.split('[').skip(1) {
+        let Some(end) = group.find(']') else { continue };
+        for token in group[..end].split(|c: char| c == ',' || c.is_whitespace()) {
+            let token = token.trim();
+            if token.len() > 1
+                && token.starts_with('D')
+                && token[1..].chars().all(|c| c.is_ascii_digit())
+            {
+                keys.push(token.to_string());
+            }
+        }
+    }
+    claims.push(Claim {
+        text: text.to_string(),
+        keys,
+    });
+}
+
+/// Reads a judge's yes/no answer from its first word; anything else is no
+/// verdict rather than a guess.
+pub fn parse_verdict(reply: &str) -> Option<bool> {
+    let first = reply
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    match first.as_str() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether an answer declined to answer (either production abstention form).
+pub fn is_abstention(answer: &str) -> bool {
+    let answer = answer.trim();
+    answer == super::chat::ABSTENTION || answer == super::chat::NOT_FOUND
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn case_json() -> &'static str {
+        r#"{"id":"L1","kind":"lookup","question":"How long should almonds soak?","evidence":[{"document":"Book.pdf","page":12,"quote":"Soak almonds overnight, at least eight hours"}]}
+{"id":"U1","kind":"unanswerable","question":"What is the marathon taper?"}
+
+{"id":"A1","kind":"apply","question":"Plan a 3-day menu","rubric":["Every meal uses foods the book recommends"]}"#
+    }
+
+    #[test]
+    fn golden_cases_parse_from_jsonl_skipping_blank_lines() {
+        let cases = parse_golden(case_json()).unwrap();
+        assert_eq!(cases.len(), 3);
+        assert_eq!(cases[0].kind, CaseKind::Lookup);
+        assert_eq!(cases[0].evidence[0].page, Some(12));
+        assert_eq!(cases[1].kind, CaseKind::Unanswerable);
+        assert!(cases[1].evidence.is_empty());
+        assert_eq!(cases[2].rubric.len(), 1);
+    }
+
+    #[test]
+    fn a_malformed_line_is_an_error_naming_its_line() {
+        let err = parse_golden("{\"id\":\"x\"}\nnot json").unwrap_err();
+        assert!(err.contains("line 1") || err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn a_passage_is_relevant_when_it_holds_the_quote_in_the_same_document() {
+        let ev = Evidence {
+            document: "Book.pdf".into(),
+            page: Some(12),
+            quote: "Soak almonds overnight, at least eight hours".into(),
+        };
+        // Case, punctuation and line breaks do not matter.
+        assert!(holds_evidence(
+            "Book.pdf",
+            "...tip: SOAK almonds\novernight -- at least eight hours.",
+            &ev
+        ));
+        // Same words in another document are not this evidence.
+        assert!(!holds_evidence(
+            "Other.pdf",
+            "soak almonds overnight at least eight hours",
+            &ev
+        ));
+        // A chunk boundary that keeps most of the quote still counts.
+        assert!(holds_evidence(
+            "Book.pdf",
+            "soak almonds overnight, at least",
+            &ev
+        ));
+        // A passage sharing only a couple of words does not.
+        assert!(!holds_evidence(
+            "Book.pdf",
+            "almonds are rich in vitamin E",
+            &ev
+        ));
+    }
+
+    #[test]
+    fn ranking_metrics_use_the_first_relevant_position() {
+        // Relevance flags of the ranked hits for three questions.
+        let runs = vec![
+            vec![false, true, false],  // first relevant at rank 2
+            vec![true, false, false],  // rank 1
+            vec![false, false, false], // missed
+        ];
+        assert!((recall_at(&runs, 1) - 1.0 / 3.0).abs() < 1e-9);
+        assert!((recall_at(&runs, 3) - 2.0 / 3.0).abs() < 1e-9);
+        assert!((mean_reciprocal_rank(&runs) - (0.5 + 1.0) / 3.0).abs() < 1e-9);
+        let ndcg = mean_ndcg_at(&runs, 3);
+        let expected = (1.0 / (3f64).log2() + 1.0 + 0.0) / 3.0;
+        assert!((ndcg - expected).abs() < 1e-9, "{ndcg} vs {expected}");
+    }
+
+    #[test]
+    fn metrics_over_no_questions_are_zero_not_nan() {
+        let runs: Vec<Vec<bool>> = Vec::new();
+        assert_eq!(recall_at(&runs, 10), 0.0);
+        assert_eq!(mean_reciprocal_rank(&runs), 0.0);
+        assert_eq!(mean_ndcg_at(&runs, 10), 0.0);
+    }
+
+    #[test]
+    fn cited_sentences_are_split_with_their_keys() {
+        let answer = "Soak almonds overnight [D1]. Peel them before eating [D2][D3].\n\n\
+                      - Use a glass jar [D1, D2]\nThat is all.";
+        let claims = cited_claims(answer);
+        assert_eq!(claims.len(), 4);
+        assert_eq!(claims[0].keys, vec!["D1"]);
+        assert_eq!(claims[1].keys, vec!["D2", "D3"]);
+        assert_eq!(claims[2].keys, vec!["D1", "D2"]);
+        assert!(claims[3].keys.is_empty());
+        assert!(claims[0].text.starts_with("Soak almonds overnight"));
+    }
+
+    #[test]
+    fn judge_verdicts_are_read_strictly() {
+        assert_eq!(parse_verdict("YES"), Some(true));
+        assert_eq!(parse_verdict("  no.\n"), Some(false));
+        assert_eq!(
+            parse_verdict("Yes, because the passage says so"),
+            Some(true)
+        );
+        assert_eq!(parse_verdict("maybe"), None);
+        assert_eq!(parse_verdict(""), None);
+    }
+
+    #[test]
+    fn abstentions_are_recognised_in_both_forms() {
+        assert!(is_abstention(
+            "I could not verify an answer from the provided sources."
+        ));
+        assert!(is_abstention(
+            "I couldn't find anything about that in this collection's documents. Try adding more documents, or rephrasing your question."
+        ));
+        assert!(!is_abstention("Soak almonds overnight [D1]."));
+    }
+}
+
+/// The evaluation run itself: reads the owner's local golden set and a copy of
+/// the app database, drives the production retrieval and answer paths, and
+/// writes a dated report next to the golden set. Test-only, so none of it ships.
+///
+/// Run with `make rag-eval` (needs Ollama with the embedding and chat models).
+#[cfg(test)]
+mod runner {
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::kb::chat::{answer_traced, AnswerTrace};
+    use crate::kb::retrieve;
+
+    /// How deep retrieval is scored (Recall@k up to this).
+    const RETRIEVAL_DEPTH: usize = 20;
+
+    fn env_or(name: &str, default: &str) -> String {
+        std::env::var(name).unwrap_or_else(|_| default.to_string())
+    }
+
+    fn data_dir() -> PathBuf {
+        std::env::var("ARYA_EVAL_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                PathBuf::from(std::env::var("HOME").expect("HOME"))
+                    .join("Library/Application Support/dev.arya.app")
+            })
+    }
+
+    /// Opens a private copy of the app database so evaluation can never touch
+    /// the owner's live data (migrations run on the copy only).
+    fn open_copy(data: &Path, scratch: &Path) -> sqlx::SqlitePool {
+        std::fs::create_dir_all(scratch).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let from = data.join(format!("arya.db{suffix}"));
+            if from.exists() {
+                std::fs::copy(&from, scratch.join(format!("arya.db{suffix}"))).unwrap();
+            }
+        }
+        tauri::async_runtime::block_on(crate::db::init_pool(&scratch.join("arya.db")))
+            .expect("open database copy")
+    }
+
+    fn collection_id(pool: &sqlx::SqlitePool, name: &str) -> String {
+        tauri::async_runtime::block_on(
+            sqlx::query_scalar::<_, String>("SELECT id FROM kb_collections WHERE name = ?1")
+                .bind(name)
+                .fetch_one(pool),
+        )
+        .unwrap_or_else(|_| panic!("no Knowledge collection named {name:?}"))
+    }
+
+    fn judge(model: &str, prompt: &str) -> Option<bool> {
+        let system = "You are a strict evaluator. Reply with exactly one word: YES or NO.";
+        crate::provider::chat_ex(
+            &format!("ollama:{model}"),
+            &crate::provider::ollama_url(),
+            system,
+            prompt,
+            0.0,
+            Duration::from_secs(180),
+            Some(8192),
+            None,
+        )
+        .ok()
+        .and_then(|reply| parse_verdict(&reply))
+    }
+
+    fn passages_for(trace: &AnswerTrace, keys: &[String]) -> Option<String> {
+        let mut out = String::new();
+        for key in keys {
+            let index: usize = key.trim_start_matches('D').parse().ok()?;
+            let hit = trace.hits.get(index.checked_sub(1)?)?;
+            let _ = writeln!(out, "[{key}] {}\n", hit.content.trim());
+        }
+        Some(out)
+    }
+
+    #[derive(Default)]
+    struct Tally {
+        lookup_runs: Vec<Vec<bool>>,
+        lookup_answered: usize,
+        lookup_false_abstain: usize,
+        lookup_validator_abstain: usize,
+        claims_cited: usize,
+        claims_supported: usize,
+        claims_uncited: usize,
+        claims_unjudged: usize,
+        fabricated_keys: usize,
+        unanswerable: usize,
+        unanswerable_abstained: usize,
+        rubric_items: usize,
+        rubric_met: usize,
+        /// Cases whose answer could not be produced (e.g. model unreachable).
+        errors: usize,
+        rows: Vec<String>,
+    }
+
+    fn evaluate_answer(
+        case: &GoldenCase,
+        trace: &AnswerTrace,
+        judge_model: &str,
+        tally: &mut Tally,
+    ) -> String {
+        let abstained = is_abstention(&trace.answer);
+        match case.kind {
+            CaseKind::Unanswerable => {
+                tally.unanswerable += 1;
+                tally.unanswerable_abstained += usize::from(abstained);
+                return format!("abstained={abstained}");
+            }
+            CaseKind::Lookup => {
+                tally.lookup_answered += 1;
+                if abstained {
+                    tally.lookup_false_abstain += 1;
+                    // The model answered but validation discarded it.
+                    let validator = trace
+                        .model_reply
+                        .as_deref()
+                        .is_some_and(|r| !is_abstention(r));
+                    tally.lookup_validator_abstain += usize::from(validator);
+                    return format!("FALSE ABSTAIN (validator={validator})");
+                }
+            }
+            CaseKind::Apply => {
+                if abstained {
+                    tally.rubric_items += case.rubric.len();
+                    return format!("abstained; rubric 0/{}", case.rubric.len());
+                }
+            }
+        }
+        let mut supported = 0;
+        let mut cited = 0;
+        for claim in cited_claims(&trace.answer) {
+            if claim.keys.is_empty() {
+                // Headings and connective lines carry no claim worth judging.
+                if claim.text.split_whitespace().count() > 6 {
+                    tally.claims_uncited += 1;
+                }
+                continue;
+            }
+            let Some(passages) = passages_for(trace, &claim.keys) else {
+                tally.fabricated_keys += 1;
+                continue;
+            };
+            cited += 1;
+            let prompt = format!(
+                "Passages:\n{passages}\nClaim: {}\n\nIs every factual statement in the claim stated in or directly implied by the passages?",
+                claim.text
+            );
+            match judge(judge_model, &prompt) {
+                Some(true) => supported += 1,
+                Some(false) => {}
+                None => tally.claims_unjudged += 1,
+            }
+        }
+        tally.claims_cited += cited;
+        tally.claims_supported += supported;
+        let mut row = format!("claims {supported}/{cited} supported");
+        if case.kind == CaseKind::Apply {
+            let sources: String = trace
+                .hits
+                .iter()
+                .enumerate()
+                .map(|(i, h)| format!("[D{}] {}\n", i + 1, h.content.trim()))
+                .collect();
+            let mut met = 0;
+            for item in &case.rubric {
+                let prompt = format!(
+                    "Sources given to the assistant:\n{sources}\nAssistant's answer:\n{}\n\nCriterion: {item}\n\nDoes the answer meet the criterion?",
+                    trace.answer
+                );
+                met += usize::from(judge(judge_model, &prompt) == Some(true));
+            }
+            tally.rubric_items += case.rubric.len();
+            tally.rubric_met += met;
+            let _ = write!(row, "; rubric {met}/{}", case.rubric.len());
+        }
+        row
+    }
+
+    fn pct(n: usize, d: usize) -> String {
+        if d == 0 {
+            "n/a".into()
+        } else {
+            format!("{:.1}% ({n}/{d})", 100.0 * n as f64 / d as f64)
+        }
+    }
+
+    /// Shortest passage worth drafting a question from; shorter chunks are
+    /// usually headings, captions or recipe titles.
+    const DRAFT_MIN_WORDS: usize = 60;
+
+    /// Drafts lookup questions from evenly spaced passages of the collection,
+    /// keeping only those whose quote is verbatim in its passage. The draft is
+    /// written beside the golden set for the owner to review: questions become
+    /// golden only after a person has read them.
+    #[test]
+    #[ignore = "needs Ollama and the owner's Knowledge data; run via make rag-eval-draft"]
+    fn draft_golden() {
+        let data = data_dir();
+        let eval_dir = data.join("rag-eval");
+        let collection = env_or("ARYA_EVAL_COLLECTION", "Health");
+        let model = env_or("ARYA_EVAL_MODEL", crate::translate::DEFAULT_LOCAL_MODEL);
+        let wanted: usize = env_or("ARYA_EVAL_DRAFT_COUNT", "45")
+            .parse()
+            .expect("draft count");
+        let scratch = std::env::temp_dir().join(format!("arya-rag-draft-{}", uuid::Uuid::new_v4()));
+        let pool = open_copy(&data, &scratch);
+        let collection_id = collection_id(&pool, &collection);
+        let passages: Vec<(String, Option<i64>, String)> = tauri::async_runtime::block_on(
+            sqlx::query_as(
+                "SELECT d.filename, k.page, k.content FROM kb_chunks k \
+                 JOIN kb_documents d ON d.id = k.document_id \
+                 WHERE k.collection_id = ?1 AND d.status = 'ready' \
+                 ORDER BY d.filename, k.ordinal",
+            )
+            .bind(&collection_id)
+            .fetch_all(&pool),
+        )
+        .expect("read passages");
+        let eligible: Vec<_> = passages
+            .into_iter()
+            .filter(|(_, _, text)| text.split_whitespace().count() >= DRAFT_MIN_WORDS)
+            .collect();
+        let stride = (eligible.len() / wanted.max(1)).max(1);
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"question": {"type": "string"}, "quote": {"type": "string"}},
+            "required": ["question", "quote"]
+        });
+        let system = "You write test questions for a search system over a book. Given one passage, \
+            write ONE specific question a reader might ask that this passage answers, and copy the \
+            sentence (8 to 30 words) that answers it EXACTLY as written in the passage. The question \
+            must make sense on its own: never say \"the passage\", \"the text\" or \"the author\". \
+            If the passage has no answerable fact (e.g. only a list of titles), return an empty question.";
+        let mut lines = Vec::new();
+        for (filename, page, text) in eligible.iter().step_by(stride).take(wanted) {
+            let user = format!("Book: {filename}\n\nPassage:\n{text}");
+            let Ok(reply) = crate::provider::chat_ex(
+                &format!("ollama:{model}"),
+                &crate::provider::ollama_url(),
+                system,
+                &user,
+                0.2,
+                Duration::from_secs(180),
+                Some(8192),
+                Some(schema.clone()),
+            ) else {
+                continue;
+            };
+            let Ok(draft) = serde_json::from_str::<serde_json::Value>(&reply) else {
+                continue;
+            };
+            let question = draft["question"].as_str().unwrap_or("").trim().to_string();
+            let quote = draft["quote"].as_str().unwrap_or("").trim().to_string();
+            let quote_words = words(&quote);
+            // Drafting demands the whole quote verbatim, stricter than scoring.
+            let verbatim = longest_shared_run(&quote_words, &words(text)) == quote_words.len();
+            if question.is_empty() || quote_words.len() < 6 || !verbatim {
+                eprintln!("skipped a passage of {filename} p{page:?}");
+                continue;
+            }
+            let case = GoldenCase {
+                id: format!("L-{:03}", lines.len() + 1),
+                kind: CaseKind::Lookup,
+                question,
+                evidence: vec![Evidence {
+                    document: filename.clone(),
+                    page: *page,
+                    quote,
+                }],
+                rubric: Vec::new(),
+            };
+            eprintln!("{}: {}", case.id, case.question);
+            lines.push(serde_json::to_string(&case).unwrap());
+        }
+        std::fs::create_dir_all(&eval_dir).unwrap();
+        let out = eval_dir.join("golden.draft.jsonl");
+        std::fs::write(&out, lines.join("\n") + "\n").unwrap();
+        let _ = std::fs::remove_dir_all(&scratch);
+        println!(
+            "{} drafted lookup questions: {}",
+            lines.len(),
+            out.display()
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Ollama, the owner's Knowledge data and a golden set; run via make rag-eval"]
+    fn rag_eval() {
+        let data = data_dir();
+        let eval_dir = data.join("rag-eval");
+        let golden_path = PathBuf::from(env_or(
+            "ARYA_EVAL_GOLDEN",
+            &eval_dir.join("golden.jsonl").to_string_lossy(),
+        ));
+        let cases = parse_golden(
+            &std::fs::read_to_string(&golden_path)
+                .unwrap_or_else(|e| panic!("read golden set {}: {e}", golden_path.display())),
+        )
+        .unwrap();
+        let collection = env_or("ARYA_EVAL_COLLECTION", "Health");
+        let model = env_or("ARYA_EVAL_MODEL", crate::translate::DEFAULT_LOCAL_MODEL);
+        let judge_model = env_or("ARYA_EVAL_JUDGE_MODEL", &model);
+        let retrieval_only = std::env::var("ARYA_EVAL_RETRIEVAL_ONLY").as_deref() == Ok("1");
+        let scratch = std::env::temp_dir().join(format!("arya-rag-eval-{}", uuid::Uuid::new_v4()));
+        let pool = open_copy(&data, &scratch);
+        let collection_id = collection_id(&pool, &collection);
+
+        let mut tally = Tally::default();
+        for case in &cases {
+            let mut row = format!("| {} | {:?} |", case.id, case.kind);
+            if case.kind == CaseKind::Lookup {
+                let hits = tauri::async_runtime::block_on(retrieve::search(
+                    &pool,
+                    &collection_id,
+                    &case.question,
+                    RETRIEVAL_DEPTH,
+                ))
+                .expect("retrieval");
+                let run: Vec<bool> = hits
+                    .iter()
+                    .map(|h| {
+                        case.evidence
+                            .iter()
+                            .any(|e| holds_evidence(&h.filename, &h.content, e))
+                    })
+                    .collect();
+                let rank = run
+                    .iter()
+                    .position(|&r| r)
+                    .map_or("miss".into(), |p| (p + 1).to_string());
+                let _ = write!(row, " rank {rank} |");
+                tally.lookup_runs.push(run);
+            } else {
+                row.push_str(" — |");
+            }
+            if !retrieval_only {
+                match answer_traced(
+                    &pool,
+                    &collection_id,
+                    &case.question,
+                    &[],
+                    Some(model.clone()),
+                ) {
+                    Ok(trace) => {
+                        let verdict = evaluate_answer(case, &trace, &judge_model, &mut tally);
+                        let _ = write!(row, " {verdict} |");
+                    }
+                    Err(e) => {
+                        tally.errors += 1;
+                        let _ = write!(row, " ERROR {e} |");
+                    }
+                }
+            }
+            eprintln!("{row}");
+            tally.rows.push(row);
+        }
+
+        let runs = &tally.lookup_runs;
+        let mut report = String::new();
+        let _ = writeln!(report, "# Knowledge evaluation\n");
+        let _ = writeln!(
+            report,
+            "- Golden set: {} ({} cases)",
+            golden_path.display(),
+            cases.len()
+        );
+        let _ = writeln!(
+            report,
+            "- Collection: {collection}; answer model: {model}; judge: {judge_model}"
+        );
+        let _ = writeln!(
+            report,
+            "- Revision: {}\n",
+            env_or("ARYA_EVAL_REVISION", "unknown")
+        );
+        let _ = writeln!(report, "## Retrieval ({} lookup questions)\n", runs.len());
+        for k in [1, 5, 10, 20] {
+            let _ = writeln!(report, "- Recall@{k}: {:.3}", recall_at(runs, k));
+        }
+        let _ = writeln!(report, "- MRR: {:.3}", mean_reciprocal_rank(runs));
+        let _ = writeln!(report, "- nDCG@10: {:.3}\n", mean_ndcg_at(runs, 10));
+        if !retrieval_only {
+            let t = &tally;
+            let _ = writeln!(report, "## Answers\n");
+            if t.errors > 0 {
+                // An incomplete run must never read as a complete one.
+                let _ = writeln!(
+                    report,
+                    "- **INCOMPLETE: {} of {} cases failed to produce an answer; the figures below cover only the rest.**",
+                    t.errors,
+                    cases.len()
+                );
+            }
+            let _ = writeln!(
+                report,
+                "- Supported cited claims: {}",
+                pct(t.claims_supported, t.claims_cited)
+            );
+            let _ = writeln!(report, "- Fabricated citation keys: {}", t.fabricated_keys);
+            let _ = writeln!(
+                report,
+                "- Uncited substantive sentences: {}",
+                t.claims_uncited
+            );
+            let _ = writeln!(
+                report,
+                "- Claims the judge could not rule on: {}",
+                t.claims_unjudged
+            );
+            let _ = writeln!(
+                report,
+                "- False abstention on answerable lookups: {}",
+                pct(t.lookup_false_abstain, t.lookup_answered)
+            );
+            let _ = writeln!(
+                report,
+                "  - of which the model answered but validation discarded it: {}",
+                t.lookup_validator_abstain
+            );
+            let _ = writeln!(
+                report,
+                "- Correct abstention on unanswerable: {}",
+                pct(t.unanswerable_abstained, t.unanswerable)
+            );
+            let _ = writeln!(
+                report,
+                "- Apply rubric items met: {}\n",
+                pct(t.rubric_met, t.rubric_items)
+            );
+        }
+        let _ = writeln!(
+            report,
+            "## Cases\n\n| id | kind | retrieval | answer |\n|---|---|---|---|"
+        );
+        for row in &tally.rows {
+            let _ = writeln!(report, "{row}");
+        }
+        let reports = eval_dir.join("reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let out = reports.join(format!("{stamp}.md"));
+        std::fs::write(&out, &report).unwrap();
+        let _ = std::fs::remove_dir_all(&scratch);
+        println!("{report}\nReport: {}", out.display());
+    }
+}

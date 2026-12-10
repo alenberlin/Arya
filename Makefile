@@ -1,7 +1,7 @@
 # Arya development targets. `make verify` is the full local gate and must be
 # green before any milestone closes.
 
-.PHONY: verify verify-front verify-rust verify-sidecar verify-native verify-release asr-bench e2e help
+.PHONY: verify verify-front verify-rust verify-sidecar verify-native verify-release asr-bench rag-eval rag-eval-draft e2e help
 
 # On macOS, the active MacOSX27.0 SDK ships a libSystem.B.tbd referencing the
 # arm64e.x1 slice. whisper-rs-sys's CMake C-compiler probe can't consume that
@@ -27,6 +27,8 @@ help:
 	@echo "verify-sidecar sidecar typecheck + tests"
 	@echo "verify-release compile the Rust shell in RELEASE (catches release-only breakage the debug gate misses)"
 	@echo "asr-bench      run the ignored ASR acceptance gates (downloads ~148 MB models; CI gate)"
+	@echo "rag-eval       score Knowledge retrieval + answers on the local golden set (needs Ollama; writes a dated report)"
+	@echo "rag-eval-draft draft golden lookup questions from the Knowledge library for the owner to review"
 	@echo "e2e            run the dev_hooks E2E runner (requires a built debug binary; macOS only)"
 
 verify: verify-front verify-rust verify-sidecar verify-native
@@ -79,6 +81,19 @@ asr-bench:
 	    --test streaming_bench -- --ignored --nocapture
 	cargo test --release --manifest-path src-tauri/Cargo.toml \
 	    --test diarize_probe -- --ignored --nocapture
+
+# Knowledge (RAG) evaluation. The golden set, the database it reads (a private
+# copy is used) and the reports all live under the app data dir's rag-eval/,
+# never in the repo. ARYA_EVAL_MODEL / ARYA_EVAL_JUDGE_MODEL /
+# ARYA_EVAL_COLLECTION / ARYA_EVAL_RETRIEVAL_ONLY=1 tune a run.
+rag-eval:
+	ARYA_EVAL_REVISION=$$(git rev-parse --short HEAD)$$(git diff --quiet || echo -dirty) \
+	cargo test --manifest-path src-tauri/Cargo.toml --lib \
+	    -- kb::eval::runner::rag_eval --exact --ignored --nocapture
+
+rag-eval-draft:
+	cargo test --manifest-path src-tauri/Cargo.toml --lib \
+	    -- kb::eval::runner::draft_golden --exact --ignored --nocapture
 
 # E2E runner for the env-gated dev_hooks module. Each scenario spawns the
 # local debug binary with the matching ARYA_DEV_* var set and asserts the
