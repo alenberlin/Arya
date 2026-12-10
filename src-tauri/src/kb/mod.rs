@@ -27,6 +27,7 @@ pub mod mode;
 pub mod ocr;
 pub(crate) mod rerank;
 pub mod retrieve;
+pub(crate) mod summary;
 
 use serde::Serialize;
 

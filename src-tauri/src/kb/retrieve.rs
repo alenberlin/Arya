@@ -59,6 +59,16 @@ pub struct KbHit {
     pub rerank_score: Option<f32>,
 }
 
+/// Which of a collection's chunks a search considers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// The documents' own text: what the books say, and nothing else.
+    Text,
+    /// The text plus Arya's summaries of it (Apply answers, which need the
+    /// shape of whole chapters and books).
+    WithSummaries,
+}
+
 /// A chunk loaded into memory for scoring.
 #[derive(Clone)]
 struct ChunkRow {
@@ -70,6 +80,8 @@ struct ChunkRow {
     embedding: Vec<f32>,
     passage_id: Option<String>,
     heading_path: String,
+    /// A search key for one of Arya's summaries rather than document text.
+    summary: bool,
 }
 
 /// Search one collection for the `limit` most relevant chunks, reordered by
@@ -82,6 +94,7 @@ pub(crate) async fn search(
     collection_id: &str,
     query: &str,
     limit: usize,
+    scope: Scope,
     reranker: std::sync::Arc<dyn Rerank>,
 ) -> crate::error::AryaResult<Vec<KbHit>> {
     search_at(
@@ -89,6 +102,7 @@ pub(crate) async fn search(
         collection_id,
         query,
         limit,
+        scope,
         crate::provider::ollama_url(),
         std::time::Duration::from_secs(120),
         reranker,
@@ -96,11 +110,13 @@ pub(crate) async fn search(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn search_at(
     pool: &SqlitePool,
     collection_id: &str,
     query: &str,
     limit: usize,
+    scope: Scope,
     endpoint: String,
     timeout: std::time::Duration,
     reranker: std::sync::Arc<dyn Rerank>,
@@ -110,6 +126,7 @@ async fn search_at(
         collection_id,
         query,
         limit,
+        scope,
         move || Box::new(OllamaEmbedder::new(endpoint.clone()).with_timeout(timeout)),
         reranker,
     )
@@ -124,6 +141,7 @@ async fn search_with(
     collection_id: &str,
     query: &str,
     limit: usize,
+    scope: Scope,
     make_embedder: impl Fn() -> Box<dyn Embedder> + Send + Sync + Clone + 'static,
     reranker: std::sync::Arc<dyn Rerank>,
 ) -> crate::error::AryaResult<Vec<KbHit>> {
@@ -172,6 +190,7 @@ async fn search_with(
         // the caller wants; without it the first `limit` are today's order.
         let candidates = rank(
             &rows,
+            scope,
             &query_vec,
             &fts_ranked,
             pool_size,
@@ -194,6 +213,7 @@ async fn search_with(
 /// or embedder.
 fn rank(
     rows: &[ChunkRow],
+    scope: Scope,
     query_vec: &[f32],
     fts_ranked_ids: &[String],
     pool_size: usize,
@@ -209,8 +229,10 @@ fn rank(
     // This conservative floor is an explicit policy, not a claim of entailment.
     let keyword_hits: std::collections::HashSet<&str> =
         fts_ranked_ids.iter().map(String::as_str).collect();
-    vector_scored
-        .retain(|&i| cosines[i] >= 0.35 || keyword_hits.contains(rows[i].chunk_id.as_str()));
+    let in_scope = |i: usize| scope == Scope::WithSummaries || !rows[i].summary;
+    vector_scored.retain(|&i| {
+        in_scope(i) && (cosines[i] >= 0.35 || keyword_hits.contains(rows[i].chunk_id.as_str()))
+    });
     vector_scored.sort_by(|&a, &b| {
         cosines[b]
             .partial_cmp(&cosines[a])
@@ -221,6 +243,7 @@ fn rank(
     let index_by_id: HashMap<&str, usize> = rows
         .iter()
         .enumerate()
+        .filter(|&(i, _)| in_scope(i))
         .map(|(i, r)| (r.chunk_id.as_str(), i))
         .collect();
 
@@ -442,9 +465,10 @@ async fn load_chunks(
     #[allow(clippy::type_complexity)]
     let rows = sqlx::query_as::<
         _,
-        (String, String, String, Option<i64>, String, Vec<u8>, Option<String>, String),
+        (String, String, String, Option<i64>, String, Vec<u8>, Option<String>, String, bool),
     >(
-        "SELECT c.id, c.document_id, d.filename, c.page, c.content, c.embedding, c.passage_id, c.heading_path \
+        "SELECT c.id, c.document_id, d.filename, c.page, c.content, c.embedding, c.passage_id, c.heading_path, \
+                c.kind = 'summary' \
          FROM kb_chunks c JOIN kb_documents d ON d.id = c.document_id \
          WHERE c.collection_id = ?1 AND d.status = 'ready' AND c.model = ?2",
     )
@@ -456,7 +480,17 @@ async fn load_chunks(
     let chunks: Vec<ChunkRow> = rows
         .into_iter()
         .map(
-            |(chunk_id, document_id, filename, page, content, blob, passage_id, heading_path)| {
+            |(
+                chunk_id,
+                document_id,
+                filename,
+                page,
+                content,
+                blob,
+                passage_id,
+                heading_path,
+                summary,
+            )| {
                 ChunkRow {
                     chunk_id,
                     document_id,
@@ -466,6 +500,7 @@ async fn load_chunks(
                     embedding: blob_to_f32(&blob),
                     passage_id,
                     heading_path,
+                    summary,
                 }
             },
         )
@@ -533,7 +568,34 @@ mod tests {
             embedding,
             passage_id: None,
             heading_path: String::new(),
+            summary: false,
         }
+    }
+
+    fn rank_text(
+        rows: &[ChunkRow],
+        query_vec: &[f32],
+        fts: &[String],
+        pool_size: usize,
+        limit: usize,
+    ) -> Vec<KbHit> {
+        rank(rows, Scope::Text, query_vec, fts, pool_size, limit)
+    }
+
+    #[test]
+    fn summaries_are_searched_only_when_the_scope_includes_them() {
+        let mut summary = row("summary", vec![1.0, 0.0]);
+        summary.summary = true;
+        let rows = [summary, row("text", vec![0.9, 0.1])];
+        let fts = ["summary".to_string()];
+        let ids = |scope| -> Vec<String> {
+            rank(&rows, scope, &[1.0, 0.0], &fts, 20, 5)
+                .into_iter()
+                .map(|h| h.chunk_id)
+                .collect()
+        };
+        assert_eq!(ids(Scope::Text), ["text"]);
+        assert_eq!(ids(Scope::WithSummaries), ["summary", "text"]);
     }
 
     /// Hands out embedders sharing one recorder.
@@ -589,9 +651,17 @@ mod tests {
             let shared = shared.clone();
             move || Box::new(shared.clone()) as Box<dyn Embedder>
         };
-        let hits = search_with(&pool, "c1", "q?", 5, make, crate::kb::rerank::tests::off())
-            .await
-            .unwrap();
+        let hits = search_with(
+            &pool,
+            "c1",
+            "q?",
+            5,
+            Scope::Text,
+            make,
+            crate::kb::rerank::tests::off(),
+        )
+        .await
+        .unwrap();
         let ids: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
         assert_eq!(ids, ["gemma"]);
         assert_eq!(*shared.0 .1.lock().unwrap(), ["embeddinggemma"]);
@@ -641,7 +711,7 @@ mod tests {
             absent: true,
             ..Default::default()
         });
-        let fused = search_with(&pool, "c1", "q?", 2, make, off.clone())
+        let fused = search_with(&pool, "c1", "q?", 2, Scope::Text, make, off.clone())
             .await
             .unwrap();
         assert_eq!(
@@ -658,7 +728,7 @@ mod tests {
             table: vec![("passage c".into(), 2.0), ("passage b".into(), 1.0)],
             ..Default::default()
         });
-        let hits = search_with(&pool, "c1", "q?", 2, make, on.clone())
+        let hits = search_with(&pool, "c1", "q?", 2, Scope::Text, make, on.clone())
             .await
             .unwrap();
         assert_eq!(
@@ -791,7 +861,7 @@ mod tests {
 
     #[test]
     fn unrelated_vectors_without_lexical_evidence_abstain() {
-        assert!(rank(&[row("unrelated", vec![0.0, 1.0])], &[1.0, 0.0], &[], 20, 5).is_empty());
+        assert!(rank_text(&[row("unrelated", vec![0.0, 1.0])], &[1.0, 0.0], &[], 20, 5).is_empty());
     }
 
     #[tokio::test]
@@ -821,6 +891,7 @@ mod tests {
                 "empty",
                 "question",
                 5,
+                Scope::Text,
                 endpoint,
                 if slow {
                     std::time::Duration::from_millis(80)
@@ -939,7 +1010,7 @@ mod tests {
         ];
         let query_vec = vec![1.0, 0.0];
         let fts = vec!["c1".to_string(), "c3".to_string()];
-        let hits = rank(&rows, &query_vec, &fts, 10, 3);
+        let hits = rank_text(&rows, &query_vec, &fts, 10, 3);
 
         assert_eq!(hits.len(), 3);
         // c1: best vector rank (pos 0) + FTS rank (pos 0) → highest fused score.
@@ -1025,7 +1096,7 @@ mod tests {
             row("n4", vec![0.45, 0.6]),
         ];
         let fts = vec!["n1".into(), "n2".into(), "n3".into(), "n4".into()];
-        let hits = rank(&rows, &[1.0, 0.0], &fts, 20, 3);
+        let hits = rank_text(&rows, &[1.0, 0.0], &fts, 20, 3);
         assert!(
             hits.iter().any(|h| h.chunk_id == "target"),
             "the strongest semantic match must survive keyword-dense noise"
@@ -1040,7 +1111,7 @@ mod tests {
             row("c2", vec![0.9, 0.1]),
             row("c3", vec![0.5, 0.5]),
         ];
-        let hits = rank(&rows, &[1.0, 0.0], &[], 10, 2);
+        let hits = rank_text(&rows, &[1.0, 0.0], &[], 10, 2);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].chunk_id, "c1");
     }
@@ -1314,6 +1385,7 @@ mod tests {
             "c1",
             "how much did sales increase?",
             3,
+            Scope::Text,
             crate::kb::rerank::tests::off(),
         ))
         .unwrap();
@@ -1417,6 +1489,7 @@ mod tests {
                     "c",
                     &question,
                     10,
+                    Scope::Text,
                     move || Box::new(Fixed(v.clone())) as Box<dyn Embedder>,
                     std::sync::Arc::new(crate::kb::rerank::NoRerank),
                 ))

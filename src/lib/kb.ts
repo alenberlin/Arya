@@ -57,6 +57,24 @@ export interface KbDocument {
   error: string | null;
   createdAt: string;
   updatedAt: string;
+  /** Background summaries of a ready document (written after it is searchable). */
+  summaryStatus: KbSummaryStatus;
+  /** Summaries written so far, of `summaryTotal` planned (0 until planned). */
+  summaryDone: number;
+  summaryTotal: number;
+  summaryError: string | null;
+}
+
+export type KbSummaryStatus = "pending" | "running" | "ready" | "failed" | "cancelled";
+
+/** Payload of the `kb:summary` event emitted as a document's summaries are written. */
+export interface KbSummaryEvent {
+  documentId: string;
+  collectionId: string;
+  status: KbSummaryStatus;
+  done: number;
+  total: number;
+  error: string | null;
 }
 
 /** Payload of the `kb:progress` event emitted as documents ingest. */

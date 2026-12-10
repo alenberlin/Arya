@@ -626,7 +626,17 @@ mod runner {
         }
         let mut supported = 0;
         let mut cited = 0;
-        for claim in cited_claims(&trace.answer) {
+        // Faithfulness covers the books' claims; Arya's own sections are
+        // judged by the Apply rubric instead.
+        let own = crate::kb::cite::arya_own_lines(&trace.answer);
+        let from_books: String = trace
+            .answer
+            .lines()
+            .zip(&own)
+            .filter(|(_, own)| !**own || trace.mode != crate::kb::mode::AnswerMode::Apply)
+            .map(|(line, _)| format!("{line}\n"))
+            .collect();
+        for claim in cited_claims(&from_books) {
             if claim.keys.is_empty() {
                 // Headings and connective lines carry no claim worth judging.
                 if claim.text.split_whitespace().count() > 6 {
@@ -815,6 +825,7 @@ mod runner {
             &collection_id,
             "warm-up",
             RETRIEVAL_DEPTH,
+            retrieve::Scope::Text,
             reranker.clone(),
         ))
         .expect("warm-up retrieval");
@@ -826,6 +837,7 @@ mod runner {
                     &collection_id,
                     &case.question,
                     RETRIEVAL_DEPTH,
+                    retrieve::Scope::Text,
                     reranker.clone(),
                 ))
                 .expect("retrieval");
@@ -840,6 +852,7 @@ mod runner {
                     &collection_id,
                     &case.question,
                     RETRIEVAL_DEPTH,
+                    retrieve::Scope::Text,
                     reranker.clone(),
                 ))
                 .expect("retrieval");

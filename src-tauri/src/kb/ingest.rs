@@ -139,7 +139,11 @@ pub fn ingest_blocking(
         Err("the local embedding model (Ollama) isn't running".into())
     };
     match &result {
-        Ok(()) => emit_progress(app, document_id, &collection_id, "ready", None),
+        Ok(()) => {
+            emit_progress(app, document_id, &collection_id, "ready", None);
+            // The index was replaced, so its summaries are written anew.
+            super::summary::kick(app, pool);
+        }
         Err(e) => {
             set_status(
                 pool,
@@ -465,6 +469,8 @@ fn write_chunks(
         sqlx::query(
             "UPDATE kb_documents SET status = 'ready', extractor = ?2, page_count = ?3, \
                  chunk_count = ?4, pipeline_version = ?5, error = NULL, \
+                 summary_status = 'pending', summary_done = 0, summary_total = 0, \
+                 summary_error = NULL, \
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
         )
         .bind(document_id)
@@ -546,6 +552,9 @@ pub(crate) fn refresh_document(
 /// At startup, re-queue documents left `pending`/`processing` by a crash or
 /// quit mid-ingest so they finish (or fail cleanly) rather than hanging forever.
 pub async fn recover_unfinished(app: AppHandle, pool: SqlitePool) {
+    if let Err(e) = super::summary::retry_failed(&pool).await {
+        tracing::warn!(error = %e, "kb: could not requeue failed summaries");
+    }
     let ids: Vec<String> = match sqlx::query_scalar(
         "SELECT id FROM kb_documents WHERE status IN ('pending', 'processing')",
     )
@@ -581,7 +590,10 @@ pub async fn recover_unfinished(app: AppHandle, pool: SqlitePool) {
         }
     })
     .await;
-    refresh_outdated(app, pool).await;
+    refresh_outdated(app.clone(), pool.clone()).await;
+    // Summaries left unfinished by a quit, and those of documents indexed
+    // before summaries existed.
+    super::summary::kick(&app, &pool);
 }
 
 /// Re-indexes documents built by an older pipeline, one at a time through the
@@ -617,6 +629,7 @@ async fn refresh_outdated(app: AppHandle, pool: SqlitePool) {
                     if let Some(collection) = collection {
                         emit_progress(&app, &id, &collection, "ready", None);
                     }
+                    super::summary::kick(&app, &pool);
                 }
                 Err(e) => tracing::warn!(document = %id, error = %e, "kb: re-index deferred"),
             }
@@ -1053,8 +1066,17 @@ mod tests {
                 .await
                 .unwrap();
             sqlx::query(
-                "INSERT INTO kb_documents (id, collection_id, filename, ext, status) \
-                 VALUES ('d1', 'c1', 'a.txt', 'txt', 'processing')",
+                "INSERT INTO kb_documents (id, collection_id, filename, ext, status, \
+                 summary_status, summary_done, summary_total) \
+                 VALUES ('d1', 'c1', 'a.txt', 'txt', 'processing', 'ready', 3, 3)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            // A summary of the previous index, which the new one replaces.
+            sqlx::query(
+                "INSERT INTO kb_passages (id, collection_id, document_id, ordinal, content, kind, summary_key) \
+                 VALUES ('old', 'c1', 'd1', 1000000, 'old summary', 'summary', 'k')",
             )
             .execute(&pool)
             .await
@@ -1087,6 +1109,16 @@ mod tests {
                     .unwrap();
             assert_eq!(status, "ready");
             assert_eq!(chunk_count, 2);
+            // The new index gets new summaries; the old ones are gone.
+            let summaries: (String, i64, i64) = sqlx::query_as(
+                "SELECT summary_status, summary_done, \
+                 (SELECT COUNT(*) FROM kb_passages WHERE kind = 'summary') \
+                 FROM kb_documents WHERE id = 'd1'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(summaries, ("pending".into(), 0, 0));
 
             let chunks_n: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM kb_chunks WHERE document_id='d1'")

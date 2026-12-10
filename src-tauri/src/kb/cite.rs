@@ -7,6 +7,11 @@
 //! stray sentence discarding a whole, otherwise grounded answer. Headings,
 //! short labels, lead-in lines, table headers and notes about what the sources
 //! do *not* cover are structure, not claims, and pass without a citation.
+//!
+//! An Apply answer also has sections holding Arya's own work ("Applied by
+//! Arya", "Not covered by your books"). Their heading labels them as not from
+//! the books, so their uncited lines are kept; a citation there must still
+//! name a real passage. A Lookup answer gets no such exemption.
 
 use std::collections::BTreeSet;
 
@@ -17,6 +22,37 @@ const MAX_RANGE: u32 = 20;
 const LEAD_IN_MAX_WORDS: usize = 12;
 /// Longest unpunctuated line that counts as a label ("**Breakfast**").
 const LABEL_MAX_WORDS: usize = 4;
+
+/// Headings (lowercase) that open a section of Arya's own work in an Apply
+/// answer; the Apply prompt asks for exactly these.
+const OWN_SECTIONS: [&str; 2] = ["applied by arya", "not covered by your books"];
+
+/// For each line of `answer`, whether it lies in one of Arya's own sections
+/// (the heading included). A section runs until the next heading of its level
+/// or higher, so its sub-headings ("### Day 1") stay inside it.
+pub(crate) fn arya_own_lines(answer: &str) -> Vec<bool> {
+    let mut open_at: Option<usize> = None;
+    answer
+        .lines()
+        .map(|line| {
+            if let Some(level) = heading_level(line) {
+                if open_at.is_some_and(|l| level <= l) {
+                    open_at = None;
+                }
+                let title = line
+                    .trim_start()
+                    .trim_start_matches('#')
+                    .trim()
+                    .trim_matches(|c: char| c == '*' || c == '_')
+                    .to_lowercase();
+                if open_at.is_none() && OWN_SECTIONS.iter().any(|s| title.starts_with(s)) {
+                    open_at = Some(level);
+                }
+            }
+            open_at.is_some()
+        })
+        .collect()
+}
 
 /// The outcome of checking one answer.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,15 +67,19 @@ pub(crate) struct Checked {
 }
 
 /// Checks `answer` against `sources` passages numbered `D1..=Dsources`.
-pub(crate) fn check(answer: &str, sources: u32) -> Checked {
+/// `own_sections` exempts Arya's own sections from the citation requirement
+/// (Apply answers only).
+pub(crate) fn check(answer: &str, sources: u32, own_sections: bool) -> Checked {
     let lines: Vec<&str> = answer.lines().collect();
+    let own = arya_own_lines(answer);
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut used = BTreeSet::new();
     let mut removed = false;
     for (i, line) in lines.iter().enumerate() {
         let previous = i.checked_sub(1).map(|p| lines[p]);
         let next = lines.get(i + 1).copied();
-        match check_line(line, previous, next, sources) {
+        let lenient = own_sections && own[i];
+        match check_line(line, previous, next, sources, lenient) {
             LineOutcome::Keep(text, keys) => {
                 used.extend(keys);
                 out.push(text);
@@ -75,11 +115,19 @@ enum Piece<'a> {
     Cite(Vec<u32>),
 }
 
-fn check_line(line: &str, previous: Option<&str>, next: Option<&str>, sources: u32) -> LineOutcome {
+/// Checks one line. `lenient` (a line of Arya's own section) keeps uncited
+/// text; a statement citing a passage that does not exist is dropped either way.
+fn check_line(
+    line: &str,
+    previous: Option<&str>,
+    next: Option<&str>,
+    sources: u32,
+    lenient: bool,
+) -> LineOutcome {
     let pieces = merge_adjacent_cites(split_pieces(line));
     let has_cite = pieces.iter().any(|p| matches!(p, Piece::Cite(_)));
     if !has_cite {
-        return if is_structure(line, previous, next) {
+        return if lenient || is_structure(line, previous, next) {
             LineOutcome::Keep(line.to_string(), Vec::new())
         } else {
             LineOutcome::Drop
@@ -130,14 +178,14 @@ fn check_line(line: &str, previous: Option<&str>, next: Option<&str>, sources: u
         }
     }
     if pending.chars().any(char::is_alphanumeric) {
-        if is_gap_note(&pending) {
+        if lenient || is_gap_note(&pending) {
             kept.push_str(&pending);
         } else {
             trimmed = true;
         }
     }
     let kept = kept.trim_end().to_string();
-    if keys.is_empty() {
+    if keys.is_empty() && !(lenient && kept.chars().any(char::is_alphanumeric)) {
         LineOutcome::Drop
     } else if trimmed {
         LineOutcome::Trimmed(kept, keys)
@@ -253,12 +301,18 @@ fn render(pieces: &[Piece<'_>]) -> String {
 }
 
 fn is_heading(line: &str) -> bool {
+    heading_level(line).is_some()
+}
+
+/// The level of a markdown ATX heading (`## x` is 2), if `line` is one.
+fn heading_level(line: &str) -> Option<usize> {
     let t = line.trim_start();
     let hashes = t.bytes().take_while(|c| *c == b'#').count();
-    (1..=6).contains(&hashes)
+    ((1..=6).contains(&hashes)
         && t.as_bytes()
             .get(hashes)
-            .is_some_and(u8::is_ascii_whitespace)
+            .is_some_and(u8::is_ascii_whitespace))
+    .then_some(hashes)
 }
 
 fn is_table_row(line: &str) -> bool {
@@ -355,9 +409,86 @@ mod tests {
         }
     }
 
+    const APPLY_ANSWER: &str = "## From your books\n\
+        Soak almonds overnight before eating them [D1].\n\
+        Raw food is best eaten before noon, which helps digestion a lot.\n\
+        \n\
+        ## Applied by Arya (not from your books)\n\
+        ### Day 1\n\
+        | Meal | Dish |\n\
+        |---|---|\n\
+        | Lunch | Khichdi with a side of greens |\n\
+        Have the soaked almonds as a mid-morning snack (applies [D1]).\n\
+        Pair it with a salad, which the books call ideal [D9].\n\
+        Keep the portions moderate so you stay comfortable all afternoon.\n\
+        \n\
+        ## Not covered by your books\n\
+        Weight training routines.\n\
+        \n\
+        ## Summary\n\
+        Overall this plan is gentle and easy to follow every day.";
+
+    #[test]
+    fn arya_s_own_sections_run_to_the_next_heading_of_their_level() {
+        let own = arya_own_lines(APPLY_ANSWER);
+        let lines: Vec<&str> = APPLY_ANSWER.lines().collect();
+        let owned: Vec<&str> = lines
+            .iter()
+            .zip(&own)
+            .filter(|(_, o)| **o)
+            .map(|(l, _)| l.trim())
+            .collect();
+        assert!(owned.contains(&"### Day 1"));
+        assert!(owned.contains(&"Weight training routines."));
+        assert!(!owned.iter().any(|l| l.contains("Soak almonds")));
+        assert!(!owned.iter().any(|l| l.contains("Overall this plan")));
+    }
+
+    #[test]
+    fn in_an_apply_answer_only_arya_s_own_sections_keep_uncited_lines() {
+        let checked = check(APPLY_ANSWER, 3, true);
+        let text = &checked.text;
+        assert!(text.contains("Soak almonds overnight before eating them [D1]."));
+        // Uncited "book" content and uncited lines outside Arya's sections go.
+        assert!(!text.contains("before noon"), "{text}");
+        assert!(!text.contains("Overall this plan"), "{text}");
+        // Arya's own work stays, labelled by its section.
+        assert!(
+            text.contains("| Lunch | Khichdi with a side of greens |"),
+            "{text}"
+        );
+        assert!(text.contains("(applies [D1])"), "{text}");
+        assert!(text.contains("Keep the portions moderate"), "{text}");
+        assert!(text.contains("Weight training routines."), "{text}");
+        // A fabricated key is rejected even in Arya's own section.
+        assert!(!text.contains("[D9]") && !text.contains("ideal"), "{text}");
+        assert!(checked.removed);
+        assert_eq!(checked.used, BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn a_lookup_answer_gets_no_exemption_from_a_section_heading() {
+        let checked = check(APPLY_ANSWER, 3, false);
+        let text = &checked.text;
+        assert!(text.contains("Soak almonds"));
+        for gone in ["Khichdi", "Keep the portions", "Weight training"] {
+            assert!(!text.contains(gone), "{gone}: {text}");
+        }
+    }
+
+    #[test]
+    fn arya_s_own_section_alone_is_not_a_grounded_answer() {
+        let checked = check(
+            "## Applied by Arya (not from your books)\nDo three sets of squats twice a week.",
+            3,
+            true,
+        );
+        assert!(checked.text.is_empty());
+    }
+
     #[test]
     fn nothing_cited_means_nothing_kept() {
-        let checked = check("## Plan\nJust advice.", 3);
+        let checked = check("## Plan\nJust advice.", 3, false);
         assert!(checked.text.is_empty());
         assert!(checked.used.is_empty());
     }

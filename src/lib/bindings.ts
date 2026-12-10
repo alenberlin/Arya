@@ -183,7 +183,12 @@ export const commands = {
 	/**  Copy each file picked in the OS dialog into the collection and ingest it. */
 	kbAddDocuments: (collectionId: string, paths: string[]) => typedError<KbDocument[], AryaError>(__TAURI_INVOKE("kb_add_documents", { collectionId, paths })),
 	kbDeleteDocument: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("kb_delete_document", { id })),
-	/**  Cancel pending/running ingestion. The original staged file is retained for retry. */
+	/**
+	 *  Cancel the work in progress on a document: a pending/running ingestion
+	 *  (the original staged file is retained for retry), or else the background
+	 *  summaries of a searchable document (it stays searchable; summaries already
+	 *  written remain; a re-index starts them again).
+	 */
 	kbCancelDocument: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("kb_cancel_document", { id })),
 	/**  Re-run extraction + embedding for one document (e.g. after starting Ollama). */
 	kbReindexDocument: (id: string) => typedError<null, AryaError>(__TAURI_INVOKE("kb_reindex_document", { id })),
@@ -642,6 +647,15 @@ export type KbDocument = {
 	error: string | null,
 	createdAt: string,
 	updatedAt: string,
+	/**
+	 *  Background summaries of a ready document: pending | running | ready |
+	 *  failed | cancelled.
+	 */
+	summaryStatus: string,
+	/**  Summaries written so far, of `summary_total` planned (0 until planned). */
+	summaryDone: number,
+	summaryTotal: number,
+	summaryError: string | null,
 };
 
 /**  A retrieved chunk with its fused relevance and everything needed to cite it. */

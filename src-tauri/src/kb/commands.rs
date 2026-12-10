@@ -214,10 +214,18 @@ pub struct KbDocument {
     pub error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// Background summaries of a ready document: pending | running | ready |
+    /// failed | cancelled.
+    pub summary_status: String,
+    /// Summaries written so far, of `summary_total` planned (0 until planned).
+    pub summary_done: i64,
+    pub summary_total: i64,
+    pub summary_error: Option<String>,
 }
 
 const DOCUMENT_SELECT: &str = "SELECT id, collection_id, filename, ext, byte_size, status, \
-     extractor, page_count, chunk_count, error, created_at, updated_at FROM kb_documents";
+     extractor, page_count, chunk_count, error, created_at, updated_at, summary_status, \
+     summary_done, summary_total, summary_error FROM kb_documents";
 
 #[specta::specta]
 #[tauri::command]
@@ -404,18 +412,42 @@ pub async fn kb_search(
     let limit = limit.unwrap_or(8).clamp(1, 50) as usize;
     let pool = pool.inner().clone();
     let reranker = super::rerank::shared(app.path().app_data_dir());
-    super::retrieve::search(&pool, &collection_id, &query, limit, reranker).await
+    super::retrieve::search(
+        &pool,
+        &collection_id,
+        &query,
+        limit,
+        super::retrieve::Scope::Text,
+        reranker,
+    )
+    .await
 }
 
-/// Cancel pending/running ingestion. The original staged file is retained for retry.
+/// Cancel the work in progress on a document: a pending/running ingestion
+/// (the original staged file is retained for retry), or else the background
+/// summaries of a searchable document (it stays searchable; summaries already
+/// written remain; a re-index starts them again).
 #[specta::specta]
 #[tauri::command]
 pub async fn kb_cancel_document(
     pool: State<'_, SqlitePool>,
     id: String,
 ) -> crate::error::AryaResult<()> {
-    sqlx::query("UPDATE kb_documents SET status = 'cancelled', error = 'Cancelled; original file retained', ingest_generation = ingest_generation + 1 WHERE id = ?1 AND status IN ('pending', 'processing')")
-        .bind(&id).execute(&*pool).await?;
+    cancel_document(&pool, &id).await
+}
+
+async fn cancel_document(pool: &SqlitePool, id: &str) -> crate::error::AryaResult<()> {
+    let ingest = sqlx::query("UPDATE kb_documents SET status = 'cancelled', error = 'Cancelled; original file retained', ingest_generation = ingest_generation + 1 WHERE id = ?1 AND status IN ('pending', 'processing')")
+        .bind(id).execute(pool).await?;
+    if ingest.rows_affected() == 0 {
+        sqlx::query(
+            "UPDATE kb_documents SET summary_status = 'cancelled' \
+             WHERE id = ?1 AND status = 'ready' AND summary_status IN ('pending', 'running', 'failed')",
+        )
+        .bind(id)
+        .execute(pool)
+        .await?;
+    }
     Ok(())
 }
 
@@ -454,6 +486,39 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn cancelling_stops_ingestion_first_and_otherwise_the_summaries() {
+        let pool = test_pool().await;
+        let coll = insert_collection(&pool, "C").await;
+        for (id, status) in [("ingesting", "processing"), ("searchable", "ready")] {
+            sqlx::query(
+                "INSERT INTO kb_documents (id, collection_id, filename, status, summary_status) \
+                 VALUES (?1, ?2, 'b.pdf', ?3, 'running')",
+            )
+            .bind(id)
+            .bind(&coll)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for id in ["ingesting", "searchable"] {
+            cancel_document(&pool, id).await.unwrap();
+        }
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT id, status, summary_status FROM kb_documents ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("ingesting".into(), "cancelled".into(), "running".into()),
+                ("searchable".into(), "ready".into(), "cancelled".into()),
+            ]
+        );
     }
 
     #[tokio::test]
