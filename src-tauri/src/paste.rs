@@ -1501,6 +1501,28 @@ mod macos {
         }
     }
 
+    /// An empty pasteboard no other test, thread or process can reach, so tests
+    /// never touch the user's general clipboard or each other's boards.
+    ///
+    /// Not `pasteboardWithUniqueName`: its name is only a clock tick, so boards
+    /// created in the same tick by parallel tests (or by concurrent test runs)
+    /// were one shared board. The process id separates live processes and the
+    /// counter separates threads; clearing drops anything left on a board of
+    /// the same name by an earlier process that had this pid.
+    #[cfg(test)]
+    pub(super) fn isolated_board() -> Retained<NSPasteboard> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "dev.arya.test.pasteboard.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
+        board.clearContents();
+        board
+    }
+
     impl super::Clipboard for MacClipboard {
         fn change_count(&self) -> isize {
             self.board().changeCount()
@@ -1849,7 +1871,7 @@ mod macos {
         #[test]
         fn isolated_board_restores_multiple_items_and_binary_formats() {
             // Unique named boards never access or mutate the user's general clipboard.
-            let board = NSPasteboard::pasteboardWithUniqueName();
+            let board = isolated_board();
             let text_kind = NSString::from_str("public.utf8-plain-text");
             let html_kind = NSString::from_str("public.html");
             let binary_kind = NSString::from_str("dev.arya.test.binary");
@@ -1897,7 +1919,7 @@ mod macos {
 
         #[test]
         fn isolated_empty_board_is_restored_without_leaving_dictation() {
-            let board = NSPasteboard::pasteboardWithUniqueName();
+            let board = isolated_board();
             board.clearContents();
             let mut restore = ClipboardRestore::snapshot(board.clone());
             stage_text(&mut restore, "private dictation");
@@ -1907,7 +1929,7 @@ mod macos {
 
         #[test]
         fn isolated_restore_failure_is_reported_and_drop_does_not_retry() {
-            let board = NSPasteboard::pasteboardWithUniqueName();
+            let board = isolated_board();
             let mut restore = ClipboardRestore::snapshot(board.clone());
             stage_text(&mut restore, "temporary dictation");
             let error = restore.restore_using(|_, _| false).unwrap_err();
@@ -1927,7 +1949,7 @@ mod macos {
 
         #[test]
         fn isolated_board_preserves_a_newer_copy() {
-            let board = NSPasteboard::pasteboardWithUniqueName();
+            let board = isolated_board();
             let mut restore = ClipboardRestore::snapshot(board.clone());
             stage_text(&mut restore, "temporary dictation");
             board.clearContents();
@@ -1939,6 +1961,43 @@ mod macos {
                 "new user copy"
             );
             board.clearContents();
+        }
+
+        #[test]
+        fn isolated_boards_created_concurrently_are_never_shared() {
+            // `pasteboardWithUniqueName` derives its name from a clock tick, so
+            // tests creating boards in the same tick silently shared one board.
+            const THREADS: usize = 8;
+            const PER_THREAD: usize = 200;
+            let start = Arc::new(std::sync::Barrier::new(THREADS));
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let start = Arc::clone(&start);
+                    std::thread::spawn(move || {
+                        start.wait();
+                        (0..PER_THREAD)
+                            .map(|_| {
+                                let board = isolated_board();
+                                let name = board.name().to_string();
+                                // Not exposed by objc2-app-kit; frees the board in the
+                                // pasteboard server so the test leaves nothing behind.
+                                let _: () = unsafe { objc2::msg_send![&*board, releaseGlobally] };
+                                name
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut names = std::collections::HashSet::new();
+            for worker in workers {
+                for name in worker.join().unwrap() {
+                    assert!(
+                        names.insert(name.clone()),
+                        "board {name} was handed out twice"
+                    );
+                }
+            }
+            assert_eq!(names.len(), THREADS * PER_THREAD);
         }
     }
 }
@@ -3265,7 +3324,7 @@ mod chain_tests {
     ) {
         use objc2_foundation::NSString;
         // A unique named board never touches the user's general clipboard.
-        let board = objc2_app_kit::NSPasteboard::pasteboardWithUniqueName();
+        let board = super::macos::isolated_board();
         board.clearContents();
         assert!(board.setString_forType(
             &NSString::from_str(original),
