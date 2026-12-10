@@ -134,6 +134,7 @@ pub fn ocr_image_file(app_data_dir: &Path, bytes: &[u8]) -> crate::error::AryaRe
     }
     Ok(Extracted {
         pages: vec![Page { page: None, text }],
+        blocks: Vec::new(),
         extractor: "ocr",
         page_count: 1,
     })
@@ -174,6 +175,7 @@ pub fn ocr_pdf_images(
         .unwrap_or(pages.len() as i64);
     Ok(Extracted {
         pages,
+        blocks: Vec::new(),
         extractor: "ocr",
         page_count,
     })

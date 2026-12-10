@@ -641,6 +641,12 @@ export type KbHit = {
 	page: number | null,
 	content: string,
 	score: number | null,
+	/**  The passage this chunk is a search key for; `None` for legacy chunks. */
+	passageId: string | null,
+	/**  "MAIN COURSE › LAUKI CURRY"; empty when the document has no structure. */
+	headingPath: string,
+	/**  Last page the text spans, when it continues past `page`. */
+	pageEnd: number | null,
 };
 
 /**  A persisted message with its parsed citations. */

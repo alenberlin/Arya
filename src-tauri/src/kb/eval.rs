@@ -380,6 +380,32 @@ mod runner {
             .expect("open database copy")
     }
 
+    /// Extraction in this process: a test binary cannot host the app's
+    /// isolated worker.
+    fn in_process(
+        ext: &str,
+        path: &Path,
+        app_data_dir: &Path,
+        _keep_going: &dyn Fn() -> bool,
+    ) -> crate::error::AryaResult<crate::kb::extract::Extracted> {
+        let bytes = crate::filestage::read_bounded(path)?;
+        crate::kb::ingest::extract_with_ocr(ext, &bytes, app_data_dir)
+    }
+
+    /// Re-indexes documents an older pipeline built, as the app does at launch,
+    /// so the score reflects the current pipeline rather than a stale index.
+    fn bring_index_up_to_date(pool: &sqlx::SqlitePool, scratch: &Path) {
+        let outdated =
+            tauri::async_runtime::block_on(crate::kb::ingest::outdated_documents(pool)).unwrap();
+        let embedder = crate::rag::embed::OllamaEmbedder::new(crate::provider::ollama_url());
+        for id in outdated {
+            match crate::kb::ingest::refresh_document(pool, &id, scratch, &embedder, &in_process) {
+                Ok(()) => eprintln!("re-indexed {id}"),
+                Err(e) => eprintln!("could not re-index {id}: {e}"),
+            }
+        }
+    }
+
     fn collection_id(pool: &sqlx::SqlitePool, name: &str) -> String {
         tauri::async_runtime::block_on(
             sqlx::query_scalar::<_, String>("SELECT id FROM kb_collections WHERE name = ?1")
@@ -646,6 +672,7 @@ mod runner {
         let scratch = std::env::temp_dir().join(format!("arya-rag-eval-{}", uuid::Uuid::new_v4()));
         let pool = open_copy(&data, &scratch);
         let collection_id = collection_id(&pool, &collection);
+        bring_index_up_to_date(&pool, &scratch);
 
         let mut tally = Tally::default();
         for case in &cases {

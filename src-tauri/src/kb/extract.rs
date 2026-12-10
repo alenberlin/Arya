@@ -22,7 +22,9 @@ pub fn validate_extracted(extracted: &Extracted) -> crate::error::AryaResult<()>
     if extracted
         .pages
         .iter()
-        .try_fold(0_usize, |n, p| n.checked_add(p.text.len()))
+        .map(|p| p.text.len())
+        .chain(extracted.blocks.iter().map(|b| b.text.len()))
+        .try_fold(0_usize, |n, len| n.checked_add(len))
         .is_none_or(|n| n > MAX_TEXT_BYTES)
     {
         return Err("extracted text exceeds the 8 MiB limit".into());
@@ -60,11 +62,36 @@ pub struct Page {
     pub text: String,
 }
 
+/// What a block of extracted text is, structurally.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum BlockKind {
+    /// A heading; level 1 is the outermost.
+    Heading { level: u8 },
+    /// A running header repeated across pages ("MAIN COURSE"): the section a
+    /// page belongs to, outermost in its heading path.
+    Running,
+    /// Body text: a paragraph, list item or table row.
+    Text,
+}
+
+/// One structural unit of a document, in reading order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Block {
+    pub page: Option<i64>,
+    #[serde(flatten)]
+    pub kind: BlockKind,
+    pub text: String,
+}
+
 /// The result of extracting a document: its pages plus how the text was
-/// recovered (surfaced to the user as a badge) and the page count.
+/// recovered (surfaced to the user as a badge) and the page count. `blocks`
+/// carries structure when the format provides it; when empty, chunking falls
+/// back to the plain page text.
 #[derive(Debug, serde::Serialize)]
 pub struct Extracted {
     pub pages: Vec<Page>,
+    pub blocks: Vec<Block>,
     pub extractor: &'static str,
     pub page_count: i64,
 }
@@ -84,6 +111,7 @@ impl Extracted {
 fn single(text: String) -> Extracted {
     Extracted {
         pages: vec![Page { page: None, text }],
+        blocks: Vec::new(),
         extractor: "text",
         page_count: 1,
     }
@@ -138,10 +166,85 @@ pub fn extract(ext: &str, bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
     Ok(result)
 }
 
-/// Per-page PDF text via `pdf-extract` (pure Rust, no external binary). A page
-/// with no extractable text yields an empty string — the caller can then route
-/// the document to OCR.
+/// PDF text with heading structure (PDFKit, from font sizes) when available,
+/// else plain per-page text. A page with no extractable text yields an empty
+/// string, so the caller can route a scan to OCR.
 fn extract_pdf(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
+    #[cfg(target_os = "macos")]
+    if let Ok(runs) = pdfkit_runs(bytes) {
+        let (blocks, pages) = super::pdf_layout::blocks_from_runs(&runs);
+        let extracted = Extracted {
+            page_count: pages.len() as i64,
+            pages,
+            blocks,
+            extractor: "text",
+        };
+        if extracted.text_len() > 0 {
+            return Ok(extracted);
+        }
+    }
+    extract_pdf_plain(bytes)
+}
+
+/// Each page's text runs with their font sizes, read with PDFKit (the engine
+/// behind Preview). Runs inside the isolated extraction worker.
+#[cfg(target_os = "macos")]
+fn pdfkit_runs(bytes: &[u8]) -> crate::error::AryaResult<Vec<Vec<super::pdf_layout::Run>>> {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSFont, NSFontAttributeName};
+    use objc2_foundation::{NSData, NSRange};
+    use objc2_pdf_kit::PDFDocument;
+
+    let data = NSData::with_bytes(bytes);
+    // SAFETY: `data` is a valid NSData; PDFKit copies what it needs.
+    let document = unsafe { PDFDocument::initWithData(PDFDocument::alloc(), &data) }
+        .ok_or("could not read PDF")?;
+    // SAFETY: plain getters on a live document.
+    let count = unsafe { document.pageCount() };
+    if count > MAX_PAGES {
+        return Err("document exceeds the 1000-page limit".into());
+    }
+    let mut pages = Vec::with_capacity(count);
+    for index in 0..count {
+        let runs = objc2::rc::autoreleasepool(|_| {
+            let mut runs = Vec::new();
+            // SAFETY: `index` < pageCount.
+            let Some(text) = (unsafe { document.pageAtIndex(index) })
+                .and_then(|page| unsafe { page.attributedString() })
+            else {
+                return runs;
+            };
+            let string = text.string();
+            let length = text.length();
+            let mut at = 0;
+            while at < length {
+                let mut range = NSRange::new(0, 0);
+                // SAFETY: `at` < length and `range` is a valid out-pointer.
+                let font = unsafe {
+                    text.attribute_atIndex_effectiveRange(NSFontAttributeName, at, &mut range)
+                };
+                if range.length == 0 {
+                    break;
+                }
+                let size = font
+                    .and_then(|f| f.downcast::<NSFont>().ok())
+                    .map_or(0.0, |f| f.pointSize() as f32);
+                runs.push(super::pdf_layout::Run {
+                    text: string.substringWithRange(range).to_string(),
+                    size,
+                });
+                at = range.location + range.length;
+            }
+            runs
+        });
+        pages.push(runs);
+    }
+    Ok(pages)
+}
+
+/// Per-page PDF text via `pdf-extract` (pure Rust, no external binary): the
+/// fallback when PDFKit cannot read a file.
+fn extract_pdf_plain(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
     let pages = pdf_extract::extract_text_from_mem_by_pages(bytes)
         .map_err(|e| format!("could not read PDF: {e}"))?;
     let page_count = pages.len() as i64;
@@ -155,6 +258,7 @@ fn extract_pdf(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
         .collect();
     Ok(Extracted {
         pages,
+        blocks: Vec::new(),
         extractor: "text",
         page_count,
     })
@@ -443,6 +547,49 @@ mod tests {
         doc.pages[0].text = "x".repeat(MAX_TEXT_BYTES + 1);
         assert!(validate_extracted(&doc).is_err());
         assert!(extract("pdf", b"not a PDF").is_err());
+    }
+
+    /// End to end through PDFKit on a committed two-recipe fixture: titles and
+    /// sub-heads are recovered from font sizes, page numbers are dropped, and
+    /// the chunker files each step under its recipe.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pdf_headings_are_recovered_from_font_sizes() {
+        let extracted = extract("pdf", include_bytes!("fixtures/recipes.pdf")).unwrap();
+        assert_eq!(extracted.page_count, 2);
+        let headings: Vec<(u8, &str)> = extracted
+            .blocks
+            .iter()
+            .filter_map(|b| match b.kind {
+                BlockKind::Heading { level } => Some((level, b.text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                (1, "CARROT CUMIN SOUP"),
+                (2, "INGREDIENTS"),
+                (2, "METHOD"),
+                (1, "SATVIC KULFI"),
+                (2, "PRE-PREPARATION"),
+                (2, "METHOD"),
+            ]
+        );
+        assert!(!extracted.pages[0].text.lines().any(|l| l.trim() == "12"));
+        let passages = super::super::chunk::passages(&extracted);
+        let soak = passages
+            .iter()
+            .find(|p| p.text.contains("Soak the cashews"))
+            .expect("pre-preparation passage");
+        assert_eq!(soak.path_line(), "SATVIC KULFI › PRE-PREPARATION");
+        assert_eq!(soak.page_start, Some(2));
+        let simmer = passages
+            .iter()
+            .find(|p| p.text.contains("Simmer the carrots"))
+            .expect("method passage");
+        assert_eq!(simmer.path_line(), "CARROT CUMIN SOUP › METHOD");
+        assert!(simmer.text.contains("serve warm."));
     }
 
     #[test]

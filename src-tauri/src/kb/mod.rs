@@ -11,9 +11,11 @@
 //! to one collection.
 
 pub mod chat;
+mod chunk;
 mod cite;
 pub mod commands;
 pub(crate) mod embedding;
+mod pdf_layout;
 // Measurement harness only (`make rag-eval`); never part of the shipped app.
 #[cfg(test)]
 mod eval;

@@ -68,6 +68,8 @@ fn decode_reply(bytes: &[u8]) -> crate::error::AryaResult<super::extract::Extrac
     #[derive(serde::Deserialize)]
     struct Document {
         pages: Vec<super::extract::Page>,
+        #[serde(default)]
+        blocks: Vec<super::extract::Block>,
         extractor: String,
         page_count: i64,
     }
@@ -86,6 +88,7 @@ fn decode_reply(bytes: &[u8]) -> crate::error::AryaResult<super::extract::Extrac
     };
     let extracted = super::extract::Extracted {
         pages: doc.pages,
+        blocks: doc.blocks,
         extractor,
         page_count: doc.page_count,
     };

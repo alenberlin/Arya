@@ -350,6 +350,7 @@ pub(crate) fn answer_traced(
         &retrieval_query,
         RETRIEVE_K,
     ))?;
+    let hits = tauri::async_runtime::block_on(super::retrieve::expand_to_passages(pool, hits))?;
     if hits.is_empty() {
         return Ok(AnswerTrace {
             answer: NOT_FOUND.to_string(),
@@ -545,9 +546,19 @@ fn build_context(hits: &[KbHit]) -> (String, Vec<Citation>) {
     let mut citations = Vec::new();
     for (i, hit) in hits.iter().enumerate() {
         let key = format!("D{}", i + 1);
-        let location = match hit.page {
-            Some(p) => format!("{}, p.{p}", hit.filename),
-            None => hit.filename.clone(),
+        let location = match (hit.page, hit.page_end) {
+            (Some(start), Some(end)) if end > start => {
+                format!("{}, pp.{start}–{end}", hit.filename)
+            }
+            (Some(p), _) => format!("{}, p.{p}", hit.filename),
+            (None, _) => hit.filename.clone(),
+        };
+        // The heading path tells the model which recipe or section this is,
+        // even when the passage text never repeats its title.
+        let label = if hit.heading_path.is_empty() {
+            format!("[{key}] ({location})")
+        } else {
+            format!("[{key}] ({location}) {}", hit.heading_path)
         };
         // The model gets the FULL passage; the short quote is only for the
         // citation card the user sees. (Sending the clipped quote to the model
@@ -555,7 +566,7 @@ fn build_context(hits: &[KbHit]) -> (String, Vec<Citation>) {
         // making it answer "not in the documents" when the answer was there.)
         let passage = cap(hit.content.trim(), PASSAGE_CHARS);
         let quote = clip(&hit.content, QUOTE_CHARS);
-        context.push_str(&format!("[{key}] ({location})\n{passage}\n\n"));
+        context.push_str(&format!("{label}\n{passage}\n\n"));
         citations.push(Citation {
             key,
             document_id: hit.document_id.clone(),
@@ -656,6 +667,9 @@ mod tests {
             page,
             content: content.into(),
             score: 1.0,
+            passage_id: None,
+            heading_path: String::new(),
+            page_end: None,
         }
     }
 
@@ -960,6 +974,26 @@ mod tests {
         assert_eq!(citations[0].key, "D1");
         assert_eq!(citations[0].document_id, "doc-c1");
         assert_eq!(citations[1].page, None);
+    }
+
+    #[test]
+    fn a_passage_is_labelled_with_its_page_range_and_heading_path() {
+        let mut vada = hit("c1", "Book.pdf", Some(76), "Steam for 30 mins.");
+        vada.page_end = Some(77);
+        vada.heading_path = "MAIN COURSE › DAHI VADA".into();
+        let mut curry = hit("c2", "Book.pdf", Some(52), "Serve warm.");
+        curry.page_end = Some(52);
+        curry.heading_path = "MAIN COURSE › LAUKI CURRY".into();
+        let (context, citations) = build_context(&[vada, curry]);
+        assert!(
+            context.contains("[D1] (Book.pdf, pp.76–77) MAIN COURSE › DAHI VADA\nSteam"),
+            "{context}"
+        );
+        assert!(
+            context.contains("[D2] (Book.pdf, p.52) MAIN COURSE › LAUKI CURRY\nServe"),
+            "{context}"
+        );
+        assert_eq!(citations[0].page, Some(76));
     }
 
     #[test]

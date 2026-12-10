@@ -40,6 +40,12 @@ pub struct KbHit {
     pub page: Option<i64>,
     pub content: String,
     pub score: f32,
+    /// The passage this chunk is a search key for; `None` for legacy chunks.
+    pub passage_id: Option<String>,
+    /// "MAIN COURSE › LAUKI CURRY"; empty when the document has no structure.
+    pub heading_path: String,
+    /// Last page the text spans, when it continues past `page`.
+    pub page_end: Option<i64>,
 }
 
 /// A chunk loaded into memory for scoring.
@@ -51,6 +57,8 @@ struct ChunkRow {
     page: Option<i64>,
     content: String,
     embedding: Vec<f32>,
+    passage_id: Option<String>,
+    heading_path: String,
 }
 
 /// Search one collection for the `limit` most relevant chunks. Awaited
@@ -204,17 +212,61 @@ fn rank(
                 page: r.page,
                 content: r.content.clone(),
                 score: *fused.get(&idx).unwrap_or(&0.0),
+                passage_id: r.passage_id.clone(),
+                heading_path: r.heading_path.clone(),
+                page_end: None,
             }
         })
         .collect()
+}
+
+/// Replaces each chunk hit by the passage it belongs to (what the model
+/// reads), keeping rank order and listing each passage once. Legacy chunks
+/// without a passage pass through unchanged.
+pub(crate) async fn expand_to_passages(
+    pool: &SqlitePool,
+    hits: Vec<KbHit>,
+) -> crate::error::AryaResult<Vec<KbHit>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(hits.len());
+    for mut hit in hits {
+        let Some(passage_id) = hit.passage_id.clone() else {
+            out.push(hit);
+            continue;
+        };
+        if !seen.insert(passage_id.clone()) {
+            continue;
+        }
+        let passage: Option<(String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT content, heading_path, page_start, page_end FROM kb_passages WHERE id = ?1",
+        )
+        .bind(&passage_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(crate::error::AryaError::from_display)?;
+        // A passage replaced by a concurrent re-index since search ran: the
+        // chunk text itself is still a faithful (smaller) source.
+        if let Some((content, heading_path, page_start, page_end)) = passage {
+            hit.content = content;
+            hit.heading_path = heading_path;
+            hit.page = page_start;
+            hit.page_end = page_end;
+        }
+        out.push(hit);
+    }
+    Ok(out)
 }
 
 async fn load_chunks(
     pool: &SqlitePool,
     collection_id: &str,
 ) -> crate::error::AryaResult<Vec<ChunkRow>> {
-    let rows = sqlx::query_as::<_, (String, String, String, Option<i64>, String, Vec<u8>)>(
-        "SELECT c.id, c.document_id, d.filename, c.page, c.content, c.embedding \
+    #[allow(clippy::type_complexity)]
+    let rows = sqlx::query_as::<
+        _,
+        (String, String, String, Option<i64>, String, Vec<u8>, Option<String>, String),
+    >(
+        "SELECT c.id, c.document_id, d.filename, c.page, c.content, c.embedding, c.passage_id, c.heading_path \
          FROM kb_chunks c JOIN kb_documents d ON d.id = c.document_id \
          WHERE c.collection_id = ?1 AND d.status = 'ready' AND c.model = ?2",
     )
@@ -226,13 +278,17 @@ async fn load_chunks(
     let chunks: Vec<ChunkRow> = rows
         .into_iter()
         .map(
-            |(chunk_id, document_id, filename, page, content, blob)| ChunkRow {
-                chunk_id,
-                document_id,
-                filename,
-                page,
-                content,
-                embedding: blob_to_f32(&blob),
+            |(chunk_id, document_id, filename, page, content, blob, passage_id, heading_path)| {
+                ChunkRow {
+                    chunk_id,
+                    document_id,
+                    filename,
+                    page,
+                    content,
+                    embedding: blob_to_f32(&blob),
+                    passage_id,
+                    heading_path,
+                }
             },
         )
         .collect();
@@ -295,6 +351,8 @@ mod tests {
             page: None,
             content: format!("content {id}"),
             embedding,
+            passage_id: None,
+            heading_path: String::new(),
         }
     }
 
@@ -587,6 +645,79 @@ mod tests {
         );
         let fts = tauri::async_runtime::block_on(fts_search(&pool, "c1", "almond", 10)).unwrap();
         assert_eq!(fts, ["good"]);
+    }
+
+    #[test]
+    fn hits_expand_to_their_passages_once_each_in_rank_order() {
+        let pool = tauri::async_runtime::block_on(crate::db::test_pool());
+        tauri::async_runtime::block_on(async {
+            sqlx::query("INSERT INTO kb_collections (id, name) VALUES ('c1', 'C')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO kb_documents (id, collection_id, filename, status) VALUES ('d1', 'c1', 'Book.pdf', 'ready')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            for (id, path, start, end, content) in [
+                (
+                    "p1",
+                    "MAIN COURSE › DAHI VADA",
+                    76,
+                    77,
+                    "Whole Dahi Vada recipe.",
+                ),
+                ("p2", "DESSERT › RABDI", 84, 84, "Whole Rabdi recipe."),
+            ] {
+                sqlx::query("INSERT INTO kb_passages (id, collection_id, document_id, ordinal, heading_path, page_start, page_end, content) VALUES (?1, 'c1', 'd1', 0, ?2, ?3, ?4, ?5)")
+                    .bind(id).bind(path).bind(start).bind(end).bind(content)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        });
+        let child = |id: &str, passage: Option<&str>, content: &str| KbHit {
+            chunk_id: id.into(),
+            document_id: "d1".into(),
+            filename: "Book.pdf".into(),
+            page: Some(1),
+            content: content.into(),
+            score: 1.0,
+            passage_id: passage.map(str::to_string),
+            heading_path: String::new(),
+            page_end: None,
+        };
+        let hits = vec![
+            child("k1", Some("p2"), "rabdi steps"),
+            child("k2", Some("p1"), "vada steps"),
+            child("k3", Some("p2"), "rabdi topping"),
+            child("legacy", None, "an old unstructured chunk"),
+        ];
+        let expanded = tauri::async_runtime::block_on(expand_to_passages(&pool, hits)).unwrap();
+        let summary: Vec<(&str, &str, Option<i64>, Option<i64>)> = expanded
+            .iter()
+            .map(|h| {
+                (
+                    h.content.as_str(),
+                    h.heading_path.as_str(),
+                    h.page,
+                    h.page_end,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("Whole Rabdi recipe.", "DESSERT › RABDI", Some(84), Some(84)),
+                (
+                    "Whole Dahi Vada recipe.",
+                    "MAIN COURSE › DAHI VADA",
+                    Some(76),
+                    Some(77)
+                ),
+                ("an old unstructured chunk", "", Some(1), None),
+            ]
+        );
     }
 
     /// End-to-end retrieval against a real local embedder (Ollama +
