@@ -153,7 +153,7 @@ async fn search_with(
         .await
         .map_err(crate::error::AryaError::from_display)??;
 
-        let rows = load_chunks(pool, collection_id, scheme).await?;
+        let rows = CHUNKS.get(pool, collection_id, scheme).await?;
         if rows.is_empty() {
             if super::embedding::collection_scheme(pool, collection_id)
                 .await?
@@ -207,7 +207,10 @@ fn rank(
         .collect();
     // Abstain on weak dense matches unless a literal FTS match supplies evidence.
     // This conservative floor is an explicit policy, not a claim of entailment.
-    vector_scored.retain(|&i| cosines[i] >= 0.35 || fts_ranked_ids.contains(&rows[i].chunk_id));
+    let keyword_hits: std::collections::HashSet<&str> =
+        fts_ranked_ids.iter().map(String::as_str).collect();
+    vector_scored
+        .retain(|&i| cosines[i] >= 0.35 || keyword_hits.contains(rows[i].chunk_id.as_str()));
     vector_scored.sort_by(|&a, &b| {
         cosines[b]
             .partial_cmp(&cosines[a])
@@ -314,6 +317,77 @@ pub(crate) async fn expand_to_passages(
     }
     Ok(out)
 }
+
+/// One collection's searchable chunks as last loaded, and the database state
+/// they reflect.
+struct CachedChunks {
+    instance: String,
+    collection_id: String,
+    scheme: &'static str,
+    version: i64,
+    rows: std::sync::Arc<Vec<ChunkRow>>,
+}
+
+/// Keeps the most recently searched collection's chunks in memory: re-reading
+/// every chunk and vector per question cost ~200 ms at 50k chunks. Entries
+/// are reused only while the collection's `chunks_version` (bumped by triggers
+/// on every change search can see) and the database identity are unchanged.
+/// One entry: collections are searched one at a time, and at 50k chunks an
+/// entry holds ~180 MB.
+struct ChunkCache(std::sync::Mutex<Option<CachedChunks>>);
+
+impl ChunkCache {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    /// The collection's searchable chunks under `scheme`, from memory when
+    /// nothing changed since they were loaded.
+    async fn get(
+        &self,
+        pool: &SqlitePool,
+        collection_id: &str,
+        scheme: &Scheme,
+    ) -> crate::error::AryaResult<std::sync::Arc<Vec<ChunkRow>>> {
+        // Read the version before loading: rows loaded afterwards are at least
+        // that new, so a write in between only causes one extra reload later.
+        let Some((version, instance)) = sqlx::query_as::<_, (i64, String)>(
+            "SELECT c.chunks_version, (SELECT instance FROM kb_meta LIMIT 1) \
+             FROM kb_collections c WHERE c.id = ?1",
+        )
+        .bind(collection_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(crate::error::AryaError::from_display)?
+        else {
+            return Ok(std::sync::Arc::new(Vec::new()));
+        };
+        {
+            let entry = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(c) = entry.as_ref() {
+                if c.version == version
+                    && c.scheme == scheme.id
+                    && c.collection_id == collection_id
+                    && c.instance == instance
+                {
+                    return Ok(std::sync::Arc::clone(&c.rows));
+                }
+            }
+        }
+        let rows = std::sync::Arc::new(load_chunks(pool, collection_id, scheme).await?);
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(CachedChunks {
+            instance,
+            collection_id: collection_id.to_string(),
+            scheme: scheme.id,
+            version,
+            rows: std::sync::Arc::clone(&rows),
+        });
+        Ok(rows)
+    }
+}
+
+/// The app's chunk cache.
+static CHUNKS: ChunkCache = ChunkCache::new();
 
 /// The collection's searchable chunks: of `ready` documents, embedded with
 /// `scheme` — the one the question was embedded with.
@@ -554,6 +628,122 @@ mod tests {
             .unwrap()
             .iter()
             .all(|t| t.starts_with("H\npassage ")));
+    }
+
+    async fn chunk_fixture(pool: &SqlitePool, chunk_ids: &[&str]) {
+        sqlx::query("INSERT INTO kb_collections (id, name, embed_scheme) VALUES ('c1', 'C', ?1)")
+            .bind(NOMIC_V1.id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO kb_documents (id, collection_id, filename, status) VALUES ('d', 'c1', 'Book.pdf', 'ready')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for id in chunk_ids {
+            add_chunk(pool, id, &format!("text {id}")).await;
+        }
+    }
+
+    async fn add_chunk(pool: &SqlitePool, id: &str, content: &str) {
+        sqlx::query(
+            "INSERT INTO kb_chunks (id, collection_id, document_id, ordinal, content, embedding, model) \
+             VALUES (?1, 'c1', 'd', 0, ?2, ?3, ?4)",
+        )
+        .bind(id)
+        .bind(content)
+        .bind(crate::vecmath::f32_to_blob(&[1.0, 0.0]))
+        .bind(NOMIC_V1.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn cached(cache: &ChunkCache, pool: &SqlitePool) -> Vec<(String, String, String)> {
+        let mut rows: Vec<_> = cache
+            .get(pool, "c1", &NOMIC_V1)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.chunk_id.clone(), r.content.clone(), r.filename.clone()))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn ids(rows: &[(String, String, String)]) -> Vec<&str> {
+        rows.iter().map(|r| r.0.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn unchanged_chunks_are_served_from_memory() {
+        let pool = crate::db::test_pool().await;
+        chunk_fixture(&pool, &["a", "b"]).await;
+        let cache = ChunkCache::new();
+        let first = cache.get(&pool, "c1", &NOMIC_V1).await.unwrap();
+        let second = cache.get(&pool, "c1", &NOMIC_V1).await.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(first.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cached_chunks_follow_every_change_search_can_see() {
+        let pool = crate::db::test_pool().await;
+        chunk_fixture(&pool, &["a"]).await;
+        let cache = ChunkCache::new();
+        assert_eq!(ids(&cached(&cache, &pool).await), ["a"]);
+
+        add_chunk(&pool, "b", "text b").await;
+        assert_eq!(ids(&cached(&cache, &pool).await), ["a", "b"]);
+
+        sqlx::query("UPDATE kb_chunks SET content = 'rewritten' WHERE id = 'b'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cached(&cache, &pool).await[1].1, "rewritten");
+
+        sqlx::query("DELETE FROM kb_chunks WHERE id = 'a'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ids(&cached(&cache, &pool).await), ["b"]);
+
+        sqlx::query("UPDATE kb_documents SET filename = 'Renamed.pdf' WHERE id = 'd'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cached(&cache, &pool).await[0].2, "Renamed.pdf");
+
+        sqlx::query("UPDATE kb_documents SET status = 'processing' WHERE id = 'd'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(cached(&cache, &pool).await.is_empty());
+
+        sqlx::query("UPDATE kb_documents SET status = 'ready' WHERE id = 'd'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ids(&cached(&cache, &pool).await), ["b"]);
+
+        sqlx::query("DELETE FROM kb_documents WHERE id = 'd'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(cached(&cache, &pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_databases_never_share_cached_chunks() {
+        let (one, two) = (crate::db::test_pool().await, crate::db::test_pool().await);
+        chunk_fixture(&one, &["only-in-one"]).await;
+        chunk_fixture(&two, &["only-in-two"]).await;
+        let cache = ChunkCache::new();
+        assert_eq!(ids(&cached(&cache, &one).await), ["only-in-one"]);
+        assert_eq!(ids(&cached(&cache, &two).await), ["only-in-two"]);
+        assert_eq!(ids(&cached(&cache, &one).await), ["only-in-one"]);
     }
 
     #[test]
@@ -1014,6 +1204,116 @@ mod tests {
             hits[0].content.contains("revenue"),
             "expected the revenue sentence ranked first, got: {}",
             hits[0].content
+        );
+    }
+
+    /// Search latency at the blueprint's scale target (50k chunks, 768-dim,
+    /// on-disk WAL database), excluding the embedding call and the reranker
+    /// (both fixed costs measured by `make rag-eval`). Prints p50/p95.
+    #[test]
+    #[ignore = "benchmark: builds a 50k-chunk database (~30 s); run explicitly"]
+    fn large_corpus_search_latency() {
+        const CHUNKS: usize = 50_000;
+        const DIM: usize = 768;
+        /// Answers every question with the same fixed vector.
+        struct Fixed(Vec<f32>);
+        impl Embedder for Fixed {
+            fn embed(
+                &self,
+                _: &Scheme,
+                texts: &[String],
+            ) -> crate::error::AryaResult<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|_| self.0.clone()).collect())
+            }
+        }
+        let scratch = crate::kb::rerank::tests::Scratch::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt
+            .block_on(crate::db::init_pool(&scratch.0.join("bench.db")))
+            .unwrap();
+        // Deterministic pseudo-random words and vectors (xorshift), so runs
+        // compare like with like.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let vocab: Vec<String> = (0..20_000).map(|i| format!("w{i}")).collect();
+        rt.block_on(async {
+            sqlx::query("INSERT INTO kb_collections (id, name, embed_scheme) VALUES ('c', 'C', ?1)")
+                .bind(crate::rag::embed::GEMMA_300M.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO kb_documents (id, collection_id, filename, status) VALUES ('d', 'c', 'Big.pdf', 'ready')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut tx = pool.begin().await.unwrap();
+            for n in 0..CHUNKS {
+                let text: Vec<&str> = (0..80)
+                    .map(|_| vocab[(next() % vocab.len() as u64) as usize].as_str())
+                    .collect();
+                let text = text.join(" ");
+                let vector: Vec<f32> = (0..DIM).map(|_| (next() % 2000) as f32 / 1000.0 - 1.0).collect();
+                let id = format!("k{n}");
+                sqlx::query(
+                    "INSERT INTO kb_chunks (id, collection_id, document_id, ordinal, content, embedding, model) \
+                     VALUES (?1, 'c', 'd', ?2, ?3, ?4, ?5)",
+                )
+                .bind(&id)
+                .bind(n as i64)
+                .bind(&text)
+                .bind(crate::vecmath::f32_to_blob(&vector))
+                .bind(crate::rag::embed::GEMMA_300M.id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                sqlx::query("INSERT INTO kb_chunks_fts (chunk_id, document_id, collection_id, content) VALUES (?1, 'd', 'c', ?2)")
+                    .bind(&id)
+                    .bind(&text)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            tx.commit().await.unwrap();
+        });
+        let query_vector: Vec<f32> = (0..DIM)
+            .map(|_| (next() % 2000) as f32 / 1000.0 - 1.0)
+            .collect();
+        let mut times = Vec::new();
+        for q in 0..21 {
+            let question = format!(
+                "how does w{} relate to w{} and w{}",
+                q * 7,
+                q * 13 + 1,
+                q * 31 + 2
+            );
+            let v = query_vector.clone();
+            let started = std::time::Instant::now();
+            let hits = rt
+                .block_on(search_with(
+                    &pool,
+                    "c",
+                    &question,
+                    10,
+                    move || Box::new(Fixed(v.clone())) as Box<dyn Embedder>,
+                    std::sync::Arc::new(crate::kb::rerank::NoRerank),
+                ))
+                .unwrap();
+            assert!(!hits.is_empty());
+            // The first query also warms SQLite's page cache; not timed.
+            if q > 0 {
+                times.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "{CHUNKS} chunks: search p50 {:.0} ms, p95 {:.0} ms (excl. embedding and rerank)",
+            times[times.len() / 2],
+            times[(times.len() as f64 * 0.95) as usize - 1]
         );
     }
 }
