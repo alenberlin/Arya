@@ -11,6 +11,7 @@
 //! to one collection.
 
 pub mod chat;
+mod cite;
 pub mod commands;
 // Measurement harness only (`make rag-eval`); never part of the shipped app.
 #[cfg(test)]
