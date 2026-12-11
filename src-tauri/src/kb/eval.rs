@@ -644,6 +644,8 @@ mod runner {
         /// to Apply, every other case to Lookup), out of those answered.
         mode_correct: usize,
         mode_total: usize,
+        /// Milliseconds from the end of retrieval to the first answer token.
+        first_token_ms: Vec<f64>,
         /// Each Apply answer as shown to the user, for the report's appendix.
         apply_answers: Vec<String>,
         /// Cases whose answer could not be produced (e.g. model unreachable).
@@ -990,6 +992,9 @@ mod runner {
                         };
                         tally.mode_total += 1;
                         tally.mode_correct += usize::from(trace.mode == expected);
+                        if let Some(first) = trace.first_token {
+                            tally.first_token_ms.push(first.as_secs_f64() * 1000.0);
+                        }
                         let verdict = evaluate_answer(case, &trace, &judge_model, &mut tally);
                         let _ = write!(row, " {:?}: {verdict} |", trace.mode);
                     }
@@ -1101,8 +1106,16 @@ mod runner {
             );
             let _ = writeln!(
                 report,
-                "- Mode classified as expected: {}\n",
+                "- Mode classified as expected: {}",
                 pct(t.mode_correct, t.mode_total)
+            );
+            let mut first_token_ms = t.first_token_ms.clone();
+            let _ = writeln!(
+                report,
+                "- First answer token after retrieval: p50 {:.0} ms, p95 {:.0} ms ({} answers)\n",
+                percentile(&mut first_token_ms, 0.50),
+                percentile(&mut first_token_ms, 0.95),
+                first_token_ms.len()
             );
         }
         let _ = writeln!(

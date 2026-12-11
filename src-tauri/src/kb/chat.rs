@@ -431,6 +431,9 @@ pub(crate) struct AnswerTrace {
     pub model_reply: Option<String>,
     /// How the question was answered.
     pub mode: AnswerMode,
+    /// Time from the end of retrieval to the model's first streamed token;
+    /// `None` when no model was called or it streamed nothing.
+    pub first_token: Option<Duration>,
 }
 
 /// A question to answer from one collection.
@@ -508,6 +511,7 @@ pub(crate) fn answer_traced(
             hits,
             model_reply: None,
             mode,
+            first_token: None,
         });
     }
     let hits = order_for_attention(fit_hits(hits, num_ctx));
@@ -518,6 +522,11 @@ pub(crate) fn answer_traced(
          Write the answer now, grounded in the passages, with [D#] citations at the end of the \
          statements they support."
     );
+    let mut first_token = FirstToken::start();
+    let mut timed_delta = |delta: &str| {
+        first_token.observe(delta);
+        on_delta(delta);
+    };
     // num_ctx gives headroom for the retrieved passages plus a comprehensive
     // answer; a longer timeout suits the fuller responses this prompt asks for.
     let answer = crate::provider::chat_stream(
@@ -531,7 +540,7 @@ pub(crate) fn answer_traced(
         0.2,
         Duration::from_secs(180),
         Some(num_ctx),
-        on_delta,
+        &mut timed_delta,
     )?;
     let (validated, citations) = validate_answer(answer.clone(), citations, mode)?;
     Ok(AnswerTrace {
@@ -540,7 +549,30 @@ pub(crate) fn answer_traced(
         hits,
         model_reply: Some(answer),
         mode,
+        first_token: first_token.elapsed,
     })
+}
+
+/// Measures the time from generation start to the first non-empty delta.
+struct FirstToken {
+    started: std::time::Instant,
+    elapsed: Option<Duration>,
+}
+
+impl FirstToken {
+    fn start() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            elapsed: None,
+        }
+    }
+
+    fn observe(&mut self, delta: &str) {
+        // Ollama can send empty keep-alive deltas before the first real token.
+        if self.elapsed.is_none() && !delta.is_empty() {
+            self.elapsed = Some(self.started.elapsed());
+        }
+    }
 }
 
 /// Longest rewritten query accepted; anything longer is the model answering
@@ -838,6 +870,20 @@ async fn autotitle_session(pool: &SqlitePool, session_id: &str, query: &str) {
 mod tests {
     use super::*;
     use crate::db::test_pool;
+
+    #[test]
+    fn first_token_ignores_empty_deltas_and_keeps_the_first_time() {
+        let mut timer = FirstToken::start();
+        timer.observe("");
+        assert_eq!(timer.elapsed, None);
+        std::thread::sleep(Duration::from_millis(5));
+        timer.observe("Soak");
+        let first = timer.elapsed.expect("first token recorded");
+        assert!(first >= Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
+        timer.observe(" overnight");
+        assert_eq!(timer.elapsed, Some(first));
+    }
 
     fn hit(id: &str, filename: &str, page: Option<i64>, content: &str) -> KbHit {
         KbHit {
