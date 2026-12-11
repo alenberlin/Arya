@@ -2069,6 +2069,9 @@ mark {
 
 /* --- Knowledge Base (on-device RAG surface) -------------------------- */
 .kb {
+  /* A flex item of .content (App mounts panes with display: contents). */
+  flex: 1;
+  min-width: 0;
   display: flex;
   height: 100%;
   min-height: 0;
@@ -2350,6 +2353,7 @@ mark {
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
+  font-size: var(--fs-sm);
 }
 .kb-doc-error {
   font-size: var(--fs-xs);
@@ -2386,6 +2390,9 @@ mark {
 .kb-detail-body.kb-split {
   flex-direction: row;
   position: relative;
+  /* The drawer sizes itself from this pane, whose width depends on both
+   * sidebars, not on the window. */
+  container-type: inline-size;
 }
 .kb-docs-col {
   position: absolute;
@@ -2413,6 +2420,17 @@ mark {
   padding: 0;
   background: rgba(0, 0, 0, 0.18);
   cursor: default;
+}
+/* Without room for a 360px drawer and a readable chat beside it, a sliver of
+ * clipped chat only gets in the way: the drawer covers the pane instead. */
+@media (max-width: 1279px) {
+  @container (max-width: 719px) {
+    .kb-docs-col {
+      width: 100%;
+      border-right: 0;
+      box-shadow: none;
+    }
+  }
 }
 @media (min-width: 1280px) {
   .kb-docs-col {
