@@ -10,6 +10,7 @@ import {
   routineSetEnabled,
 } from "../lib/ecosystem";
 import { formatDateTime } from "../lib/time";
+import { useConfirm } from "../ui/dialogs";
 import { RoutinesIcon } from "../ui/icons";
 
 /** Scheduled agent routines with run history. */
@@ -22,6 +23,7 @@ export function RoutinesPanel() {
   const [interval, setIntervalMin] = useState(60);
   const [runsByRoutine, setRunsByRoutine] = useState<Record<string, RoutineRun[]>>({});
   const [error, setError] = useState<string | null>(null);
+  const [confirm, confirmDialog] = useConfirm();
 
   const refresh = useCallback(async () => {
     try {
@@ -30,6 +32,21 @@ export function RoutinesPanel() {
       setError(String(e));
     }
   }, []);
+
+  const deleteRoutine = async (routine: Routine) => {
+    const confirmed = await confirm({
+      title: `Delete “${routine.title}”?`,
+      message: "It stops running and its schedule is removed. This cannot be undone.",
+      confirmLabel: "Delete",
+    });
+    if (!confirmed) return;
+    try {
+      await routineDelete(routine.id);
+      await refresh();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   useEffect(() => {
     void refresh();
@@ -172,7 +189,7 @@ export function RoutinesPanel() {
                     <button
                       type="button"
                       className="btn-sm btn-ghost"
-                      onClick={() => void routineDelete(routine.id).then(refresh)}
+                      onClick={() => void deleteRoutine(routine)}
                     >
                       Delete
                     </button>
@@ -211,6 +228,7 @@ export function RoutinesPanel() {
           ) : null}
         </ul>
       </div>
+      {confirmDialog}
     </div>
   );
 }

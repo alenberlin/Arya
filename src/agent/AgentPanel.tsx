@@ -18,6 +18,7 @@ import { agentBranchSession } from "../lib/ecosystem";
 import { TRANSLATE_LANGUAGES, translateInstruction } from "../lib/languages";
 import { getNote, updateNote } from "../lib/notes";
 import { aiTransform } from "../lib/transform";
+import { useConfirm } from "../ui/dialogs";
 import { AgentIcon, CheckIcon, LockIcon, SendIcon } from "../ui/icons";
 import { useAgentActivity } from "./AgentActivity";
 import { AgentSessionList } from "./AgentSessionList";
@@ -45,6 +46,7 @@ export function AgentPanel({
   onNewChatConsumed?: () => void;
 } = {}) {
   const { isRunning, setRunning, subscribe } = useAgentActivity();
+  const [confirm, confirmDialog] = useConfirm();
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [models, setModels] = useState<string[]>([]);
   const [model, setModel] = useState<string>("");
@@ -608,19 +610,28 @@ export function AgentPanel({
             onClick={() => {
               const id = sessionMenu.id;
               setSessionMenu(null);
-              void agentDeleteSession(id).then(() => {
-                if (active?.id === id) {
-                  setActive(null);
-                  setMessages([]);
-                }
-                return refreshSessions();
-              });
+              void confirm({
+                title: "Delete this chat?",
+                message: "Its messages are removed from this Mac. This cannot be undone.",
+                confirmLabel: "Delete",
+              })
+                .then(async (confirmed) => {
+                  if (!confirmed) return;
+                  await agentDeleteSession(id);
+                  if (activeRef.current === id) {
+                    setActive(null);
+                    setMessages([]);
+                  }
+                  await refreshSessions();
+                })
+                .catch((e) => setError(String(e)));
             }}
           >
             Delete
           </button>
         </div>
       ) : null}
+      {confirmDialog}
     </div>
   );
 }

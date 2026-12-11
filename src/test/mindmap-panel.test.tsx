@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { updateMindmap } from "../lib/mindmap";
+import { deleteMindmap, updateMindmap } from "../lib/mindmap";
 import { MindMapPanel } from "../mindmap/MindMapPanel";
 
 const maps = [
@@ -20,7 +20,7 @@ vi.mock("../lib/mindmap", () => ({
       : Promise.resolve({ id, revision: 7, title: "", docJson: "", createdAt: "", updatedAt: "" }),
   ),
   createMindmap: vi.fn(),
-  deleteMindmap: vi.fn(),
+  deleteMindmap: vi.fn(async () => undefined),
   updateMindmap: vi.fn(async (_id: string, _fields: unknown, revision: number) => revision + 1),
   renameMindmap: vi.fn(),
 }));
@@ -53,5 +53,24 @@ describe("MindMapPanel", () => {
     await waitFor(() =>
       expect(updateMindmap).toHaveBeenCalledWith("map-b", { title: "Quarterly plan" }, 7),
     );
+  });
+
+  // B10: deleting a map used to happen on the first click.
+  it("asks before deleting a map", async () => {
+    const user = userEvent.setup();
+    render(<MindMapPanel />);
+    const list = await screen.findByRole("list", { name: "mind maps" });
+    await user.click(await within(list).findByRole("button", { name: "delete Beta" }));
+    const dialog = await screen.findByRole("dialog", { name: /Delete “Beta”/ });
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(deleteMindmap).not.toHaveBeenCalled();
+
+    await user.click(within(list).getByRole("button", { name: "delete Beta" }));
+    await user.click(
+      within(await screen.findByRole("dialog", { name: /Delete “Beta”/ })).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await waitFor(() => expect(deleteMindmap).toHaveBeenCalledWith("map-b"));
   });
 });

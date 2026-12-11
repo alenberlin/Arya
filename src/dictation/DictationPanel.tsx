@@ -31,7 +31,7 @@ import {
   translateDictation,
 } from "../lib/dictation";
 import { TRANSLATE_LANGUAGES } from "../lib/languages";
-import { TypeToConfirmDialog } from "../ui/dialogs";
+import { TypeToConfirmDialog, useConfirm } from "../ui/dialogs";
 import { POLISH_LEVELS, SPEECH_LANGUAGES, SPEECH_MODELS, STYLES, TONES } from "./options";
 import { RecentDictations } from "./RecentDictations";
 
@@ -66,6 +66,7 @@ export function DictationPanel({
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
+  const [confirm, confirmDialog] = useConfirm();
   const [notice, setNotice] = useState<string | null>(null);
   const [menuFor, setMenuFor] = useState<{ id: string; x: number; y: number } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -210,7 +211,14 @@ export function DictationPanel({
   }, [refreshHistory]);
 
   /** Transcribe a saved dictation's stored audio again and refresh its row. */
-  const retranscribe = (id: string) => {
+  const retranscribe = async (id: string) => {
+    const confirmed = await confirm({
+      title: "Replace this dictation's text?",
+      message:
+        "Its saved audio is transcribed again and the new text replaces what is saved now. The current text cannot be restored.",
+      confirmLabel: "Re-transcribe",
+    });
+    if (!confirmed) return;
     setRetranscribingId(id);
     setNotice("Transcribing again…");
     void retranscribeDictation(id)
@@ -339,7 +347,7 @@ export function DictationPanel({
       onOpenMenu={openMenu}
       onCopy={copyText}
       focusId={focusId}
-      onRetranscribe={retranscribe}
+      onRetranscribe={(id) => void retranscribe(id)}
       retranscribingId={retranscribingId}
     />
   );
@@ -867,7 +875,17 @@ export function DictationPanel({
             onClick={() => {
               const id = menuFor.id;
               setMenuFor(null);
-              void deleteDictationHistoryItem(id).then(refresh);
+              void confirm({
+                title: "Delete this dictation?",
+                message: "Its text and saved audio are removed. This cannot be undone.",
+                confirmLabel: "Delete",
+              })
+                .then(async (confirmed) => {
+                  if (!confirmed) return;
+                  await deleteDictationHistoryItem(id);
+                  await refresh();
+                })
+                .catch((e) => setError(String(e)));
             }}
           >
             Delete
@@ -875,6 +893,7 @@ export function DictationPanel({
         </div>
       ) : null}
 
+      {confirmDialog}
       <TypeToConfirmDialog
         open={clearOpen}
         title="Clear all dictation history?"

@@ -30,7 +30,7 @@ import {
   type MindmapSummary,
   updateMindmap,
 } from "../lib/mindmap";
-import { PromptDialog } from "../ui/dialogs";
+import { PromptDialog, useConfirm } from "../ui/dialogs";
 import { MindMapIcon, PencilIcon, PlusIcon, StickyNoteIcon, TrashIcon } from "../ui/icons";
 import { PaneState } from "../ui/PaneState";
 import "./mindmap.css";
@@ -740,6 +740,7 @@ export function MindMapPanel({
   const [activeId, setActiveId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<MindmapSummary | null>(null);
+  const [confirm, confirmDialog] = useConfirm();
 
   const refresh = useCallback(async () => {
     try {
@@ -790,7 +791,14 @@ export function MindMapPanel({
     }
   };
 
-  const onDelete = async (id: string) => {
+  const onDelete = async (map: MindmapSummary) => {
+    const confirmed = await confirm({
+      title: `Delete “${map.title}”?`,
+      message: "The canvas and its links are removed. This cannot be undone.",
+      confirmLabel: "Delete",
+    });
+    if (!confirmed) return;
+    const id = map.id;
     try {
       await mapSaves.flush(id);
       await deleteMindmap(id);
@@ -843,7 +851,7 @@ export function MindMapPanel({
                   className="note-del"
                   aria-label={`delete ${map.title}`}
                   title="Delete mind map"
-                  onClick={() => void onDelete(map.id)}
+                  onClick={() => void onDelete(map)}
                 >
                   <TrashIcon />
                 </button>
@@ -891,6 +899,7 @@ export function MindMapPanel({
           />
         )}
       </div>
+      {confirmDialog}
       <PromptDialog
         open={renaming !== null}
         title="Rename mind map"

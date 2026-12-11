@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentActivityProvider } from "../agent/AgentActivity";
@@ -8,11 +8,13 @@ import type { AgentEvent, AgentSession } from "../lib/agent";
 const backend: {
   sessions: AgentSession[];
   sent: string[];
+  deleted: string[];
   failRead: boolean;
   event?: (event: { payload: { sessionId: string; event: AgentEvent } }) => void;
 } = {
   sessions: [],
   sent: [],
+  deleted: [],
   failRead: false,
 };
 
@@ -48,6 +50,10 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "agent_send":
         backend.sent.push(String(args?.text));
         return null;
+      case "agent_delete_session":
+        backend.deleted.push(String(args?.sessionId));
+        backend.sessions = backend.sessions.filter((s) => s.id !== args?.sessionId);
+        return null;
       default:
         throw new Error(`unexpected command ${cmd}`);
     }
@@ -67,6 +73,7 @@ describe("AgentPanel", () => {
   beforeEach(() => {
     backend.sessions = [];
     backend.sent = [];
+    backend.deleted = [];
     backend.failRead = false;
   });
 
@@ -267,5 +274,27 @@ describe("AgentPanel", () => {
     contentHeight = 1800;
     emit("session-1", { kind: "text-delta", delta: " again" });
     expect(top).toBe(1800);
+  });
+
+  // B10: deleting a chat used to happen on the first click, with no way back.
+  it("asks before deleting a chat", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await user.click(await screen.findByRole("button", { name: "actions for Chat 1" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog", { name: /Delete this chat/ });
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(backend.deleted).toEqual([]);
+
+    await user.click(screen.getByRole("button", { name: "actions for Chat 1" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await user.click(
+      within(await screen.findByRole("dialog", { name: /Delete this chat/ })).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await waitFor(() => expect(backend.deleted).toEqual(["session-1"]));
   });
 });

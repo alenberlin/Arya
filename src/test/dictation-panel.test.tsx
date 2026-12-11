@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DictationPanel } from "../dictation/DictationPanel";
@@ -40,6 +40,7 @@ const state = {
   hasAudio: true,
   retranscribe: null as null | (() => Promise<string>),
   retranscribed: [] as string[],
+  deletedIds: [] as string[],
   history: null as null | ((offset: number) => Promise<unknown[]>),
   status: {
     accessibilityTrusted: false,
@@ -86,6 +87,9 @@ vi.mock("@tauri-apps/api/core", () => ({
           ],
           recoveryWarning: state.recoveryWarning,
         };
+      case "delete_dictation_history_item":
+        state.deletedIds.push(String(args?.id));
+        return undefined;
       case "retranscribe_dictation":
         state.retranscribed.push(String(args?.id));
         if (state.retranscribe) return state.retranscribe();
@@ -103,6 +107,12 @@ vi.mock("@tauri-apps/api/core", () => ({
   }),
 }));
 
+/** Press `button` in the confirmation dialog whose name matches `title`. */
+async function confirmIn(title: RegExp, button: string) {
+  const dialog = await screen.findByRole("dialog", { name: title });
+  await userEvent.click(within(dialog).getByRole("button", { name: button }));
+}
+
 describe("dictation panel", () => {
   beforeEach(() => {
     state.saved = [];
@@ -113,6 +123,7 @@ describe("dictation panel", () => {
     state.hasAudio = true;
     state.retranscribe = null;
     state.retranscribed = [];
+    state.deletedIds = [];
     state.history = null;
     state.recoveryWarning = null;
     state.status = {
@@ -139,6 +150,7 @@ describe("dictation panel", () => {
     state.retranscribe = () => new Promise<string>((resolve) => (finish = resolve));
     render(<DictationPanel />);
     await userEvent.click(await screen.findByRole("button", { name: "Re-transcribe" }));
+    await confirmIn(/Replace this dictation/, "Re-transcribe");
     expect(await screen.findByRole("button", { name: "Transcribing…" })).toBeDisabled();
     expect(state.retranscribed).toEqual(["h1"]);
     await act(async () => finish("Hello there, again."));
@@ -152,6 +164,7 @@ describe("dictation panel", () => {
     };
     render(<DictationPanel />);
     await userEvent.click(await screen.findByRole("button", { name: "Re-transcribe" }));
+    await confirmIn(/Replace this dictation/, "Re-transcribe");
     expect(await screen.findByText(/No speech was recognized/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Re-transcribe" })).toBeEnabled();
   });
@@ -326,5 +339,27 @@ describe("dictation panel", () => {
     expect(
       await screen.findByText("That dictation is no longer in your history."),
     ).toBeInTheDocument();
+  });
+
+  // B10: re-transcribing replaced the saved text on the first click.
+  it("asks before re-transcribing over the saved text", async () => {
+    render(<DictationPanel />);
+    await userEvent.click(await screen.findByRole("button", { name: "Re-transcribe" }));
+    await confirmIn(/Replace this dictation/, "Cancel");
+    expect(state.retranscribed).toEqual([]);
+  });
+
+  // B10: deleting a single dictation happened on the first click.
+  it("asks before deleting a dictation", async () => {
+    render(<DictationPanel />);
+    await userEvent.click(await screen.findByRole("button", { name: "dictation actions" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await confirmIn(/Delete this dictation/, "Cancel");
+    expect(state.deletedIds).toEqual([]);
+
+    await userEvent.click(screen.getByRole("button", { name: "dictation actions" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await confirmIn(/Delete this dictation/, "Delete");
+    await waitFor(() => expect(state.deletedIds).toEqual(["h1"]));
   });
 });

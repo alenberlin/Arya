@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type McpServer, mcpAddServer, mcpListServers, mcpRemoveServer } from "../lib/ecosystem";
-import { ConfirmDialog } from "../ui/dialogs";
+import { ConfirmDialog, useConfirm } from "../ui/dialogs";
 import { McpIcon, PlusIcon } from "../ui/icons";
 
 /** MCP server management: add stdio servers, view their tools, remove them. */
@@ -12,6 +12,7 @@ export function McpPanel() {
   const [lastTools, setLastTools] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [confirmAddOpen, setConfirmAddOpen] = useState(false);
+  const [confirm, confirmDialog] = useConfirm();
   const nameRef = useRef<HTMLInputElement>(null);
 
   const refresh = useCallback(async () => {
@@ -41,6 +42,21 @@ export function McpPanel() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  const removeServer = async (server: McpServer) => {
+    const confirmed = await confirm({
+      title: `Remove “${server.name}”?`,
+      message: "The agent loses its tools. You can add the server again later.",
+      confirmLabel: "Remove",
+    });
+    if (!confirmed) return;
+    try {
+      await mcpRemoveServer(server.id);
+      await refresh();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   return (
     <div className="screen-center">
@@ -140,7 +156,7 @@ export function McpPanel() {
               <button
                 type="button"
                 className="btn-sm btn-danger"
-                onClick={() => void mcpRemoveServer(server.id).then(refresh)}
+                onClick={() => void removeServer(server)}
               >
                 Remove
               </button>
@@ -162,6 +178,7 @@ export function McpPanel() {
         onConfirm={doAddServer}
         onCancel={() => setConfirmAddOpen(false)}
       />
+      {confirmDialog}
     </div>
   );
 }

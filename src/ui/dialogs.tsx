@@ -2,7 +2,7 @@
  * In-app dialogs. The macOS webview doesn't support window.confirm/prompt, so
  * these controlled React modals replace them (and read as native to the app).
  */
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -131,6 +131,57 @@ export function ConfirmDialog({
       </div>
     </Modal>
   );
+}
+
+/** What a destructive action asks before it runs. */
+export interface ConfirmRequest {
+  title: string;
+  message?: string;
+  /** The action's verb, e.g. "Delete" — never a bare "OK". */
+  confirmLabel: string;
+}
+
+/**
+ * The one confirmation path for destructive actions. `confirm` opens a
+ * danger-styled {@link ConfirmDialog} and resolves `true` only on an explicit
+ * confirm; Cancel, Escape, a newer request or unmounting resolve `false`.
+ *
+ * @returns The `confirm` function and the dialog element, which the calling
+ * component renders once.
+ */
+export function useConfirm(): [(request: ConfirmRequest) => Promise<boolean>, ReactNode] {
+  const [request, setRequest] = useState<ConfirmRequest | null>(null);
+  const resolver = useRef<((confirmed: boolean) => void) | null>(null);
+
+  const settle = useCallback((confirmed: boolean) => {
+    const resolve = resolver.current;
+    resolver.current = null;
+    setRequest(null);
+    resolve?.(confirmed);
+  }, []);
+
+  const confirm = useCallback((next: ConfirmRequest) => {
+    resolver.current?.(false);
+    setRequest(next);
+    return new Promise<boolean>((resolve) => {
+      resolver.current = resolve;
+    });
+  }, []);
+
+  useEffect(() => () => resolver.current?.(false), []);
+
+  const dialog = (
+    <ConfirmDialog
+      open={request !== null}
+      title={request?.title ?? ""}
+      message={request?.message}
+      confirmLabel={request?.confirmLabel}
+      danger
+      onConfirm={() => settle(true)}
+      onCancel={() => settle(false)}
+    />
+  );
+  return [confirm, dialog];
 }
 
 /** A single-line text prompt (replaces window.prompt). */
