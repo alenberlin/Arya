@@ -169,9 +169,7 @@ describe("app shell", () => {
       expect(screen.getByLabelText("note title")).toHaveValue("New recording");
     });
     // U3: the Stop button used to be announced as "record".
-    expect(await screen.findByRole("button", { name: "Stop recording" })).toHaveTextContent(
-      "Stop",
-    );
+    expect(await screen.findByRole("button", { name: "Stop recording" })).toHaveTextContent("Stop");
     expect(screen.queryByRole("button", { name: "record" })).not.toBeInTheDocument();
   });
 

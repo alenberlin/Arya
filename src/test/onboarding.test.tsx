@@ -1,6 +1,6 @@
+import { invoke } from "@tauri-apps/api/core";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { invoke } from "@tauri-apps/api/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Onboarding, onboardingComplete } from "../onboarding/Onboarding";
 
@@ -58,10 +58,9 @@ describe("onboarding", () => {
   it("shows Input Monitoring as granted without a button once it is", async () => {
     localStorage.setItem("arya-onboarding-step", "permissions");
     render(<Onboarding onFinish={() => {}} />);
-    await waitFor(
-      () => expect(screen.getByTestId("ob-input-monitoring")).toHaveTextContent("✓"),
-      { timeout: 2500 },
-    );
+    await waitFor(() => expect(screen.getByTestId("ob-input-monitoring")).toHaveTextContent("✓"), {
+      timeout: 2500,
+    });
     expect(screen.queryByRole("button", { name: "Open Input Monitoring" })).not.toBeInTheDocument();
   });
 
