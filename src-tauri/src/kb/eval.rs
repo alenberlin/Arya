@@ -682,7 +682,12 @@ mod runner {
             CaseKind::Apply => {
                 if abstained {
                     tally.rubric_items += case.rubric.len();
-                    return format!("abstained; rubric 0/{}", case.rubric.len());
+                    let why = match trace.model_reply.as_deref() {
+                        None => "no passages",
+                        Some(reply) if is_abstention(reply) => "model",
+                        Some(_) => "validator",
+                    };
+                    return format!("abstained ({why}); rubric 0/{}", case.rubric.len());
                 }
             }
         }
@@ -747,6 +752,7 @@ mod runner {
             tally.rubric_items += case.rubric.len();
             tally.rubric_met += met;
             let _ = write!(row, "; rubric {met}/{}", case.rubric.len());
+            let _ = write!(row, "; plan check {:?}", trace.plan_check);
             if !missed.is_empty() {
                 let _ = write!(row, " (missed: {})", missed.join(" / "));
             }
@@ -905,7 +911,6 @@ mod runner {
             &collection_id,
             "warm-up",
             RETRIEVAL_DEPTH,
-            retrieve::Scope::Text,
             reranker.clone(),
         ))
         .expect("warm-up retrieval");
@@ -931,7 +936,6 @@ mod runner {
                     &collection_id,
                     &case.question,
                     RETRIEVAL_DEPTH,
-                    retrieve::Scope::Text,
                     reranker.clone(),
                 ))
                 .expect("retrieval");
@@ -946,7 +950,6 @@ mod runner {
                     &collection_id,
                     &case.question,
                     RETRIEVAL_DEPTH,
-                    retrieve::Scope::Text,
                     reranker.clone(),
                 ))
                 .expect("retrieval");

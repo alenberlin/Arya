@@ -31,6 +31,14 @@ const OWN_SECTIONS: [&str; 2] = ["applied by arya", "not covered by your books"]
 /// (the heading included). A section runs until the next heading of its level
 /// or higher, so its sub-headings ("### Day 1") stay inside it.
 pub(crate) fn arya_own_lines(answer: &str) -> Vec<bool> {
+    section_lines(answer, &OWN_SECTIONS)
+}
+
+/// For each line of `answer`, whether it lies in a section whose heading
+/// starts (case-insensitively, ignoring emphasis) with one of `titles`, the
+/// heading included. A section runs until the next heading of its level or
+/// higher.
+pub(crate) fn section_lines(answer: &str, titles: &[&str]) -> Vec<bool> {
     let mut open_at: Option<usize> = None;
     answer
         .lines()
@@ -45,7 +53,7 @@ pub(crate) fn arya_own_lines(answer: &str) -> Vec<bool> {
                     .trim()
                     .trim_matches(|c: char| c == '*' || c == '_')
                     .to_lowercase();
-                if open_at.is_none() && OWN_SECTIONS.iter().any(|s| title.starts_with(s)) {
+                if open_at.is_none() && titles.iter().any(|s| title.starts_with(s)) {
                     open_at = Some(level);
                 }
             }

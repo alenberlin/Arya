@@ -25,6 +25,7 @@ pub mod extract_worker;
 pub mod ingest;
 pub mod mode;
 pub mod ocr;
+mod plan;
 pub(crate) mod rerank;
 pub mod retrieve;
 pub(crate) mod summary;

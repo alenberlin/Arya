@@ -59,16 +59,6 @@ pub struct KbHit {
     pub rerank_score: Option<f32>,
 }
 
-/// Which of a collection's chunks a search considers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Scope {
-    /// The documents' own text: what the books say, and nothing else.
-    Text,
-    /// The text plus Arya's summaries of it (Apply answers, which need the
-    /// shape of whole chapters and books).
-    WithSummaries,
-}
-
 /// A chunk loaded into memory for scoring.
 #[derive(Clone)]
 struct ChunkRow {
@@ -94,7 +84,6 @@ pub(crate) async fn search(
     collection_id: &str,
     query: &str,
     limit: usize,
-    scope: Scope,
     reranker: std::sync::Arc<dyn Rerank>,
 ) -> crate::error::AryaResult<Vec<KbHit>> {
     search_at(
@@ -102,7 +91,6 @@ pub(crate) async fn search(
         collection_id,
         query,
         limit,
-        scope,
         crate::provider::ollama_url(),
         std::time::Duration::from_secs(120),
         reranker,
@@ -116,7 +104,6 @@ async fn search_at(
     collection_id: &str,
     query: &str,
     limit: usize,
-    scope: Scope,
     endpoint: String,
     timeout: std::time::Duration,
     reranker: std::sync::Arc<dyn Rerank>,
@@ -126,7 +113,6 @@ async fn search_at(
         collection_id,
         query,
         limit,
-        scope,
         move || Box::new(OllamaEmbedder::new(endpoint.clone()).with_timeout(timeout)),
         reranker,
     )
@@ -141,7 +127,6 @@ async fn search_with(
     collection_id: &str,
     query: &str,
     limit: usize,
-    scope: Scope,
     make_embedder: impl Fn() -> Box<dyn Embedder> + Send + Sync + Clone + 'static,
     reranker: std::sync::Arc<dyn Rerank>,
 ) -> crate::error::AryaResult<Vec<KbHit>> {
@@ -190,7 +175,6 @@ async fn search_with(
         // the caller wants; without it the first `limit` are today's order.
         let candidates = rank(
             &rows,
-            scope,
             &query_vec,
             &fts_ranked,
             pool_size,
@@ -213,7 +197,6 @@ async fn search_with(
 /// or embedder.
 fn rank(
     rows: &[ChunkRow],
-    scope: Scope,
     query_vec: &[f32],
     fts_ranked_ids: &[String],
     pool_size: usize,
@@ -229,7 +212,9 @@ fn rank(
     // This conservative floor is an explicit policy, not a claim of entailment.
     let keyword_hits: std::collections::HashSet<&str> =
         fts_ranked_ids.iter().map(String::as_str).collect();
-    let in_scope = |i: usize| scope == Scope::WithSummaries || !rows[i].summary;
+    // Arya's summaries are its own paraphrase, never a source: searches see
+    // only the documents' text.
+    let in_scope = |i: usize| !rows[i].summary;
     vector_scored.retain(|&i| {
         in_scope(i) && (cosines[i] >= 0.35 || keyword_hits.contains(rows[i].chunk_id.as_str()))
     });
@@ -579,23 +564,20 @@ mod tests {
         pool_size: usize,
         limit: usize,
     ) -> Vec<KbHit> {
-        rank(rows, Scope::Text, query_vec, fts, pool_size, limit)
+        rank(rows, query_vec, fts, pool_size, limit)
     }
 
     #[test]
-    fn summaries_are_searched_only_when_the_scope_includes_them() {
+    fn summaries_are_never_searched() {
         let mut summary = row("summary", vec![1.0, 0.0]);
         summary.summary = true;
         let rows = [summary, row("text", vec![0.9, 0.1])];
         let fts = ["summary".to_string()];
-        let ids = |scope| -> Vec<String> {
-            rank(&rows, scope, &[1.0, 0.0], &fts, 20, 5)
-                .into_iter()
-                .map(|h| h.chunk_id)
-                .collect()
-        };
-        assert_eq!(ids(Scope::Text), ["text"]);
-        assert_eq!(ids(Scope::WithSummaries), ["summary", "text"]);
+        let ids: Vec<String> = rank(&rows, &[1.0, 0.0], &fts, 20, 5)
+            .into_iter()
+            .map(|h| h.chunk_id)
+            .collect();
+        assert_eq!(ids, ["text"]);
     }
 
     /// Hands out embedders sharing one recorder.
@@ -651,17 +633,9 @@ mod tests {
             let shared = shared.clone();
             move || Box::new(shared.clone()) as Box<dyn Embedder>
         };
-        let hits = search_with(
-            &pool,
-            "c1",
-            "q?",
-            5,
-            Scope::Text,
-            make,
-            crate::kb::rerank::tests::off(),
-        )
-        .await
-        .unwrap();
+        let hits = search_with(&pool, "c1", "q?", 5, make, crate::kb::rerank::tests::off())
+            .await
+            .unwrap();
         let ids: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
         assert_eq!(ids, ["gemma"]);
         assert_eq!(*shared.0 .1.lock().unwrap(), ["embeddinggemma"]);
@@ -711,7 +685,7 @@ mod tests {
             absent: true,
             ..Default::default()
         });
-        let fused = search_with(&pool, "c1", "q?", 2, Scope::Text, make, off.clone())
+        let fused = search_with(&pool, "c1", "q?", 2, make, off.clone())
             .await
             .unwrap();
         assert_eq!(
@@ -728,7 +702,7 @@ mod tests {
             table: vec![("passage c".into(), 2.0), ("passage b".into(), 1.0)],
             ..Default::default()
         });
-        let hits = search_with(&pool, "c1", "q?", 2, Scope::Text, make, on.clone())
+        let hits = search_with(&pool, "c1", "q?", 2, make, on.clone())
             .await
             .unwrap();
         assert_eq!(
@@ -891,7 +865,6 @@ mod tests {
                 "empty",
                 "question",
                 5,
-                Scope::Text,
                 endpoint,
                 if slow {
                     std::time::Duration::from_millis(80)
@@ -1385,7 +1358,6 @@ mod tests {
             "c1",
             "how much did sales increase?",
             3,
-            Scope::Text,
             crate::kb::rerank::tests::off(),
         ))
         .unwrap();
@@ -1489,7 +1461,6 @@ mod tests {
                     "c",
                     &question,
                     10,
-                    Scope::Text,
                     move || Box::new(Fixed(v.clone())) as Box<dyn Embedder>,
                     std::sync::Arc::new(crate::kb::rerank::NoRerank),
                 ))

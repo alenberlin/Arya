@@ -50,7 +50,11 @@ const APPLY_SYSTEM_PROMPT: &str = "You are Arya's knowledge-base assistant. The 
     What you build from those principles: the plan, menu or routine itself (use a markdown table for \
     plans and menus). End each choice that follows a principle with the citation of the passage \
     it applies, e.g. (applies [D2]). Use recipes and foods the passages name, by name. Never \
-    present a new fact, number, recipe or claim as coming from the documents.\n\
+    present a new fact, number, recipe or claim as coming from the documents. Build everything \
+    the request asks for (every day, meal, session or muscle group it implies), not one example. \
+    The plan must meet every rule, range and number you list under From your books (how often, \
+    how much, how many); count across the whole plan before you finish. Where the request cannot \
+    meet a rule, follow the rule and say why.\n\
     ## Not covered by your books\n\
     Each thing the request needs that the passages do not cover, one per line. Say it plainly \
     instead of filling the gap from general knowledge; anything you still suggest for it belongs \
@@ -434,6 +438,8 @@ pub(crate) struct AnswerTrace {
     /// Time from the end of retrieval to the model's first streamed token;
     /// `None` when no model was called or it streamed nothing.
     pub first_token: Option<Duration>,
+    /// What checking an Apply plan against the books' rules did.
+    pub plan_check: super::plan::PlanCheck,
 }
 
 /// A question to answer from one collection.
@@ -481,12 +487,6 @@ pub(crate) fn answer_traced(
     };
     let retrieval_query = retrieval_query(history, query, |prompt| ask(REWRITE_SYSTEM, prompt));
     let mode = choose_mode(&retrieval_query, mode, ask);
-    // Lookups answer from the books' own words; Apply answers also see Arya's
-    // chapter and book summaries.
-    let scope = match mode {
-        AnswerMode::Lookup => super::retrieve::Scope::Text,
-        AnswerMode::Apply => super::retrieve::Scope::WithSummaries,
-    };
     let hits = gather_passages(
         mode,
         &retrieval_query,
@@ -497,7 +497,6 @@ pub(crate) fn answer_traced(
                 collection_id,
                 q,
                 limit,
-                scope,
                 reranker.clone(),
             ))?;
             tauri::async_runtime::block_on(super::retrieve::expand_to_passages(pool, hits))
@@ -512,6 +511,7 @@ pub(crate) fn answer_traced(
             model_reply: None,
             mode,
             first_token: None,
+            plan_check: super::plan::PlanCheck::NotChecked,
         });
     }
     let hits = order_for_attention(fit_hits(hits, num_ctx));
@@ -542,14 +542,44 @@ pub(crate) fn answer_traced(
         Some(num_ctx),
         &mut timed_delta,
     )?;
-    let (validated, citations) = validate_answer(answer.clone(), citations, mode)?;
+    let first = validate_answer(answer.clone(), citations.clone(), mode)?;
+    let ((validated, cited), plan_check) = match mode {
+        AnswerMode::Lookup => (first, super::plan::PlanCheck::NotChecked),
+        // The plan is Arya's own work, exempt from the citation check, so it
+        // is checked against the rules the answer quotes and rewritten once
+        // when it breaks one (not streamed: the draft stays until then).
+        AnswerMode::Apply => super::plan::enforce(
+            first,
+            |prompt| ask(super::plan::CHECK_SYSTEM, prompt),
+            |previous, breaches| {
+                let request = format!(
+                    "{user}\n\n{}",
+                    super::plan::revision_request(previous, breaches)
+                );
+                let reply = crate::provider::chat_ex(
+                    &format!("ollama:{model}"),
+                    &crate::provider::ollama_url(),
+                    APPLY_SYSTEM_PROMPT,
+                    &request,
+                    0.2,
+                    Duration::from_secs(180),
+                    Some(num_ctx),
+                    None,
+                )
+                .ok()?;
+                let (text, cited) = validate_answer(reply, citations.clone(), mode).ok()?;
+                (text != ABSTENTION).then_some((text, cited))
+            },
+        ),
+    };
     Ok(AnswerTrace {
         answer: validated,
-        citations,
+        citations: cited,
         hits,
         model_reply: Some(answer),
         mode,
         first_token: first_token.elapsed,
+        plan_check,
     })
 }
 

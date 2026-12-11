@@ -484,15 +484,7 @@ pub async fn kb_search(
     let limit = limit.unwrap_or(8).clamp(1, 50) as usize;
     let pool = pool.inner().clone();
     let reranker = super::rerank::shared(app.path().app_data_dir());
-    super::retrieve::search(
-        &pool,
-        &collection_id,
-        &query,
-        limit,
-        super::retrieve::Scope::Text,
-        reranker,
-    )
-    .await
+    super::retrieve::search(&pool, &collection_id, &query, limit, reranker).await
 }
 
 /// Cancel the work in progress on a document: a pending/running ingestion
