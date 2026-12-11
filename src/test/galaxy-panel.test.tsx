@@ -42,7 +42,7 @@ describe("GalaxyPanel", () => {
       nodes: [
         { id: "note:n1", kind: "note", label: "Roadmap" },
         { id: "note:n2", kind: "note", label: "Budget" },
-        { id: "dictation:d1", kind: "dictation", label: "Standup" },
+        { id: "agent:a1", kind: "agent", label: "Standup" },
       ],
       edges: [{ source: "note:n1", target: "note:n2", relation: "mention" }],
     });
@@ -65,7 +65,7 @@ describe("GalaxyPanel", () => {
         .map((b) => b.textContent),
     ).toEqual(["Roadmap"]);
     await user.clear(screen.getByLabelText("Search the galaxy"));
-    await user.click(screen.getByRole("button", { name: /Dictation/ }));
+    await user.click(screen.getByRole("button", { name: /Agent chats/ }));
     expect(within(stars).queryByRole("button", { name: "Standup" })).not.toBeInTheDocument();
 
     const roadmap = within(stars).getByRole("button", { name: "Roadmap" });
@@ -78,6 +78,41 @@ describe("GalaxyPanel", () => {
       expect.objectContaining({ detail: { kind: "note", id: "n1" } }),
     );
     window.removeEventListener("arya:open-node", opened);
+  });
+
+  it("shows Knowledge chats as their own layer and opens one in Knowledge", async () => {
+    const user = userEvent.setup();
+    vi.mocked(galaxyGraph).mockResolvedValue({
+      nodes: [
+        { id: "note:n1", kind: "note", label: "Training log" },
+        { id: "kbchat:k1", kind: "kbchat", label: "How often should I train?" },
+      ],
+      edges: [],
+    });
+    const opened = vi.fn();
+    window.addEventListener("arya:open-node", opened);
+    try {
+      render(<GalaxyPanel active />);
+      const layer = await screen.findByRole("button", { name: /Knowledge chats/ });
+      expect(layer).toHaveAttribute("aria-pressed", "true");
+      const stars = screen.getByRole("list", { name: "Stars" });
+      await user.click(within(stars).getByRole("button", { name: "How often should I train?" }));
+      expect(screen.getByText("Knowledge chat")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Open" }));
+      expect(opened).toHaveBeenCalledWith(
+        expect.objectContaining({ detail: { kind: "kbchat", id: "k1" } }),
+      );
+    } finally {
+      window.removeEventListener("arya:open-node", opened);
+    }
+  });
+
+  it("explains an empty galaxy without promising dictations", async () => {
+    vi.mocked(galaxyGraph).mockResolvedValue({ nodes: [], edges: [] });
+    render(<GalaxyPanel active />);
+    const empty = await screen.findByText("No stars yet");
+    expect(empty.parentElement).not.toHaveTextContent(/dictation/i);
+    expect(empty.parentElement).toHaveTextContent(/Knowledge/);
   });
 
   // U4: at the 800 px minimum window the 236 px rail left the canvas 300 px.

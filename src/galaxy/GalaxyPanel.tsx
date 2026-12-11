@@ -21,17 +21,19 @@ const CANVAS_SANS = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui
 /** Warm categorical palette — one hue per node kind, readable on both the cream
  * and dark grounds. Canvas can't read CSS variables, so these are concrete and
  * are the single source shared by the nodes and the legend swatches. */
-const CATEGORY: Record<string, { color: string; label: string }> = {
-  note: { color: "#be5a38", label: "Notes" },
-  dictation: { color: "#c2952f", label: "Dictations" },
-  mindmap: { color: "#8a6ea8", label: "Mind maps" },
-  meeting: { color: "#5e7b57", label: "Meetings" },
-  agent: { color: "#4f7d8a", label: "Agent chats" },
+const CATEGORY: Record<string, { color: string; label: string; one: string }> = {
+  note: { color: "#be5a38", label: "Notes", one: "Note" },
+  kbchat: { color: "#c2952f", label: "Knowledge chats", one: "Knowledge chat" },
+  mindmap: { color: "#8a6ea8", label: "Mind maps", one: "Mind map" },
+  meeting: { color: "#5e7b57", label: "Meetings", one: "Meeting" },
+  agent: { color: "#4f7d8a", label: "Agent chats", one: "Agent chat" },
 };
 const FALLBACK_COLOR = "#9a8f7d";
 const categoryColor = (kind: string) => CATEGORY[kind]?.color ?? FALLBACK_COLOR;
-const categoryLabel = (kind: string) =>
-  CATEGORY[kind]?.label ?? kind.charAt(0).toUpperCase() + kind.slice(1);
+const titleCase = (kind: string) => kind.charAt(0).toUpperCase() + kind.slice(1);
+const categoryLabel = (kind: string) => CATEGORY[kind]?.label ?? titleCase(kind);
+/** What one star of a kind is, for the inspector. */
+const categoryOne = (kind: string) => CATEGORY[kind]?.one ?? titleCase(kind);
 
 /** Edge tint by relation — soft, so links read as connective tissue, not noise. */
 const EDGE_COLOR: Record<string, string> = {
@@ -56,9 +58,10 @@ function isDarkTheme(): boolean {
   return document.documentElement.getAttribute("data-theme") === "dark";
 }
 
-/** Galaxy (F10): a 2D force-directed view of the connected brain. Notes and
- * dictations are stars; `@`-mentions, nesting, and semantic similarity are the
- * links. Selecting a star focuses its neighbourhood and opens it. */
+/** Galaxy (F10): a 2D force-directed view of the connected brain. Notes, agent
+ * chats, Knowledge chats and mind maps are stars; `@`-mentions, nesting, and
+ * semantic similarity are the links. Selecting a star focuses its neighbourhood
+ * and opens it. */
 export function GalaxyPanel({
   active = true,
 }: {
@@ -425,7 +428,7 @@ export function GalaxyPanel({
             <PaneState
               kind="empty"
               title="No stars yet"
-              description="Create notes and dictations, then @-mention across them — the connections light up here."
+              description="Write notes, chat with the agent or ask your Knowledge collections. @-mentions and similar topics connect them here."
               icon={<GalaxyIcon />}
             />
           </div>
@@ -440,7 +443,7 @@ export function GalaxyPanel({
               />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="galaxy-inspector-title">{selectedNode.label || "Untitled"}</div>
-                <div className="galaxy-inspector-kind">{categoryLabel(selectedNode.kind)}</div>
+                <div className="galaxy-inspector-kind">{categoryOne(selectedNode.kind)}</div>
               </div>
             </div>
             <div className="galaxy-inspector-stat">

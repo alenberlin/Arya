@@ -54,13 +54,22 @@ type Tab =
   | "dictation"
   | "account";
 
-/** Surfaces besides Notes that can be asked to show one item (a Search or Galaxy result). */
-type OpenKind = "dictation" | "mindmap" | "agent" | "knowledge";
+/** Items besides notes that can be asked for by a Search or Galaxy result:
+ * `knowledge` is a document, `kbchat` a Knowledge chat. */
+type OpenKind = "dictation" | "mindmap" | "agent" | "knowledge" | "kbchat";
 
 /** A result waiting for its surface to show it; the surface clears it once shown. */
 type OpenRequest = { kind: OpenKind; id: string };
 
-const OPEN_KINDS: readonly OpenKind[] = ["dictation", "mindmap", "agent", "knowledge"];
+/** The tab that shows each kind of item. */
+const OPEN_TAB: Record<OpenKind, Tab> = {
+  dictation: "dictation",
+  mindmap: "mindmap",
+  agent: "agent",
+  knowledge: "knowledge",
+  kbchat: "knowledge",
+};
+const isOpenKind = (kind: string): kind is OpenKind => Object.hasOwn(OPEN_TAB, kind);
 
 type NavItem = { id: Tab; label: string; icon: (p: { className?: string }) => React.JSX.Element };
 
@@ -217,12 +226,12 @@ export function App() {
         setTab("notes");
         return;
       }
-      const kind = OPEN_KINDS.find((k) => k === detail.kind);
-      if (!kind) return;
+      const kind = detail.kind;
+      if (!isOpenKind(kind)) return;
       // The tab switch alone left the user hunting for the item; the surface
       // opens it from the request once mounted.
       setPendingOpen({ kind, id: detail.id });
-      setTab(kind);
+      setTab(OPEN_TAB[kind]);
     };
     window.addEventListener("arya:open-node", handler);
     return () => window.removeEventListener("arya:open-node", handler);
@@ -294,6 +303,7 @@ export function App() {
       node: (
         <KnowledgeBasePanel
           openDocumentId={openIdFor("knowledge")}
+          openChatId={openIdFor("kbchat")}
           onOpenConsumed={clearPendingOpen}
         />
       ),

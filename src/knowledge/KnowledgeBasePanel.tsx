@@ -5,6 +5,7 @@ import {
   kbDeleteCollection,
   kbListCollections,
   kbListDocuments,
+  kbListSessions,
   kbRenameCollection,
   kbStatus,
 } from "../lib/kb";
@@ -64,13 +65,19 @@ function useWideLayout(): boolean {
  */
 export function KnowledgeBasePanel({
   openDocumentId,
+  openChatId,
   onOpenConsumed,
 }: {
   /** A document to show, from a Search or Galaxy result; cleared via `onOpenConsumed`. */
   openDocumentId?: string | null;
+  /** A chat to show, from a Galaxy result; cleared via `onOpenConsumed`. */
+  openChatId?: string | null;
   onOpenConsumed?: () => void;
 } = {}) {
   const [collections, setCollections] = useState<KbCollection[]>([]);
+  // The chat the chat pane should show once its collection is open.
+  const [chatToOpen, setChatToOpen] = useState<string | null>(null);
+  const clearChatToOpen = useCallback(() => setChatToOpen(null), []);
   // Bumped to open the documents panel for a document opened from a result.
   const [revealDocs, setRevealDocs] = useState(0);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -118,32 +125,53 @@ export function KnowledgeBasePanel({
       .catch(() => setEmbedderAvailable(false));
   }, [reload]);
 
-  // A document result names only the document, so find the collection that
-  // holds it. Collections are few; each lookup is one local query.
+  // A result names only its document or chat, so find the collection that
+  // holds it. The request is copied here before it is consumed: consuming
+  // clears the prop, and a lookup tied to the prop was cancelled by that.
+  const [lookup, setLookup] = useState<{ kind: "document" | "chat"; id: string } | null>(null);
   useEffect(() => {
     if (!openDocumentId) return;
+    setLookup({ kind: "document", id: openDocumentId });
     onOpenConsumed?.();
+  }, [openDocumentId, onOpenConsumed]);
+  useEffect(() => {
+    if (!openChatId) return;
+    setLookup({ kind: "chat", id: openChatId });
+    onOpenConsumed?.();
+  }, [openChatId, onOpenConsumed]);
+
+  // Collections are few; each check is one local query.
+  useEffect(() => {
+    if (!lookup) return;
     let cancelled = false;
     void (async () => {
       try {
         for (const collection of await kbListCollections()) {
-          const documents = await kbListDocuments(collection.id);
+          const found =
+            lookup.kind === "document"
+              ? (await kbListDocuments(collection.id)).some((d) => d.id === lookup.id)
+              : (await kbListSessions(collection.id)).some((s) => s.id === lookup.id);
           if (cancelled) return;
-          if (documents.some((d) => d.id === openDocumentId)) {
-            setActiveId(collection.id);
-            setRevealDocs((n) => n + 1);
-            return;
-          }
+          if (!found) continue;
+          setActiveId(collection.id);
+          if (lookup.kind === "document") setRevealDocs((n) => n + 1);
+          else setChatToOpen(lookup.id);
+          setLookup(null);
+          return;
         }
-        if (!cancelled) setError("That document is no longer in your knowledge base.");
+        if (cancelled) return;
+        setError(`That ${lookup.kind} is no longer in your knowledge base.`);
+        setLookup(null);
       } catch (e) {
-        if (!cancelled) setError(String(e));
+        if (cancelled) return;
+        setError(String(e));
+        setLookup(null);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [openDocumentId, onOpenConsumed]);
+  }, [lookup]);
 
   const onCreate = async (name: string) => {
     setCreating(false);
@@ -291,6 +319,8 @@ export function KnowledgeBasePanel({
             onChanged={reload}
             isOnScreen={isOnScreen}
             revealDocs={revealDocs}
+            openChatId={chatToOpen}
+            onChatOpened={clearChatToOpen}
           />
         ) : (
           <div className="kb-detail-empty">
@@ -382,6 +412,8 @@ function CollectionDetail({
   onChanged,
   isOnScreen,
   revealDocs = 0,
+  openChatId = null,
+  onChatOpened,
 }: {
   collection: KbCollection;
   embedderAvailable: boolean | null;
@@ -389,6 +421,9 @@ function CollectionDetail({
   isOnScreen: () => boolean;
   /** Opens the documents panel whenever it changes (not persisted as a choice). */
   revealDocs?: number;
+  /** A chat of this collection to show; `onChatOpened` clears it. */
+  openChatId?: string | null;
+  onChatOpened?: () => void;
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const wide = useWideLayout();
@@ -494,6 +529,8 @@ function CollectionDetail({
             embedderAvailable={embedderAvailable}
             hasReadyDocs={collection.readyCount > 0}
             onAnswered={onChanged}
+            openSessionId={openChatId}
+            onSessionOpened={onChatOpened}
           />
         </div>
       </div>

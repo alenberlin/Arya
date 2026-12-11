@@ -38,6 +38,21 @@ vi.mock("../notes/BlockEditor", () => ({ BlockEditor: () => null }));
 // but the import graph does — stub them so vitest doesn't try to load the real
 // heavy modules through the lazy() boundary.
 vi.mock("../galaxy/GalaxyPanel", () => ({ GalaxyPanel: () => <div data-testid="galaxy-pane" /> }));
+// Shows which item the shell asked Knowledge to open.
+vi.mock("../knowledge/KnowledgeBasePanel", () => ({
+  KnowledgeBasePanel: ({
+    openDocumentId,
+    openChatId,
+  }: {
+    openDocumentId?: string | null;
+    openChatId?: string | null;
+  }) => (
+    <div data-testid="knowledge-pane">
+      {openDocumentId ? `document:${openDocumentId}` : ""}
+      {openChatId ? `chat:${openChatId}` : ""}
+    </div>
+  ),
+}));
 vi.mock("../mindmap/MindMapPanel", () => ({
   MindMapPanel: ({ openId }: { openId?: string | null }) => (
     <div data-testid="mindmap-pane">{openId ?? ""}</div>
@@ -395,6 +410,19 @@ describe("app shell", () => {
     const pane = await screen.findByTestId("mindmap-pane");
     expect(pane).toBeVisible();
     expect(pane).toHaveTextContent("map-42");
+  });
+
+  it("opens a Knowledge chat that Galaxy asks for in Knowledge", async () => {
+    render(<App />);
+    await screen.findByRole("button", { name: "record" });
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("arya:open-node", { detail: { kind: "kbchat", id: "chat-7" } }),
+      );
+    });
+    const pane = await screen.findByTestId("knowledge-pane");
+    expect(pane).toBeVisible();
+    expect(pane).toHaveTextContent("chat:chat-7");
   });
 
   // B8: the tray's "New agent session" used to switch tabs without a new chat.

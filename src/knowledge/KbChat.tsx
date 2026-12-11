@@ -91,6 +91,8 @@ export function KbChat({
   embedderAvailable,
   hasReadyDocs,
   onAnswered,
+  openSessionId = null,
+  onSessionOpened,
 }: {
   collectionId: string;
   /** The model this collection last answered with (unprefixed), if any. */
@@ -99,6 +101,9 @@ export function KbChat({
   hasReadyDocs: boolean;
   /** Called after an answer is saved (the collection's remembered model may have changed). */
   onAnswered?: () => void;
+  /** A chat of this collection to show (from Galaxy); `onSessionOpened` clears it. */
+  openSessionId?: string | null;
+  onSessionOpened?: () => void;
 }) {
   const [sessions, setSessions] = useState<KbSession[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -236,6 +241,14 @@ export function KbChat({
       listGeneration.current += 1;
     };
   }, [refreshSessions, selectSession]);
+
+  // Selecting moves `navigation` on, so the newest-chat pick above stands down
+  // whichever of the two runs first.
+  useEffect(() => {
+    if (!openSessionId || !sessions.some((s) => s.id === openSessionId)) return;
+    selectSession(openSessionId);
+    onSessionOpened?.();
+  }, [openSessionId, sessions, selectSession, onSessionOpened]);
 
   // Load the agent's model list once so we have an Ollama model that exists.
   // kb_ask's Rust default (SuperGemma4-26b) almost never matches what's

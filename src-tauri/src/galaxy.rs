@@ -1,10 +1,11 @@
 //! The Galaxy knowledge-graph assembly (F10).
 //!
-//! Builds a node+edge graph of the whole connected brain: notes (a "meeting" is
-//! a note with a transcript — same kind), mind maps, dictations, and agent
-//! chats. Each kind is a distinct, separately-filterable layer in the UI, so a
-//! large or noisy layer (e.g. many one-line dictations) can be toggled off
-//! without losing the rest. Edges come from three sources: `mention`/manual
+//! Builds a node+edge graph of the pages and conversations the user keeps:
+//! notes (a "meeting" is a note with a transcript — same kind), mind maps,
+//! agent chats and Knowledge chats. Each kind is a separately-filterable layer
+//! in the UI. Dictations are left out: they are thousands of short, unlinked
+//! utterances that buried everything else (the owner's call, 2026-12-11), and
+//! they have their own history screen. Edges come from three sources: `mention`/manual
 //! edges in the `links` table (the `@`-mentions), structural `child` edges from
 //! note nesting, and — best-effort, only when the local embeddings exist —
 //! `semantic` edges from cosine similarity over `rag_chunks` (per-node averaged
@@ -110,22 +111,6 @@ pub async fn assemble_graph(pool: &SqlitePool) -> Result<Graph, sqlx::Error> {
         });
     }
 
-    // Dictations: a full, filterable layer (the owner opted every dictation in).
-    // Labelled by their cleaned text — the transcript is the "title" here.
-    let dictations: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, clean_text FROM dictation_history")
-            .fetch_all(pool)
-            .await?;
-    for (id, text) in dictations {
-        let cid = format!("dictation:{id}");
-        node_ids.insert(cid.clone());
-        nodes.push(GraphNode {
-            id: cid,
-            kind: "dictation".into(),
-            label: short_label(&text, "Dictation"),
-        });
-    }
-
     // Agent chats: one node per conversation, labelled by session title.
     let sessions: Vec<(String, String)> = sqlx::query_as("SELECT id, title FROM agent_sessions")
         .fetch_all(pool)
@@ -137,6 +122,20 @@ pub async fn assemble_graph(pool: &SqlitePool) -> Result<Graph, sqlx::Error> {
             id: cid,
             kind: "agent".into(),
             label: short_label(&title, "Chat"),
+        });
+    }
+
+    // Knowledge chats: one node per conversation with a collection.
+    let kb_chats: Vec<(String, String)> = sqlx::query_as("SELECT id, title FROM kb_sessions")
+        .fetch_all(pool)
+        .await?;
+    for (id, title) in kb_chats {
+        let cid = format!("kbchat:{id}");
+        node_ids.insert(cid.clone());
+        nodes.push(GraphNode {
+            id: cid,
+            kind: "kbchat".into(),
+            label: short_label(&title, "Knowledge chat"),
         });
     }
 
@@ -189,26 +188,50 @@ pub async fn assemble_graph(pool: &SqlitePool) -> Result<Graph, sqlx::Error> {
     Ok(Graph { nodes, edges })
 }
 
-/// Add best-effort semantic edges between notes. No-op when there are no note
-/// embeddings (the local index hasn't been built), so the graph degrades to
-/// structural + mention edges offline.
+/// The Galaxy node a workspace-index chunk belongs to. The index files agent
+/// chats as `session` and a meeting's transcript as `transcript` under its
+/// note's id; other kinds (dictations) have no star.
+fn chunk_node(source_kind: &str, source_id: &str) -> Option<String> {
+    let kind = match source_kind {
+        "note" | "transcript" => "note",
+        "session" => "agent",
+        _ => return None,
+    };
+    Some(format!("{kind}:{source_id}"))
+}
+
+/// Whether a chunk holds nothing but its own title. Every empty "New note"
+/// embeds to the same point, so such chunks would link unrelated empty notes
+/// as "similar"; they say nothing about a topic.
+fn is_title_only(title: &str, content: &str) -> bool {
+    content.split_whitespace().eq(title.split_whitespace())
+}
+
+/// Add best-effort semantic edges between notes and agent chats. No-op when
+/// there are no embeddings (the local index hasn't been built), so the graph
+/// degrades to structural + mention edges offline.
 async fn add_semantic_edges(
     pool: &SqlitePool,
     node_ids: &HashSet<String>,
     edges: &mut Vec<GraphEdge>,
     seen: &mut HashSet<(String, String, String)>,
 ) -> Result<(), sqlx::Error> {
-    let chunks: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
-        "SELECT source_kind, source_id, embedding FROM rag_chunks
-         WHERE source_kind = 'note'",
+    let chunks: Vec<(String, String, String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT source_kind, source_id, title, content, embedding FROM rag_chunks
+         WHERE source_kind IN ('note', 'transcript', 'session')",
     )
     .fetch_all(pool)
     .await?;
 
     // Average each node's chunk embeddings into one vector.
     let mut sums: HashMap<String, (Vec<f32>, usize)> = HashMap::new();
-    for (kind, id, blob) in chunks {
-        let cid = format!("{kind}:{id}");
+    for (kind, id, title, content, blob) in chunks {
+        if is_title_only(&title, &content) {
+            continue;
+        }
+        let Some(cid) = chunk_node(&kind, &id) else {
+            continue;
+        };
         if !node_ids.contains(&cid) {
             continue;
         }
@@ -319,7 +342,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_brain_kind_becomes_a_node() {
+    async fn every_kind_of_page_and_chat_becomes_a_star_but_dictations_do_not() {
         let pool = test_pool().await;
         let note = crate::notes::insert_note(&pool, "Real note").await.unwrap();
         sqlx::query(
@@ -343,6 +366,17 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::query("INSERT INTO kb_collections (id, name) VALUES ('c1', 'Bodybuilding')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO kb_sessions (id, collection_id, title)
+             VALUES ('k1', 'c1', 'How often should I train?')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let g = assemble_graph(&pool).await.unwrap();
         assert!(g.nodes.iter().any(|n| n.id == format!("note:{}", note.id)));
@@ -353,18 +387,125 @@ mod tests {
         assert!(
             g.nodes
                 .iter()
-                .any(|n| n.kind == "dictation" && n.id == "dictation:d1"),
-            "dictations are their own filterable layer now"
-        );
-        assert!(
-            g.nodes
-                .iter()
                 .any(|n| n.kind == "agent" && n.id == "agent:s1"),
-            "agent chats are nodes too"
+            "agent chats are stars"
         );
-        // Labels come from the content, not the id.
-        let d = g.nodes.iter().find(|n| n.id == "dictation:d1").unwrap();
-        assert_eq!(d.label, "A quick spoken thought");
+        let chat = g
+            .nodes
+            .iter()
+            .find(|n| n.id == "kbchat:k1")
+            .expect("a Knowledge chat is a star");
+        assert_eq!(chat.kind, "kbchat");
+        assert_eq!(chat.label, "How often should I train?");
+        assert!(
+            !g.nodes.iter().any(|n| n.kind == "dictation"),
+            "dictations stay in Dictation; thousands of unlinked dots buried the rest"
+        );
+    }
+
+    /// Stores one embedding chunk the way the workspace index does.
+    async fn embed_chunk(pool: &SqlitePool, kind: &str, id: &str, vector: &[f32]) {
+        embed_text(pool, kind, id, "t", "c", vector).await;
+    }
+
+    async fn embed_text(
+        pool: &SqlitePool,
+        kind: &str,
+        id: &str,
+        title: &str,
+        content: &str,
+        vector: &[f32],
+    ) {
+        sqlx::query(
+            "INSERT INTO rag_chunks (id, source_kind, source_id, title, content, embedding, model, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'test', 'now')",
+        )
+        .bind(format!("{kind}-{id}"))
+        .bind(kind)
+        .bind(id)
+        .bind(title)
+        .bind(content)
+        .bind(crate::vecmath::f32_to_blob(vector))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_chats_and_meeting_transcripts_take_part_in_similar_links() {
+        let pool = test_pool().await;
+        let note = crate::notes::insert_note(&pool, "Training log")
+            .await
+            .unwrap();
+        let meeting = crate::notes::insert_note(&pool, "Coach call")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_sessions (id, title, model, mode, created_at, updated_at)
+             VALUES ('s1', 'Plan my week', 'local', 'sandboxed', '2026-01-01', '2026-01-01')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The index files agent chats under "session" and a meeting's transcript
+        // under "transcript" with the note's id; both are the same stars here.
+        embed_chunk(&pool, "note", &note.id, &[1.0, 0.0, 0.0]).await;
+        embed_chunk(&pool, "session", "s1", &[0.99, 0.1, 0.0]).await;
+        embed_chunk(&pool, "transcript", &meeting.id, &[0.98, 0.0, 0.1]).await;
+
+        let g = assemble_graph(&pool).await.unwrap();
+        let similar = |a: &str, b: &str| {
+            g.edges.iter().any(|e| {
+                e.relation == "semantic"
+                    && ((e.source == a && e.target == b) || (e.source == b && e.target == a))
+            })
+        };
+        let note_id = format!("note:{}", note.id);
+        let meeting_id = format!("note:{}", meeting.id);
+        assert!(similar(&note_id, "agent:s1"), "{:?}", g.edges);
+        assert!(similar(&note_id, &meeting_id), "{:?}", g.edges);
+    }
+
+    #[tokio::test]
+    async fn empty_notes_are_not_similar_just_because_they_share_a_title() {
+        let pool = test_pool().await;
+        let a = crate::notes::insert_note(&pool, "New note").await.unwrap();
+        let b = crate::notes::insert_note(&pool, "New note").await.unwrap();
+        let c = crate::notes::insert_note(&pool, "Squats").await.unwrap();
+        let d = crate::notes::insert_note(&pool, "Leg day").await.unwrap();
+        // Title-only chunks embed to the same point, as they do in a real index.
+        embed_text(&pool, "note", &a.id, "New note", "New note", &[0.0, 1.0]).await;
+        embed_text(&pool, "note", &b.id, "New note", " New note ", &[0.0, 1.0]).await;
+        embed_text(
+            &pool,
+            "note",
+            &c.id,
+            "Squats",
+            "Squats\n5 x 5 at RPE 8",
+            &[1.0, 0.0],
+        )
+        .await;
+        embed_text(
+            &pool,
+            "note",
+            &d.id,
+            "Leg day",
+            "Leg day\nSquats, lunges",
+            &[0.99, 0.1],
+        )
+        .await;
+
+        let g = assemble_graph(&pool).await.unwrap();
+        let semantic: Vec<_> = g
+            .edges
+            .iter()
+            .filter(|e| e.relation == "semantic")
+            .collect();
+        assert_eq!(semantic.len(), 1, "{semantic:?}");
+        let ends = [&semantic[0].source, &semantic[0].target];
+        assert!(
+            ends.contains(&&format!("note:{}", c.id)) && ends.contains(&&format!("note:{}", d.id))
+        );
     }
 
     #[test]
