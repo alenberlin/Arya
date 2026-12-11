@@ -36,12 +36,16 @@ export function KbDocuments({
   embedderAvailable,
   onChanged,
   onFilesDropped,
+  acceptsDrops,
 }: {
   collectionId: string;
   embedderAvailable: boolean | null;
   onChanged: () => void;
   /** Fired when files are dropped, so a collapsed panel can reveal itself. */
   onFilesDropped?: () => void;
+  /** Asked at drop time; a drop is ignored when it returns false (another tab
+   * is on screen). Omitted → every window drop is taken. */
+  acceptsDrops?: () => boolean;
 }) {
   const [documents, setDocuments] = useState<KbDocument[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -176,8 +180,10 @@ export function KbDocuments({
     [load, onChanged],
   );
 
-  // Accept files dropped anywhere in the window while this collection is open.
-  const dragActive = useWindowFileDrop((files) => void addFiles(files));
+  // Accept files dropped anywhere in the window while this collection is on screen.
+  const dragActive = useWindowFileDrop((files) => {
+    if (acceptsDrops?.() ?? true) void addFiles(files);
+  });
 
   const remove = async (id: string) => {
     try {

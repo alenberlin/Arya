@@ -199,3 +199,35 @@ describe("pasted text", () => {
     }
   });
 });
+
+describe("file drops while the Knowledge tab is hidden", () => {
+  beforeEach(() => {
+    // Start collapsed: a drop the panel accepts reveals the documents list.
+    localStorage.setItem("arya-kb-docs-collapsed", "true");
+  });
+
+  async function dropInto(display: "none" | "contents") {
+    render(
+      <div style={{ display }}>
+        <KnowledgeBasePanel />
+      </div>,
+    );
+    await screen.findByRole("button", { name: /(Hide|Show) documents/, hidden: true });
+    expect(docsPanel()).toHaveClass("collapsed");
+    await act(async () => {
+      window.dispatchEvent(fileDrop([new File(["%PDF-1.7"], "paper.pdf")]));
+    });
+  }
+
+  it("ignores a drop meant for another tab", async () => {
+    // The app keeps visited tabs mounted and hides them with display:none, so
+    // a drop on Notes must not also be ingested into the open collection.
+    await dropInto("none");
+    expect(docsPanel()).toHaveClass("collapsed");
+  });
+
+  it("still takes a drop while the tab is shown", async () => {
+    await dropInto("contents");
+    await waitFor(() => expect(docsPanel()).not.toHaveClass("collapsed"));
+  });
+});

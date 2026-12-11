@@ -20,6 +20,15 @@ export const KB_WIDE_LAYOUT_PX = 1280;
 
 /** Whether the documents start hidden: the stored choice, else open only for an
  * empty collection (adding documents is all there is to do) or a wide window. */
+/** Whether `element` is on screen: the app hides inactive tabs with
+ * `display: none` on a wrapper, keeping them mounted. */
+function isRendered(element: HTMLElement | null): boolean {
+  for (let node = element; node; node = node.parentElement) {
+    if (getComputedStyle(node).display === "none") return false;
+  }
+  return element !== null;
+}
+
 function initiallyCollapsed(documentCount: number): boolean {
   const stored = localStorage.getItem(DOCS_COLLAPSED_KEY);
   if (stored !== null) return stored === "true";
@@ -44,6 +53,10 @@ export function KnowledgeBasePanel() {
   const [renaming, setRenaming] = useState<KbCollection | null>(null);
   const [deleting, setDeleting] = useState<KbCollection | null>(null);
   const [menuFor, setMenuFor] = useState<{ id: string; x: number; y: number } | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  // Every visited tab stays mounted, so the documents panel's window-wide drop
+  // listener must only take drops while Knowledge is the tab on screen.
+  const isOnScreen = useCallback(() => isRendered(rootRef.current), []);
 
   const reload = useCallback(async () => {
     try {
@@ -106,7 +119,7 @@ export function KnowledgeBasePanel() {
   const active = collections.find((c) => c.id === activeId) ?? null;
 
   return (
-    <div className="kb">
+    <div className="kb" ref={rootRef}>
       <aside className="kb-rail">
         <div className="kb-rail-head">
           <h1 className="kb-rail-title">
@@ -194,6 +207,7 @@ export function KnowledgeBasePanel() {
             collection={active}
             embedderAvailable={embedderAvailable}
             onChanged={reload}
+            isOnScreen={isOnScreen}
           />
         ) : (
           <div className="kb-detail-empty">
@@ -283,10 +297,12 @@ function CollectionDetail({
   collection,
   embedderAvailable,
   onChanged,
+  isOnScreen,
 }: {
   collection: KbCollection;
   embedderAvailable: boolean | null;
   onChanged: () => void;
+  isOnScreen: () => boolean;
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [docsCollapsed, setDocsCollapsed] = useState(() =>
@@ -355,6 +371,7 @@ function CollectionDetail({
             embedderAvailable={embedderAvailable}
             onChanged={onChanged}
             onFilesDropped={() => collapseDocs(false)}
+            acceptsDrops={isOnScreen}
           />
         </div>
         <div className="kb-chat-col">
