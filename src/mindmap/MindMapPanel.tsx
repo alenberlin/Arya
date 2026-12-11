@@ -20,8 +20,9 @@ import {
   useInternalNode,
   useNodesState,
   useReactFlow,
+  useStoreApi,
 } from "@xyflow/react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import {
   createMindmap,
   deleteMindmap,
@@ -93,21 +94,81 @@ function newId(): string {
     : `n-${Date.now()}-${Math.floor(performance.now())}`;
 }
 
-/** Child offset from its parent, per direction — mirrors AlenAI's fan-out so
- * siblings don't stack (stagger by how many children already exist). */
-function offsetFor(dir: (typeof ADD_DIRS)[number]["dir"], w: number, h: number, count: number) {
-  const stagger = count > 0;
-  switch (dir) {
-    case "right":
-      return { dx: w + 80, dy: count * 60 - (stagger ? 30 : 0) };
-    case "left":
-      return { dx: -(w + 80), dy: count * 60 - (stagger ? 30 : 0) };
-    case "up":
-      return { dx: count * (w + 20) - (stagger ? w / 2 : 0), dy: -(h + 60) };
-    default:
-      return { dx: count * (w + 20) - (stagger ? w / 2 : 0), dy: h + 60 };
+type Rect = { x: number; y: number; w: number; h: number };
+type AddDir = (typeof ADD_DIRS)[number]["dir"];
+
+/** A fresh node's size before it has been measured (a one-line rounded card). */
+const NEW_NODE_SIZE = { w: 140, h: 44 };
+const CHILD_GAP = 80;
+const SIBLING_GAP = 16;
+
+/**
+ * Where a new child of `parent` goes on side `dir`: beside the parent, then
+ * stepped along that side past anything already there, so siblings (or a node
+ * the user dragged into the way) are never covered.
+ */
+export function placeChild(
+  parent: Rect,
+  dir: AddDir,
+  occupied: Rect[],
+  size: { w: number; h: number } = NEW_NODE_SIZE,
+): { x: number; y: number } {
+  const across = dir === "right" || dir === "left";
+  const base = {
+    right: { x: parent.x + parent.w + CHILD_GAP, y: parent.y + (parent.h - size.h) / 2 },
+    left: { x: parent.x - size.w - CHILD_GAP, y: parent.y + (parent.h - size.h) / 2 },
+    down: { x: parent.x + (parent.w - size.w) / 2, y: parent.y + parent.h + CHILD_GAP },
+    up: { x: parent.x + (parent.w - size.w) / 2, y: parent.y - size.h - CHILD_GAP },
+  }[dir];
+  const step = across ? { x: 0, y: size.h + SIBLING_GAP } : { x: size.w + SIBLING_GAP, y: 0 };
+  const free = (x: number, y: number) =>
+    occupied.every(
+      (r) => x >= r.x + r.w || x + size.w <= r.x || y >= r.y + r.h || y + size.h <= r.y,
+    );
+  for (let i = 0; ; i++) {
+    const spot = { x: base.x + step.x * i, y: base.y + step.y * i };
+    if (free(spot.x, spot.y)) return spot;
   }
 }
+
+/**
+ * Whether a node's box is wholly on screen, given the viewport transform
+ * `[panX, panY, zoom]` and the pane's size in screen pixels.
+ */
+export function isInView(
+  rect: Rect,
+  [panX, panY, zoom]: [number, number, number],
+  pane: { width: number; height: number },
+): boolean {
+  const left = rect.x * zoom + panX;
+  const top = rect.y * zoom + panY;
+  return (
+    left >= 0 &&
+    top >= 0 &&
+    left + rect.w * zoom <= pane.width &&
+    top + rect.h * zoom <= pane.height
+  );
+}
+
+/** A node's box as laid out on the canvas, estimated until it is measured. */
+function rectOf(node: Node): Rect {
+  return {
+    x: node.position.x,
+    y: node.position.y,
+    w: node.measured?.width ?? node.width ?? NEW_NODE_SIZE.w,
+    h: node.measured?.height ?? node.height ?? NEW_NODE_SIZE.h,
+  };
+}
+
+/**
+ * The node that should open for typing when it first renders: every node the
+ * user adds starts with its label selected, so typing names it.
+ */
+const NewNodeContext = createContext<{
+  request: (id: string) => void;
+  isNew: (id: string) => boolean;
+  opened: (id: string) => void;
+}>({ request: () => {}, isNew: () => false, opened: () => {} });
 
 /** Assign each mind-node a depth (distance from a root, BFS) so colours reflect
  * the hierarchy even for maps saved before depth was tracked. Sticky notes
@@ -145,12 +206,41 @@ export function withDepths(nodes: MMNode[], edges: Edge[]): MMNode[] {
  * rename; right-click (handled by the canvas) for shape/colour/delete. */
 function MindNodeView({ id, data, selected }: NodeProps<MindNode>) {
   const rf = useReactFlow<MindNode, Edge>();
-  const [editing, setEditing] = useState(false);
+  const store = useStoreApi();
+  const newNode = useContext(NewNodeContext);
+  const [editing, setEditing] = useState(() => newNode.isNew(id));
   const [text, setText] = useState(data.label ?? "");
+  const cardRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  // Set when the label is closed from the keyboard, so focus goes back to the
+  // card and Tab can carry on building from it.
+  const refocus = useRef(false);
+  // xyflow keeps a node hidden until it has measured it, and a hidden field
+  // can't take focus, so the label field is focused once the node has a size,
+  // and only once per edit (the size changes again as you type).
+  const measured = Boolean(useInternalNode(id)?.measured?.width);
+  const fieldFocused = useRef(false);
+  useEffect(() => {
+    if (!editing) {
+      fieldFocused.current = false;
+      return;
+    }
+    if (!measured || fieldFocused.current) return;
+    fieldFocused.current = true;
+    inputRef.current?.focus();
+  }, [editing, measured]);
 
   useEffect(() => {
     if (!editing) setText(data.label ?? "");
   }, [data.label, editing]);
+
+  useEffect(() => {
+    if (editing) newNode.opened(id);
+    else if (refocus.current) {
+      refocus.current = false;
+      cardRef.current?.focus();
+    }
+  }, [editing, id, newNode]);
 
   const shape = data.shape ?? "rounded";
   const square = shape !== "rounded";
@@ -165,17 +255,23 @@ function MindNodeView({ id, data, selected }: NodeProps<MindNode>) {
   const addChild = (spec: (typeof ADD_DIRS)[number]) => {
     const parent = rf.getNode(id);
     if (!parent) return;
-    const w = parent.measured?.width ?? 140;
-    const h = parent.measured?.height ?? 44;
-    const count = rf.getEdges().filter((e) => e.source === id).length;
-    const { dx, dy } = offsetFor(spec.dir, w, h, count);
+    const position = placeChild(rectOf(parent), spec.dir, rf.getNodes().map(rectOf));
+    // Keep the node you are about to type into on screen.
+    const { transform, width, height } = store.getState();
+    if (!isInView({ ...position, ...NEW_NODE_SIZE }, transform, { width, height })) {
+      void rf.setCenter(position.x + NEW_NODE_SIZE.w / 2, position.y + NEW_NODE_SIZE.h / 2, {
+        zoom: transform[2],
+        duration: 200,
+      });
+    }
     const childId = newId();
+    newNode.request(childId);
     rf.setNodes((nds) => [
       ...nds,
       {
         id: childId,
         type: "mind",
-        position: { x: parent.position.x + dx, y: parent.position.y + dy },
+        position,
         data: { label: "New node", depth: (parent.data.depth ?? 0) + 1, shape: "rounded" },
       },
     ]);
@@ -202,6 +298,10 @@ function MindNodeView({ id, data, selected }: NodeProps<MindNode>) {
           if (e.key === "Enter" || e.key === "F2") {
             e.preventDefault();
             setEditing(true);
+          } else if (e.key === "Tab" && !e.shiftKey) {
+            // Tab adds a child, as in other mind-map tools.
+            e.preventDefault();
+            addChild(ADD_DIRS[1]);
           }
         },
       };
@@ -223,6 +323,7 @@ function MindNodeView({ id, data, selected }: NodeProps<MindNode>) {
       <div
         className={`mind-node shape-${shape}${selected ? " selected" : ""}`}
         style={{ background: nodeColor(data), ...(square ? { width: 104, height: 104 } : {}) }}
+        ref={cardRef}
         {...interactive}
       >
         {SIDES.map((s) => (
@@ -247,17 +348,20 @@ function MindNodeView({ id, data, selected }: NodeProps<MindNode>) {
         ))}
         {editing ? (
           <input
-            // biome-ignore lint/a11y/noAutofocus: rename UX expects the field focused on open
-            autoFocus
+            ref={inputRef}
             className="mind-node-input"
+            aria-label="Node label"
             value={text}
             onChange={(e) => setText(e.target.value)}
+            onFocus={(e) => e.target.select()}
             onBlur={commit}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
+                refocus.current = true;
                 commit();
               } else if (e.key === "Escape") {
+                refocus.current = true;
                 setEditing(false);
                 setText(data.label ?? "");
               }
@@ -440,6 +544,17 @@ function MindMapCanvas({
   const [loadEpoch, setLoadEpoch] = useState(0);
   const [ready, setReady] = useState(false);
   const canvasRef = useRef<HTMLDivElement>(null);
+  // The node just added, until its label field has opened.
+  const pendingEdit = useRef<string | null>(null);
+  const [newNode] = useState(() => ({
+    request: (id: string) => {
+      pendingEdit.current = id;
+    },
+    isNew: (id: string) => pendingEdit.current === id,
+    opened: (id: string) => {
+      if (pendingEdit.current === id) pendingEdit.current = null;
+    },
+  }));
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: loadEpoch is the explicit retry trigger
   useEffect(() => {
@@ -506,24 +621,46 @@ function MindMapCanvas({
     };
   }, [menu]);
 
-  const addRoot = (at: { x: number; y: number }) =>
+  const addRoot = (at: { x: number; y: number }) => {
+    const id = newId();
+    newNode.request(id);
     setNodes((nds) => [
       ...nds,
       {
-        id: newId(),
+        id,
         type: "mind",
         position: at,
         data: { label: "New node", depth: 0, shape: "rounded" },
       },
     ]);
+  };
+
+  const viewportCenter = () => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    return rect
+      ? rf.screenToFlowPosition({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 })
+      : { x: 0, y: 0 };
+  };
+
+  /** A free-standing node in the middle of the view, stepped down past
+   * anything already there. */
+  const addNodeInView = () => {
+    const center = viewportCenter();
+    // A zero-width stand-in "parent" just left of the spot, so placeChild puts
+    // the node centred on the view and steps it clear of existing nodes.
+    const stand = {
+      x: center.x - NEW_NODE_SIZE.w / 2 - CHILD_GAP,
+      y: center.y - NEW_NODE_SIZE.h / 2,
+      w: 0,
+      h: NEW_NODE_SIZE.h,
+    };
+    addRoot(placeChild(stand, "right", nodes.map(rectOf)));
+  };
 
   /** Spawn a sticky at the viewport centre, cascading like AlenAI's so
    * repeated clicks don't stack notes exactly on top of each other. */
   const addSticky = () => {
-    const rect = canvasRef.current?.getBoundingClientRect();
-    const center = rect
-      ? rf.screenToFlowPosition({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 })
-      : { x: 0, y: 0 };
+    const center = viewportCenter();
     const cascade = nodes.filter((n) => n.type === "sticky").length * 20;
     setNodes((nds) => [
       ...nds,
@@ -626,40 +763,64 @@ function MindMapCanvas({
           </div>
         ) : null}
       </div>
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        nodeTypes={nodeTypes}
-        edgeTypes={edgeTypes}
-        defaultEdgeOptions={{ type: "mindEdge" }}
-        onNodesChange={onNodesChange}
-        onEdgesChange={onEdgesChange}
-        onNodesDelete={(deleted) => deleteBranches(deleted.map((n) => n.id))}
-        nodesConnectable={false}
-        selectionOnDrag
-        selectionMode={SelectionMode.Partial}
-        panOnDrag={[1, 2]}
-        panOnScroll
-        zoomOnScroll={false}
-        fitView
-        onNodeContextMenu={(e, node) => {
-          e.preventDefault();
-          setMenu({ x: e.clientX, y: e.clientY, nodeId: node.id, flowX: 0, flowY: 0 });
-        }}
-        onPaneContextMenu={(e) => {
-          e.preventDefault();
-          const p = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY });
-          setMenu({ x: e.clientX, y: e.clientY, nodeId: null, flowX: p.x, flowY: p.y });
-        }}
-      >
-        <Background variant={BackgroundVariant.Lines} gap={40} size={1} color="var(--border)" />
-        <Controls showInteractive={false} />
-      </ReactFlow>
+      <NewNodeContext.Provider value={newNode}>
+        <ReactFlow
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
+          defaultEdgeOptions={{ type: "mindEdge" }}
+          onNodesChange={onNodesChange}
+          onEdgesChange={onEdgesChange}
+          onNodesDelete={(deleted) => deleteBranches(deleted.map((n) => n.id))}
+          nodesConnectable={false}
+          selectionOnDrag
+          selectionMode={SelectionMode.Partial}
+          panOnDrag={[1, 2]}
+          panOnScroll
+          zoomOnScroll={false}
+          fitView
+          // A map with a node or two otherwise opens at the 2x zoom ceiling.
+          fitViewOptions={{ maxZoom: 1 }}
+          onNodeContextMenu={(e, node) => {
+            e.preventDefault();
+            setMenu({ x: e.clientX, y: e.clientY, nodeId: node.id, flowX: 0, flowY: 0 });
+          }}
+          onPaneContextMenu={(e) => {
+            e.preventDefault();
+            const p = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY });
+            setMenu({ x: e.clientX, y: e.clientY, nodeId: null, flowX: p.x, flowY: p.y });
+          }}
+        >
+          <Background variant={BackgroundVariant.Lines} gap={40} size={1} color="var(--border)" />
+          <Controls showInteractive={false} />
+        </ReactFlow>
+      </NewNodeContext.Provider>
 
-      <button type="button" className="mind-sticky-btn" title="Add sticky note" onClick={addSticky}>
-        <StickyNoteIcon />
-        Add note
-      </button>
+      {nodes.length === 0 ? (
+        <div className="mind-empty">
+          <p className="muted">Start with one idea in the middle, then grow it with Tab.</p>
+          <button type="button" className="btn-primary" onClick={addNodeInView}>
+            Add your first idea
+          </button>
+        </div>
+      ) : null}
+
+      <div className="mind-toolbar">
+        <button
+          type="button"
+          className="mind-tool-btn"
+          title="Add a node in the middle of the view"
+          onClick={addNodeInView}
+        >
+          <PlusIcon />
+          Add node
+        </button>
+        <button type="button" className="mind-tool-btn" title="Add sticky note" onClick={addSticky}>
+          <StickyNoteIcon />
+          Add note
+        </button>
+      </div>
 
       {menu ? (
         <div className="mind-ctx" style={{ left: menu.x, top: menu.y }}>

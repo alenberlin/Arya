@@ -59,11 +59,18 @@
 }
 
 /* Side connection dots (source anchors). Target anchors are invisible. */
+/* Edges attach here, but links aren't drawn by dragging (the + buttons and
+   Tab add children), so the anchors stay invisible instead of looking like
+   grab points. */
 .mind-node .react-flow__handle.mind-handle {
-  width: 9px;
-  height: 9px;
-  background: var(--surface-raise);
-  border: 1.5px solid rgba(0, 0, 0, 0.28);
+  width: 1px;
+  height: 1px;
+  min-width: 0;
+  min-height: 0;
+  border: none;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
 }
 .mind-node .react-flow__handle.mind-handle-target {
   width: 1px;
@@ -127,12 +134,16 @@
   outline: none;
 }
 
-/* Floating "Add sticky note" button, top-right of the canvas. */
-.mind-sticky-btn {
+/* Floating "Add node" / "Add note" buttons, top-right of the canvas. */
+.mind-toolbar {
   position: absolute;
   top: 12px;
   right: 12px;
   z-index: 10;
+  display: flex;
+  gap: 8px;
+}
+.mind-tool-btn {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -146,8 +157,24 @@
   box-shadow: var(--shadow-sm);
   cursor: pointer;
 }
-.mind-sticky-btn:hover {
+.mind-tool-btn:hover {
   background: var(--surface-2);
+}
+
+/* An empty map's first step, centred over the grid. */
+.mind-empty {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  pointer-events: none;
+}
+.mind-empty > * {
+  pointer-events: auto;
 }
 
 /* Connectors — recomputed live from node positions (see FloatingMindEdge). */
