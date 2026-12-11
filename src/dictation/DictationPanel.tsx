@@ -32,6 +32,7 @@ import {
 } from "../lib/dictation";
 import { TRANSLATE_LANGUAGES } from "../lib/languages";
 import { TypeToConfirmDialog, useConfirm } from "../ui/dialogs";
+import { useKeepInViewport } from "../ui/menuPosition";
 import { POLISH_LEVELS, SPEECH_LANGUAGES, SPEECH_MODELS, STYLES, TONES } from "./options";
 import { RecentDictations } from "./RecentDictations";
 
@@ -75,6 +76,7 @@ export function DictationPanel({
   const [retranscribingId, setRetranscribingId] = useState<string | null>(null);
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  useKeepInViewport(menuRef, menuFor);
 
   // Open the ⋯ menu, clamped so it never spills off the bottom/right edge.
   const openMenu = (id: string, clientX: number, clientY: number) => {
@@ -304,11 +306,19 @@ export function DictationPanel({
       if (disposed) fn();
       else unlisten = () => fn();
     });
+    // Recovery after a crash, and saves outside a live dictation, add rows
+    // without a dictation:state transition.
+    let unlistenHistory: (() => void) | undefined;
+    void listen("dictation:history-changed", () => void refreshHistory()).then((fn) => {
+      if (disposed) fn();
+      else unlistenHistory = fn;
+    });
     const onFocus = () => void refreshHistory();
     window.addEventListener("focus", onFocus);
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenHistory?.();
       window.removeEventListener("focus", onFocus);
       historyGeneration.current += 1;
       refreshGeneration.current += 1;

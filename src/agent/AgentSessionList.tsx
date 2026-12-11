@@ -5,6 +5,7 @@
 import type { AgentSession } from "../lib/agent";
 import { modelPrivacy } from "../lib/agent";
 import { MoreIcon, PlusIcon } from "../ui/icons";
+import { NO_CHAT_MODEL_MESSAGE } from "./types";
 
 export interface AgentSessionListProps {
   sessions: AgentSession[];
@@ -15,6 +16,8 @@ export interface AgentSessionListProps {
   onSelectSession: (session: AgentSession) => void;
   onSetModel: (model: string) => void;
   onOpenSessionMenu: (sessionId: string, x: number, y: number) => void;
+  /** Whether the model list has been fetched, so an empty list means "none". */
+  modelsLoaded?: boolean;
 }
 
 /** Sidebar: model picker on top, list of recent sessions underneath. */
@@ -27,6 +30,7 @@ export function AgentSessionList({
   onSelectSession,
   onSetModel,
   onOpenSessionMenu,
+  modelsLoaded = false,
 }: AgentSessionListProps) {
   const tier = model ? modelPrivacy(model) : null;
   return (
@@ -41,6 +45,11 @@ export function AgentSessionList({
         >
           <PlusIcon /> New chat
         </button>
+        {modelsLoaded && models.length === 0 ? (
+          <p className="muted" style={{ fontSize: 12, margin: "8px 0 0" }}>
+            {NO_CHAT_MODEL_MESSAGE}
+          </p>
+        ) : null}
       </div>
       <div style={{ padding: 12, borderBottom: "1px solid var(--border-subtle)" }}>
         <div className="section-label" style={{ marginBottom: 8, padding: "0 4px" }}>

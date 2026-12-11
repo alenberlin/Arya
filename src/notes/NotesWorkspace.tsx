@@ -67,6 +67,7 @@ import { BrainDumpDialog } from "./BrainDumpDialog";
 import { type MentionTarget, parseInitialContent } from "./blockDocument";
 import { NoteBanners } from "./NoteBanners";
 import "./notes-chrome.css";
+import { useKeepInViewport } from "../ui/menuPosition";
 import { DocumentSaveQueue, type DocumentSaveStatus } from "./documentSaveQueue";
 import { splitFolders } from "./folders";
 import {
@@ -191,6 +192,7 @@ export function NotesWorkspace({
   activeNoteRef.current = activeNoteId;
   const savedDetailRef = useRef<NoteDetail | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  useKeepInViewport(menuRef, noteMenu);
   const mentionsRef = useRef<MentionTarget[]>([]);
   const deletedNoteIds = useRef(new Set<string>());
   // Mirrors `detail` so the debounced auto-title callback below can read the

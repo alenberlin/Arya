@@ -4,6 +4,7 @@
 import type { JSX } from "react";
 import type { NoteSummary } from "../lib/notes";
 import { TrashIcon } from "../ui/icons";
+import { menuAnchor } from "../ui/menuPosition";
 import { formatWhen, statusChip } from "./format";
 
 export interface NoteRowProps {
@@ -62,7 +63,8 @@ export function NoteRow({
         }}
         onContextMenu={(e) => {
           e.preventDefault();
-          onContextMenu(note, e.clientX, e.clientY);
+          const at = menuAnchor(e);
+          onContextMenu(note, at.x, at.y);
         }}
       >
         <div className="spread hstack" style={{ marginBottom: 4 }}>

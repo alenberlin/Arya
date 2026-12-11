@@ -9,11 +9,18 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
 }));
 
+const fake = {
+  models: ["ollama:llama3.2"] as string[],
+  runs: null as null | Promise<unknown[]>,
+};
+
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string) => {
     switch (cmd) {
       case "agent_list_models":
-        return ["ollama:llama3.2"];
+        return fake.models;
+      case "routine_runs":
+        return fake.runs ?? [];
       case "routine_list":
         return [
           {
@@ -54,6 +61,8 @@ const calls = (cmd: string) => vi.mocked(invoke).mock.calls.filter(([c]) => c ==
 describe("destructive agent actions", () => {
   beforeEach(() => {
     vi.mocked(invoke).mockClear();
+    fake.models = ["ollama:llama3.2"];
+    fake.runs = null;
   });
 
   // B10: deleting a routine used to happen on the first click.
@@ -106,5 +115,29 @@ describe("destructive agent actions", () => {
     render(<RoutinesPanel />);
     await user.click(await screen.findByRole("switch", { name: "Pause Morning brief" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("The scheduler is not running.");
+  });
+
+  // B15: run history said "No runs yet." while it was still loading.
+  it("shows run history as loading until it arrives", async () => {
+    const user = userEvent.setup();
+    let resolveRuns: (runs: unknown[]) => void = () => undefined;
+    fake.runs = new Promise((resolve) => {
+      resolveRuns = resolve;
+    });
+    render(<RoutinesPanel />);
+    const card = (await screen.findByText("Morning brief")).closest("li") as HTMLElement;
+    await user.click(within(card).getByRole("button", { name: "History" }));
+    expect(within(card).getByText("Loading runs…")).toBeInTheDocument();
+    expect(within(card).queryByText("No runs yet.")).not.toBeInTheDocument();
+    resolveRuns([]);
+    expect(await within(card).findByText("No runs yet.")).toBeInTheDocument();
+  });
+
+  // B15: with no chat model, "Add routine" did nothing and said nothing.
+  it("explains why a routine cannot be added without a model", async () => {
+    fake.models = [];
+    render(<RoutinesPanel />);
+    expect(await screen.findByText(/No chat model is available/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add routine" })).toBeDisabled();
   });
 });

@@ -260,7 +260,7 @@ export function App() {
       ),
     },
     { id: "search", name: "Search", node: <SearchPanel /> },
-    { id: "galaxy", name: "Galaxy", node: <GalaxyPanel /> },
+    { id: "galaxy", name: "Galaxy", node: <GalaxyPanel active={tab === "galaxy"} /> },
     {
       id: "knowledge",
       name: "Knowledge",

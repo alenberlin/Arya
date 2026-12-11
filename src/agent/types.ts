@@ -17,3 +17,7 @@ export interface LiveTurn {
   reasoning: string;
   tools: ToolInfo[];
 }
+
+/** Why chats and routines cannot start: shown wherever a model must be picked. */
+export const NO_CHAT_MODEL_MESSAGE =
+  "No chat model is available. Pull an Ollama model or add a cloud API key in Account → Models.";

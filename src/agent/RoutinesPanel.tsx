@@ -12,6 +12,7 @@ import {
 import { formatDateTime } from "../lib/time";
 import { useConfirm } from "../ui/dialogs";
 import { RoutinesIcon } from "../ui/icons";
+import { NO_CHAT_MODEL_MESSAGE } from "./types";
 
 /** Scheduled agent routines with run history. */
 export function RoutinesPanel() {
@@ -21,7 +22,9 @@ export function RoutinesPanel() {
   const [prompt, setPrompt] = useState("");
   const [model, setModel] = useState("");
   const [interval, setIntervalMin] = useState(60);
-  const [runsByRoutine, setRunsByRoutine] = useState<Record<string, RoutineRun[]>>({});
+  // `null` while a routine's history is loading, so it never reads as empty.
+  const [runsByRoutine, setRunsByRoutine] = useState<Record<string, RoutineRun[] | null>>({});
+  const [modelsLoaded, setModelsLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirm, confirmDialog] = useConfirm();
 
@@ -55,15 +58,21 @@ export function RoutinesPanel() {
         setModels(list);
         setModel((m) => m || list[0] || "");
       })
-      .catch(() => {});
+      .catch((e) => setError(String(e)))
+      .finally(() => setModelsLoaded(true));
   }, [refresh]);
 
   const loadRuns = async (id: string) => {
     try {
-      setRunsByRoutine((prev) => ({ ...prev, [id]: [] }));
+      setRunsByRoutine((prev) => ({ ...prev, [id]: null }));
       const runs = await routineRuns(id);
       setRunsByRoutine((prev) => ({ ...prev, [id]: runs }));
     } catch (e) {
+      setRunsByRoutine((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       setError(String(e));
     }
   };
@@ -137,10 +146,20 @@ export function RoutinesPanel() {
               />
               min
             </label>
-            <button type="submit" className="btn-primary" style={{ marginLeft: "auto" }}>
+            <button
+              type="submit"
+              className="btn-primary"
+              style={{ marginLeft: "auto" }}
+              disabled={modelsLoaded && models.length === 0}
+            >
               Add routine
             </button>
           </div>
+          {modelsLoaded && models.length === 0 ? (
+            <p className="muted" style={{ fontSize: 12.5, margin: 0 }}>
+              {NO_CHAT_MODEL_MESSAGE}
+            </p>
+          ) : null}
         </form>
 
         <ul aria-label="routines" className="plain stack">
@@ -197,6 +216,11 @@ export function RoutinesPanel() {
                     </button>
                   </span>
                 </div>
+                {runs === null ? (
+                  <p role="status" className="muted" style={{ fontSize: 12, marginTop: 10 }}>
+                    Loading runs…
+                  </p>
+                ) : null}
                 {runs ? (
                   <ul
                     aria-label={`runs for ${routine.title}`}

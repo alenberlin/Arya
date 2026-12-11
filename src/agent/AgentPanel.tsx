@@ -24,7 +24,7 @@ import { useAgentActivity } from "./AgentActivity";
 import { AgentSessionList } from "./AgentSessionList";
 import { MessageView, toolSummary } from "./MessageView";
 import { SafetyCard } from "./SafetyCard";
-import type { LiveTurn } from "./types";
+import { type LiveTurn, NO_CHAT_MODEL_MESSAGE } from "./types";
 
 /** Pixels from the bottom within which the log counts as "at the end" and keeps
  * following new output; covers sub-pixel rounding and a sliver of overscroll. */
@@ -312,7 +312,7 @@ export function AgentPanel({
     if (!newChatRequested || !modelsLoaded) return;
     onNewChatConsumed?.();
     if (model) void onNewSession();
-    else setError("No chat model is available. Set one up in Account → Models.");
+    else setError(NO_CHAT_MODEL_MESSAGE);
   }, [newChatRequested, modelsLoaded, model, onNewChatConsumed, onNewSession]);
 
   const onSend = async () => {
@@ -367,6 +367,7 @@ export function AgentPanel({
         onNewSession={() => void onNewSession()}
         onSelectSession={(s) => void openSession(s)}
         onSetModel={setModel}
+        modelsLoaded={modelsLoaded}
         onOpenSessionMenu={openSessionMenu}
       />
 

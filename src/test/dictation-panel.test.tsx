@@ -7,8 +7,16 @@ import type { DictationSettings, DictationStatus } from "../lib/dictation";
 // `listen` is called by the panel to refresh the history on `dictation:state`,
 // but the test environment has no Tauri runtime — mock it as a no-op so the
 // effect runs without throwing on `window.__TAURI_INTERNALS__`.
+type Listener = (event: { payload: unknown }) => void;
+const eventListeners = new Map<string, Set<Listener>>();
+
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async () => () => undefined),
+  listen: vi.fn(async (name: string, callback: Listener) => {
+    const set = eventListeners.get(name) ?? new Set<Listener>();
+    set.add(callback);
+    eventListeners.set(name, set);
+    return () => set.delete(callback);
+  }),
 }));
 
 const state = {
@@ -379,5 +387,42 @@ describe("dictation panel", () => {
     await user.tab();
     expect(await screen.findByText(/Unknown key: Hyper\+Q/)).toBeInTheDocument();
     expect(field).toHaveValue(saved);
+  });
+
+  // B18: recovered dictations arrive with dictation:history-changed, which
+  // nothing listened to, so they stayed hidden until something else refreshed.
+  it("refreshes the history when the backend reports a change", async () => {
+    render(<DictationPanel />);
+    await screen.findByText("Hello there.");
+    state.history = async () => [
+      { id: "h2", cleanText: "Recovered words.", durationMs: 100, asrMs: 0 },
+    ];
+    act(() => {
+      for (const listener of eventListeners.get("dictation:history-changed") ?? []) {
+        listener({ payload: null });
+      }
+    });
+    expect(await screen.findByText("Recovered words.")).toBeInTheDocument();
+  });
+
+  // B16: opening the actions menu from the keyboard put it in the window corner.
+  it("opens the actions menu under its button when opened from the keyboard", async () => {
+    render(<DictationPanel />);
+    const trigger = await screen.findByRole("button", { name: "dictation actions" });
+    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
+      left: 400,
+      top: 200,
+      right: 424,
+      bottom: 224,
+      width: 24,
+      height: 24,
+      x: 400,
+      y: 200,
+    } as DOMRect);
+    trigger.focus();
+    await userEvent.keyboard("{Enter}");
+    const menu = await screen.findByRole("menu");
+    expect(menu.style.left).toBe("400px");
+    expect(menu.style.top).toBe("228px");
   });
 });

@@ -58,7 +58,12 @@ function isDarkTheme(): boolean {
 /** Galaxy (F10): a 2D force-directed view of the connected brain. Notes and
  * dictations are stars; `@`-mentions, nesting, and semantic similarity are the
  * links. Selecting a star focuses its neighbourhood and opens it. */
-export function GalaxyPanel() {
+export function GalaxyPanel({
+  active = true,
+}: {
+  /** Whether Galaxy is the tab on screen; the graph reloads each time it is shown again. */
+  active?: boolean;
+} = {}) {
   const [graph, setGraph] = useState<Graph | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -79,9 +84,11 @@ export function GalaxyPanel() {
     }
   }, []);
 
+  // The shell keeps this tab mounted while hidden, so a load on mount alone
+  // would show the workspace as it was when Galaxy was first opened.
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (active) void load();
+  }, [active, load]);
 
   // Repaint labels in the right ink when the app theme flips.
   useEffect(() => {

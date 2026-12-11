@@ -206,4 +206,19 @@ describe("AgentSection", () => {
       vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "agent_create_session"),
     ).toHaveLength(1);
   });
+
+  // B15: with no chat model, "New chat" was disabled with no explanation.
+  it("explains why a chat cannot be started without a model", async () => {
+    const shell = vi.mocked(invoke).getMockImplementation();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+      cmd === "agent_list_models" ? [] : cmd === "agent_list_sessions" ? [] : null,
+    );
+    try {
+      renderSection();
+      expect(await screen.findByText(/No chat model is available/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "New chat" })).toBeDisabled();
+    } finally {
+      if (shell) vi.mocked(invoke).mockImplementation(shell);
+    }
+  });
 });

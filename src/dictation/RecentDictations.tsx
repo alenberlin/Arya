@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { DictationTranslation, HistoryItem } from "../lib/dictation";
 import { CheckIcon, CopyIcon } from "../ui/icons";
+import { menuAnchor } from "../ui/menuPosition";
 import { PaneState } from "../ui/PaneState";
 
 /** How the delivery landed, in the user's terms. */
@@ -117,7 +118,8 @@ export function RecentDictations({
               style={{ margin: "4px 0", padding: 12 }}
               onContextMenu={(e) => {
                 e.preventDefault();
-                onOpenMenu(item.id, e.clientX, e.clientY);
+                const at = menuAnchor(e);
+                onOpenMenu(item.id, at.x, at.y);
               }}
             >
               <p className="muted" style={{ fontSize: 11, margin: "0 0 6px" }}>
@@ -182,7 +184,10 @@ export function RecentDictations({
                     type="button"
                     className="tab-close bare"
                     aria-label="dictation actions"
-                    onClick={(e) => onOpenMenu(item.id, e.clientX, e.clientY)}
+                    onClick={(e) => {
+                      const at = menuAnchor(e);
+                      onOpenMenu(item.id, at.x, at.y);
+                    }}
                   >
                     ⋯
                   </button>
