@@ -1,4 +1,5 @@
-import { render, screen } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ModelSettings } from "../account/ModelSettings";
@@ -34,5 +35,24 @@ describe("API keys", () => {
     await user.click(screen.getAllByRole("button", { name: "Save" })[0]);
     expect(await screen.findByRole("alert")).toHaveTextContent("Keychain is locked");
     expect(field).toHaveValue("sk-ant-test-value");
+  });
+
+  // B17: `target="_blank"` links did nothing in the app's webview.
+  it("opens external links in the browser through the opener plugin", async () => {
+    render(<ModelSettings />);
+    const link = (await screen.findAllByRole("link", { name: /Get a key/ }))[0];
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    fireEvent(link, click);
+    // The webview must not try to navigate itself to the page.
+    expect(click.defaultPrevented).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("plugin:opener|open_url", {
+      url: "https://console.anthropic.com/settings/keys",
+    });
+
+    const ollama = await screen.findByRole("link", { name: /ollama/i });
+    fireEvent.click(ollama);
+    expect(invoke).toHaveBeenCalledWith("plugin:opener|open_url", {
+      url: "https://ollama.com/download",
+    });
   });
 });

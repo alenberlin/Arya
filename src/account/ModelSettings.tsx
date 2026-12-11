@@ -16,6 +16,7 @@ import {
   type SpeechModelStatus,
   speechModelsStatus,
 } from "../lib/models";
+import { ExternalLink } from "../ui/ExternalLink";
 
 /**
  * Model setup: the three things a fresh install needs before its AI features
@@ -167,15 +168,9 @@ function ApiKeyRow({
           {error}
         </p>
       ) : null}
-      <a
-        className="muted"
-        style={{ fontSize: 11 }}
-        href={provider.href}
-        target="_blank"
-        rel="noreferrer"
-      >
+      <ExternalLink className="muted" style={{ fontSize: 11 }} href={provider.href}>
         Get a key ↗
-      </a>
+      </ExternalLink>
     </div>
   );
 }
@@ -235,10 +230,7 @@ function OllamaCard() {
         >
           <li>
             Install Ollama from{" "}
-            <a href="https://ollama.com/download" target="_blank" rel="noreferrer">
-              ollama.com/download
-            </a>
-            .
+            <ExternalLink href="https://ollama.com/download">ollama.com/download</ExternalLink>.
           </li>
           <li>
             Open Terminal and pull a model, e.g. <code>ollama pull llama3.2</code>.

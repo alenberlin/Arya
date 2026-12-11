@@ -388,6 +388,9 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .plugin(tauri_plugin_dialog::init())
+        // Opens web links (e.g. "Get a key") in the system browser: the webview
+        // cannot open new windows, so `target="_blank"` links did nothing.
+        .plugin(tauri_plugin_opener::init())
         // Arya keeps running in the tray/dock after the window closes (dictation
         // and the agent scheduler must survive it), so the red-X close is a hide,
         // not a destroy — otherwise neither the dock icon nor "Show Arya" in the

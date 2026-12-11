@@ -9,6 +9,10 @@
     "core:default",
     "process:default",
     "autostart:default",
-    "dialog:default"
+    "dialog:default",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [{ "url": "https://*" }]
+    }
   ]
 }
