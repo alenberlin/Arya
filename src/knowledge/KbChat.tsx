@@ -11,6 +11,7 @@ import {
   kbDeleteSession,
   kbGetMessages,
   kbListSessions,
+  kbStatus,
 } from "../lib/kb";
 import { PlusIcon, SendIcon, TrashIcon } from "../ui/icons";
 import { AnswerMarkdown } from "./markdown";
@@ -71,6 +72,8 @@ export function KbChat({
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   // The citation open in the preview pane.
   const [preview, setPreview] = useState<KbCitation | null>(null);
+  // Warning that the chosen model may not fit in memory with search.
+  const [memoryNotice, setMemoryNotice] = useState<string | null>(null);
   // Mirror the AgentPanel's model list so KB chat picks an Ollama model that
   // actually exists on this Mac, instead of the Rust default fallback
   // (SuperGemma4-26b) which is rarely installed. The user can pick a different
@@ -203,6 +206,25 @@ export function KbChat({
         // picker.
       });
   }, []);
+
+  // Re-check memory whenever the model changes; a failed check shows nothing.
+  useEffect(() => {
+    if (!model) {
+      setMemoryNotice(null);
+      return;
+    }
+    let active = true;
+    kbStatus(model.replace(/^ollama:/, ""))
+      .then((status) => {
+        if (active) setMemoryNotice(status.memoryNotice);
+      })
+      .catch(() => {
+        if (active) setMemoryNotice(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [model]);
 
   useEffect(() => {
     if (!activeId || loaded.current.has(activeId)) return;
@@ -439,6 +461,11 @@ export function KbChat({
         ) : null}
       </div>
 
+      {memoryNotice ? (
+        <p className="kb-memory-notice" role="status">
+          {memoryNotice}
+        </p>
+      ) : null}
       <div className="kb-chat-main">
         <div className="kb-chat-thread" ref={threadRef}>
           {messages.length === 0 && !busy ? (

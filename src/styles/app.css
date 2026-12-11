@@ -2426,6 +2426,14 @@ mark {
 }
 /* Thread and the citation preview side by side; the preview overlays the
  * thread when the column is narrow. */
+.kb-memory-notice {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-sunken);
+  color: var(--warning);
+  font-size: var(--fs-sm);
+}
 .kb-chat-main {
   flex: 1;
   min-height: 0;

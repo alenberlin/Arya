@@ -644,6 +644,8 @@ mod runner {
         /// to Apply, every other case to Lookup), out of those answered.
         mode_correct: usize,
         mode_total: usize,
+        /// Each Apply answer as shown to the user, for the report's appendix.
+        apply_answers: Vec<String>,
         /// Cases whose answer could not be produced (e.g. model unreachable).
         errors: usize,
         rows: Vec<String>,
@@ -728,16 +730,29 @@ mod runner {
                 .map(|(i, h)| format!("[D{}] {}\n", i + 1, h.content.trim()))
                 .collect();
             let mut met = 0;
+            let mut missed = Vec::new();
             for item in &case.rubric {
                 let prompt = format!(
                     "Sources given to the assistant:\n{sources}\nAssistant's answer:\n{}\n\nCriterion: {item}\n\nDoes the answer meet the criterion?",
                     trace.answer
                 );
-                met += usize::from(judge(judge_model, &prompt) == Some(true));
+                if judge(judge_model, &prompt) == Some(true) {
+                    met += 1;
+                } else {
+                    missed.push(item.as_str());
+                }
             }
             tally.rubric_items += case.rubric.len();
             tally.rubric_met += met;
             let _ = write!(row, "; rubric {met}/{}", case.rubric.len());
+            if !missed.is_empty() {
+                let _ = write!(row, " (missed: {})", missed.join(" / "));
+            }
+            // Apply answers are kept whole for the owner to read.
+            tally.apply_answers.push(format!(
+                "### {}: {}\n\n{}\n",
+                case.id, case.question, trace.answer
+            ));
         }
         row
     }
@@ -892,7 +907,21 @@ mod runner {
             reranker.clone(),
         ))
         .expect("warm-up retrieval");
-        for case in &cases {
+        // ARYA_EVAL_CASES="A-,L-001" scores only cases whose id starts with one
+        // of the comma-separated prefixes (a quick rerun of one area).
+        let only: Vec<String> = std::env::var("ARYA_EVAL_CASES")
+            .map(|v| {
+                v.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cases: Vec<&GoldenCase> = cases
+            .iter()
+            .filter(|c| only.is_empty() || only.iter().any(|p| c.id.starts_with(p.as_str())))
+            .collect();
+        for case in cases.iter().copied() {
             let mut row = format!("| {} | {:?} |", case.id, case.kind);
             if case.kind == CaseKind::Unanswerable {
                 let hits = tauri::async_runtime::block_on(retrieve::search(
@@ -1082,6 +1111,12 @@ mod runner {
         );
         for row in &tally.rows {
             let _ = writeln!(report, "{row}");
+        }
+        if !tally.apply_answers.is_empty() {
+            let _ = writeln!(report, "\n## Apply answers\n");
+            for answer in &tally.apply_answers {
+                let _ = writeln!(report, "{answer}");
+            }
         }
         let reports = eval_dir.join("reports");
         std::fs::create_dir_all(&reports).unwrap();

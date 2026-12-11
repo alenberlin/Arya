@@ -26,9 +26,12 @@ export interface KbCollection {
 export interface KbStatus {
   /** Whether the local embedding model (Ollama) is reachable. */
   embedderAvailable: boolean;
+  /** Set when the given chat model likely will not fit in memory alongside search. */
+  memoryNotice: string | null;
 }
 
-export const kbStatus = () => run<KbStatus>(commands.kbStatus());
+/** Knowledge readiness; pass the chat model (unprefixed) to also check it fits in memory. */
+export const kbStatus = (model?: string) => run<KbStatus>(commands.kbStatus(model ?? null));
 
 export const kbListCollections = () => invoke<KbCollection[]>("kb_list_collections");
 

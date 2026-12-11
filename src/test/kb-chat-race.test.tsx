@@ -20,6 +20,7 @@ vi.mock("../lib/kb", () => ({
   kbAsk: mocks.ask,
   kbCreateSession: async () => ({ id: "c", title: "Chat C" }),
   kbDeleteSession: async () => {},
+  kbStatus: async () => ({ embedderAvailable: true, memoryNotice: null }),
 }));
 const message = (id: string, content: string): KbMessage => ({
   id,

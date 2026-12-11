@@ -174,7 +174,11 @@ export const commands = {
 	ragReindex: () => typedError<number, AryaError>(__TAURI_INVOKE("rag_reindex")),
 	/**  Semantic search over the index. Returns the top `limit` chunks. */
 	ragSearch: (query: string, limit: number | null) => typedError<SearchHit[], AryaError>(__TAURI_INVOKE("rag_search", { query, limit })),
-	kbStatus: () => typedError<KbStatus, AryaError>(__TAURI_INVOKE("kb_status")),
+	/**
+	 *  Whether Knowledge can run: Ollama reachable, and (given the chat `model`,
+	 *  unprefixed) whether that model likely fits in memory with search.
+	 */
+	kbStatus: (model: string | null) => typedError<KbStatus, AryaError>(__TAURI_INVOKE("kb_status", { model })),
 	kbListCollections: () => typedError<Collection[], AryaError>(__TAURI_INVOKE("kb_list_collections")),
 	kbCreateCollection: (name: string, description: string | null) => typedError<Collection, AryaError>(__TAURI_INVOKE("kb_create_collection", { name, description })),
 	kbRenameCollection: (id: string, name: string, description: string | null) => typedError<Collection, AryaError>(__TAURI_INVOKE("kb_rename_collection", { id, name, description })),
@@ -721,6 +725,11 @@ export type KbStatus = {
 	 *  search need it; the UI greys out actions and explains when it's false.
 	 */
 	embedderAvailable: boolean,
+	/**
+	 *  Set when the chosen chat model with Knowledge's search models likely
+	 *  will not fit in the memory macOS lets the GPU use (blueprint D10).
+	 */
+	memoryNotice: string | null,
 };
 
 /**

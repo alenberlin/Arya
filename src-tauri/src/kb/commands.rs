@@ -185,17 +185,89 @@ pub struct KbStatus {
     /// Whether the local Ollama embedding model is reachable. Ingestion and
     /// search need it; the UI greys out actions and explains when it's false.
     pub embedder_available: bool,
+    /// Set when the chosen chat model with Knowledge's search models likely
+    /// will not fit in the memory macOS lets the GPU use (blueprint D10).
+    pub memory_notice: Option<String>,
 }
 
+/// Share of physical memory macOS lets the GPU wire on Apple silicon by
+/// default; models beyond it spill to the CPU or fail to load.
+const GPU_MEMORY_SHARE: f64 = 0.75;
+/// The reranker's f16 weights and working memory, in bytes.
+const RERANKER_BYTES: u64 = 1_300_000_000;
+/// Context (KV cache) and runtime overhead on top of a chat model's file
+/// size at Knowledge's 16k-token window: gemma4:26b-a4b's 16 GB file runs at
+/// 18 GB in Ollama.
+const CHAT_OVERHEAD: f64 = 0.15;
+
+/// The notice to show when `chat_bytes` of chat model plus `search_bytes` of
+/// embedding model and reranker exceed what the GPU may use of `physical`
+/// bytes of memory; `None` when it fits.
+fn memory_notice(model: &str, chat_bytes: u64, search_bytes: u64, physical: u64) -> Option<String> {
+    let gb = |b: f64| b / 1e9;
+    let needed = chat_bytes as f64 * (1.0 + CHAT_OVERHEAD) + search_bytes as f64;
+    let usable = physical as f64 * GPU_MEMORY_SHARE;
+    (needed > usable).then(|| {
+        format!(
+            "{model} with Knowledge's search models needs about {:.0} GB, more than the {:.0} GB \
+             this Mac's GPU can use; answers may be very slow or fail. Choose a smaller model \
+             if they do.",
+            gb(needed),
+            gb(usable)
+        )
+    })
+}
+
+/// Physical memory in bytes (`hw.memsize`); `None` if it cannot be read.
+fn physical_memory() -> Option<u64> {
+    let mut bytes: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: hw.memsize is a u64; the buffer and its length match it, and the
+    // name is a NUL-terminated C string.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && len == std::mem::size_of::<u64>()).then_some(bytes)
+}
+
+/// Whether Knowledge can run: Ollama reachable, and (given the chat `model`,
+/// unprefixed) whether that model likely fits in memory with search.
 #[specta::specta]
 #[tauri::command]
-pub async fn kb_status() -> crate::error::AryaResult<KbStatus> {
+pub async fn kb_status(model: Option<String>) -> crate::error::AryaResult<KbStatus> {
     let url = crate::provider::ollama_url();
-    let embedder_available =
-        tauri::async_runtime::spawn_blocking(move || OllamaEmbedder::new(url).is_available())
-            .await
-            .unwrap_or(false);
-    Ok(KbStatus { embedder_available })
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        let embedder_available = OllamaEmbedder::new(url.clone()).is_available();
+        let memory_notice = model.filter(|_| embedder_available).and_then(|model| {
+            let sizes = crate::http::ollama_model_sizes(&crate::http::blocking_client(), &url);
+            // Ollama lists "name:latest" for a model asked for as "name".
+            let size = |name: &str| {
+                sizes
+                    .get(name)
+                    .or_else(|| sizes.get(&format!("{name}:latest")))
+                    .copied()
+            };
+            let chat = size(&model)?;
+            let embedding = size(super::embedding::KB_DEFAULT_SCHEME.model).unwrap_or(0);
+            memory_notice(&model, chat, embedding + RERANKER_BYTES, physical_memory()?)
+        });
+        KbStatus {
+            embedder_available,
+            memory_notice,
+        }
+    })
+    .await
+    .unwrap_or(KbStatus {
+        embedder_available: false,
+        memory_notice: None,
+    });
+    Ok(status)
 }
 
 /// A document in a collection as shown in the detail pane.
@@ -486,6 +558,20 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    #[test]
+    fn the_memory_notice_appears_only_when_the_models_will_not_fit() {
+        let gb = 1_000_000_000_u64;
+        // gemma4:26b-a4b on this 36 GB Mac: ~18.4 + 1.9 GB of 27 GB usable.
+        assert_eq!(
+            memory_notice("gemma4:26b-a4b", 16 * gb, 2 * gb, 36 * gb),
+            None
+        );
+        let notice = memory_notice("big:70b", 40 * gb, 2 * gb, 36 * gb).unwrap();
+        assert!(notice.starts_with("big:70b with Knowledge's search models needs about 48 GB"));
+        assert!(notice.contains("27 GB"), "{notice}");
+        assert!(physical_memory().is_some_and(|b| b > gb));
     }
 
     #[tokio::test]

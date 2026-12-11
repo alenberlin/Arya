@@ -85,7 +85,8 @@ asr-bench:
 # Knowledge (RAG) evaluation. The golden set, the database it reads (a private
 # copy is used) and the reports all live under the app data dir's rag-eval/,
 # never in the repo. ARYA_EVAL_MODEL / ARYA_EVAL_JUDGE_MODEL /
-# ARYA_EVAL_COLLECTION / ARYA_EVAL_RETRIEVAL_ONLY=1 tune a run.
+# ARYA_EVAL_COLLECTION / ARYA_EVAL_RETRIEVAL_ONLY=1 / ARYA_EVAL_CASES=A-,L-001
+# (id prefixes) tune a run.
 rag-eval:
 	ARYA_EVAL_REVISION=$$(git rev-parse --short HEAD)$$(git diff --quiet || echo -dirty) \
 	cargo test --manifest-path src-tauri/Cargo.toml --lib \

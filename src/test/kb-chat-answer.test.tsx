@@ -16,14 +16,20 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-const mocks = vi.hoisted(() => ({ ask: vi.fn(), get: vi.fn() }));
-vi.mock("../lib/agent", () => ({ agentListModels: async () => [] }));
+const mocks = vi.hoisted(() => ({
+  ask: vi.fn(),
+  get: vi.fn(),
+  status: vi.fn(),
+  models: vi.fn(async (): Promise<string[]> => []),
+}));
+vi.mock("../lib/agent", () => ({ agentListModels: mocks.models }));
 vi.mock("../lib/kb", () => ({
   kbListSessions: async () => [{ id: "s", title: "Chat" }],
   kbGetMessages: mocks.get,
   kbAsk: mocks.ask,
   kbCreateSession: async () => ({ id: "s", title: "Chat" }),
   kbDeleteSession: async () => {},
+  kbStatus: mocks.status,
 }));
 
 const citation: KbCitation = {
@@ -66,6 +72,21 @@ describe("knowledge answers", () => {
     vi.clearAllMocks();
     events.handlers.clear();
     mocks.get.mockResolvedValue([]);
+    mocks.status.mockResolvedValue({ embedderAvailable: true, memoryNotice: null });
+    mocks.models.mockResolvedValue([]);
+  });
+
+  it("warns when the chosen model may not fit in memory, for the model chosen", async () => {
+    mocks.models.mockResolvedValue(["ollama:small:4b", "ollama:huge:70b"]);
+    mocks.status.mockImplementation(async (model?: string) => ({
+      embedderAvailable: true,
+      memoryNotice: model === "huge:70b" ? "huge:70b needs about 48 GB" : null,
+    }));
+    render(<KbChat collectionId="c" embedderAvailable hasReadyDocs />);
+    await waitFor(() => expect(mocks.status).toHaveBeenCalledWith("small:4b"));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "ollama:huge:70b" } });
+    expect(await screen.findByRole("status")).toHaveTextContent("huge:70b needs about 48 GB");
   });
 
   it("streams the draft as it is written and replaces it with the checked answer", async () => {

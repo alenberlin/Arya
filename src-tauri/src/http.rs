@@ -217,6 +217,36 @@ pub fn ollama_context_length(
     context_length_from_show(&show)
 }
 
+/// The on-disk size in bytes of each model Ollama has (`/api/tags`), by name;
+/// empty when Ollama is unreachable.
+pub fn ollama_model_sizes(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+) -> std::collections::HashMap<String, u64> {
+    let tags: Option<serde_json::Value> = client
+        .get(format!("{base_url}/api/tags"))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .ok()
+        .and_then(|r| r.error_for_status().ok())
+        .and_then(|r| r.json().ok());
+    model_sizes_from_tags(&tags.unwrap_or_default())
+}
+
+fn model_sizes_from_tags(tags: &serde_json::Value) -> std::collections::HashMap<String, u64> {
+    tags.get("models")
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some((
+                m.get("name")?.as_str()?.to_string(),
+                m.get("size")?.as_u64()?,
+            ))
+        })
+        .collect()
+}
+
 /// Reads `model_info["<architecture>.context_length"]` from a `/api/show` reply.
 fn context_length_from_show(show: &serde_json::Value) -> Option<u32> {
     let info = show.get("model_info")?;
@@ -228,6 +258,18 @@ fn context_length_from_show(show: &serde_json::Value) -> Option<u32> {
 #[cfg(test)]
 mod context_length_tests {
     use super::*;
+
+    #[test]
+    fn model_sizes_are_read_from_tags() {
+        let tags = serde_json::json!({ "models": [
+            { "name": "gemma4:26b-a4b", "size": 16_000_000_000_u64 },
+            { "name": "broken" }
+        ]});
+        let sizes = model_sizes_from_tags(&tags);
+        assert_eq!(sizes.get("gemma4:26b-a4b"), Some(&16_000_000_000));
+        assert_eq!(sizes.len(), 1);
+        assert!(model_sizes_from_tags(&serde_json::json!({})).is_empty());
+    }
 
     #[test]
     fn the_architecture_s_context_length_is_read_from_show() {
