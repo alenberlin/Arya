@@ -47,7 +47,9 @@ export function installFileDropGuard(): () => void {
  * {@link installFileDropGuard} to have run — the guard is what cancels the drag,
  * and without it the browser never dispatches a drop.
  *
- * Only one surface renders at a time, so at most one caller claims a given drop.
+ * The shell keeps visited tabs mounted while hidden, so every caller must pass
+ * `enabled = false` while its tab is off screen; otherwise one drop would reach
+ * several surfaces.
  *
  * @param onFiles - Receives the dropped files; never called with an empty list.
  * @param enabled - When false the hook is inert and the guard swallows the drop.

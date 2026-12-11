@@ -2,6 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import brand from "../brand.json";
 import { AccountPanel } from "./account/AccountPanel";
+import { AgentActivityProvider, useAgentActivity } from "./agent/AgentActivity";
 import { AgentSection } from "./agent/AgentSection";
 import { DictationPanel } from "./dictation/DictationPanel";
 import { KnowledgeBasePanel } from "./knowledge/KnowledgeBasePanel";
@@ -222,7 +223,13 @@ export function App() {
     {
       id: "notes",
       name: "Notes",
-      node: <NotesWorkspace openNoteId={pendingNote} onOpenConsumed={clearPendingNote} />,
+      node: (
+        <NotesWorkspace
+          openNoteId={pendingNote}
+          onOpenConsumed={clearPendingNote}
+          active={tab === "notes"}
+        />
+      ),
     },
     { id: "agent", name: "Agent", node: <AgentSection /> },
     { id: "search", name: "Search", node: <SearchPanel /> },
@@ -234,7 +241,7 @@ export function App() {
   ];
 
   return (
-    <>
+    <AgentActivityProvider>
       <div className="app">
         <aside className="sidebar">
           <div className="sidebar-brand">
@@ -254,6 +261,7 @@ export function App() {
             >
               <Icon />
               <span className="nav-label">{label}</span>
+              {id === "agent" ? <PendingApprovalsBadge /> : null}
             </button>
           ))}
 
@@ -414,7 +422,7 @@ export function App() {
           <Shortcut keys="?" label="Toggle this sheet" />
         </div>
       </Modal>
-    </>
+    </AgentActivityProvider>
   );
 }
 
@@ -442,5 +450,21 @@ function StartupIcon() {
       <path d="M12 3v8" />
       <path d="M7.5 6.6a7 7 0 1 0 9 0" />
     </svg>
+  );
+}
+
+/** Count of tool approvals waiting on the user, shown on the Agent nav item so a
+ * routine's request is noticed from any tab. */
+function PendingApprovalsBadge() {
+  const { approvals } = useAgentActivity();
+  if (approvals.length === 0) return null;
+  const label = `${approvals.length} pending approval${approvals.length === 1 ? "" : "s"}`;
+  return (
+    <>
+      <span className="nav-count" aria-hidden="true" title={label}>
+        {approvals.length}
+      </span>
+      <span className="sr-only">{label}</span>
+    </>
   );
 }

@@ -116,9 +116,13 @@ export { splitFolders } from "./folders";
 export function NotesWorkspace({
   openNoteId,
   onOpenConsumed,
+  active = true,
 }: {
   openNoteId?: string | null;
   onOpenConsumed?: () => void;
+  /** Whether Notes is the tab on screen. The shell keeps hidden tabs mounted, so
+   * window-wide listeners such as file drops must stand down while this is false. */
+  active?: boolean;
 } = {}) {
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [folders, setFolders] = useState<Folder[]>([]);
@@ -531,21 +535,25 @@ export function NotesWorkspace({
     }
   }, [attachFiles]);
 
-  // Attach files dropped anywhere on the window to the open note.
-  const dragActive = useWindowFileDrop((files) => {
-    const noteId = activeNoteRef.current;
-    if (!noteId) return;
-    void (async () => {
-      for (const file of files) {
-        try {
-          await attachDroppedFile(noteId, file);
-        } catch (e) {
-          setError(String(e));
+  // Attach files dropped anywhere on the window to the open note, but only while
+  // Notes is on screen: a drop meant for another tab must not land here too.
+  const dragActive = useWindowFileDrop(
+    (files) => {
+      const noteId = activeNoteRef.current;
+      if (!noteId) return;
+      void (async () => {
+        for (const file of files) {
+          try {
+            await attachDroppedFile(noteId, file);
+          } catch (e) {
+            setError(String(e));
+          }
         }
-      }
-      if (activeNoteRef.current === noteId) await refreshAttachments(noteId);
-    })();
-  }, activeNoteId !== null);
+        if (activeNoteRef.current === noteId) await refreshAttachments(noteId);
+      })();
+    },
+    active && activeNoteId !== null,
+  );
 
   useEffect(() => {
     void refreshNotes();

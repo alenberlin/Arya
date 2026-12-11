@@ -1,4 +1,6 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -146,5 +148,74 @@ describe("app shell", () => {
     await waitFor(() => {
       expect(backend.recovered).toEqual(["s1"]);
     });
+  });
+
+  // B1: every visited tab stays mounted (hidden), so a hidden Notes tab must not
+  // attach a file dropped while another tab is on screen.
+  it("attaches dropped files to the open note only while Notes is on screen", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "record" }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("note title")).toHaveValue("New recording");
+    });
+    const dropFile = () => {
+      const event = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "dataTransfer", {
+        // jsdom's File has no arrayBuffer(), which attachDroppedFile reads.
+        value: {
+          types: ["Files"],
+          files: [{ name: "a.txt", size: 1, arrayBuffer: async () => new ArrayBuffer(1) }],
+        },
+      });
+      act(() => {
+        window.dispatchEvent(event);
+      });
+    };
+    const attachCalls = () =>
+      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "attach_dropped_file").length;
+
+    // Positive control: proves the drop reaches Notes when it is the visible tab.
+    dropFile();
+    await waitFor(() => expect(attachCalls()).toBe(1));
+
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    dropFile();
+    // Let any async attach chain settle before asserting it never ran.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(attachCalls()).toBe(1);
+  });
+
+  // B2: a routine's approval must be noticed from any tab, not only inside Agent.
+  it("badges the Agent nav item while tool approvals are pending", async () => {
+    render(<App />);
+    const agentNav = await screen.findByRole("button", { name: /^Agent/ });
+    expect(agentNav).toHaveAccessibleName("Agent");
+    const agentListener = () =>
+      // Mock calls accumulate across tests; the newest is this render's listener.
+      vi
+        .mocked(listen)
+        .mock.calls.filter(([name]) => name === "agent:event")
+        .at(-1)?.[1];
+    await waitFor(() => expect(agentListener()).toBeDefined());
+    act(() => {
+      agentListener()?.({
+        event: "agent:event",
+        id: 1,
+        payload: {
+          sessionId: "routine-1",
+          event: {
+            kind: "tool-approval-required",
+            callId: "c1",
+            name: "shell",
+            args: {},
+            description: "Run ls",
+          },
+        },
+      });
+    });
+    expect(agentNav).toHaveAccessibleName("Agent 1 pending approval");
   });
 });

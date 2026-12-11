@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { AgentActivityProvider } from "../agent/AgentActivity";
 import { AgentPanel } from "../agent/AgentPanel";
 import type { AgentEvent, AgentSession } from "../lib/agent";
 
@@ -32,7 +33,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "agent_create_session": {
         const session: AgentSession = {
           id: `session-${backend.sessions.length + 1}`,
-          title: "New chat",
+          title: `Chat ${backend.sessions.length + 1}`,
           model: String(args?.model),
           mode: "default",
           createdAt: "2026-07-06T00:00:00Z",
@@ -53,6 +54,15 @@ vi.mock("@tauri-apps/api/core", () => ({
   }),
 }));
 
+// The panel reads approvals and running state from the app-wide provider, which
+// owns the one agent:event listener the mock captures.
+const renderPanel = () =>
+  render(
+    <AgentActivityProvider>
+      <AgentPanel />
+    </AgentActivityProvider>,
+  );
+
 describe("AgentPanel", () => {
   beforeEach(() => {
     backend.sessions = [];
@@ -62,7 +72,7 @@ describe("AgentPanel", () => {
 
   it("shows local privacy copy only for local models", async () => {
     const user = userEvent.setup();
-    render(<AgentPanel />);
+    renderPanel();
 
     await screen.findByLabelText("agent model");
     await user.click(screen.getByRole("button", { name: "New chat" }));
@@ -74,7 +84,7 @@ describe("AgentPanel", () => {
 
   it("switches the footer to cloud privacy copy for cloud models", async () => {
     const user = userEvent.setup();
-    render(<AgentPanel />);
+    renderPanel();
 
     await screen.findByLabelText("agent model");
     await user.click(screen.getByRole("button", { name: "New chat" }));
@@ -88,7 +98,7 @@ describe("AgentPanel", () => {
 
   it("has a multi-line composer: Shift+Enter adds a newline, Enter sends", async () => {
     const user = userEvent.setup();
-    render(<AgentPanel />);
+    renderPanel();
 
     await screen.findByLabelText("agent model");
     await user.click(screen.getByRole("button", { name: "New chat" }));
@@ -112,7 +122,7 @@ describe("AgentPanel", () => {
 
   it("sends the draft on Cmd/Ctrl+Enter as well", async () => {
     const user = userEvent.setup();
-    render(<AgentPanel />);
+    renderPanel();
 
     await screen.findByLabelText("agent model");
     await user.click(screen.getByRole("button", { name: "New chat" }));
@@ -124,7 +134,7 @@ describe("AgentPanel", () => {
   });
   it("retains the response and offers retry when completion cannot be saved", async () => {
     const user = userEvent.setup();
-    render(<AgentPanel />);
+    renderPanel();
     await screen.findByLabelText("agent model");
     await user.click(screen.getByRole("button", { name: "New chat" }));
     backend.failRead = true;
@@ -150,5 +160,112 @@ describe("AgentPanel", () => {
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Retry saving" })).not.toBeInTheDocument(),
     );
+  });
+
+  const emit = (sessionId: string, event: AgentEvent) =>
+    act(() => backend.event?.({ payload: { sessionId, event } }));
+
+  // B3: "running" belongs to one chat. Before, it was a single flag, so a new
+  // chat showed the previous chat's Stop button and Stop cancelled the wrong chat.
+  it("keeps the running state with its own chat", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await screen.findByLabelText("agent composer");
+    emit("session-1", { kind: "turn-started" });
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Chat 2" })).toHaveAttribute(
+        "aria-current",
+        "true",
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument(),
+    );
+    const composer = screen.getByLabelText<HTMLTextAreaElement>("agent composer");
+    await user.type(composer, "hello two{Enter}");
+    await waitFor(() => expect(backend.sent).toEqual(["hello two"]));
+  });
+
+  // B4: the Send button was disabled while running but Enter was not.
+  it("does not send on Enter while the chat's turn is running", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    const composer = await screen.findByLabelText<HTMLTextAreaElement>("agent composer");
+    emit("session-1", { kind: "turn-started" });
+    await user.type(composer, "too soon{Enter}");
+    expect(backend.sent).toEqual([]);
+    expect(composer.value).toBe("too soon");
+
+    emit("session-1", {
+      kind: "turn-finished",
+      inputTokens: 0,
+      outputTokens: 0,
+      finishReason: "stop",
+    });
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(backend.sent).toEqual(["too soon"]));
+  });
+
+  // B4: a second Enter before the backend's turn-started arrives must not send twice.
+  it("counts a just-sent message as running before the turn starts", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    const composer = await screen.findByLabelText<HTMLTextAreaElement>("agent composer");
+    await user.type(composer, "first{Enter}");
+    await waitFor(() => expect(backend.sent).toEqual(["first"]));
+    await user.type(composer, "second{Enter}");
+    expect(backend.sent).toEqual(["first"]);
+  });
+
+  // B13: new output used to land below the fold with no scrolling at all.
+  it("follows new output unless the reader has scrolled up", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    const log = await screen.findByRole("log", { name: "agent conversation" });
+    // jsdom has no layout: give the log a fixed viewport and a growing content height.
+    let contentHeight = 1000;
+    Object.defineProperty(log, "clientHeight", { configurable: true, get: () => 300 });
+    Object.defineProperty(log, "scrollHeight", { configurable: true, get: () => contentHeight });
+    let top = 0;
+    Object.defineProperty(log, "scrollTop", {
+      configurable: true,
+      get: () => top,
+      set: (v: number) => {
+        top = v;
+      },
+    });
+
+    emit("session-1", { kind: "turn-started" });
+    emit("session-1", { kind: "text-delta", delta: "hello" });
+    expect(top).toBe(1000);
+
+    // The reader scrolls up to re-read: new output must not yank them back down.
+    top = 200;
+    act(() => {
+      log.dispatchEvent(new Event("scroll"));
+    });
+    contentHeight = 1400;
+    emit("session-1", { kind: "text-delta", delta: " more" });
+    expect(top).toBe(200);
+
+    // Scrolling back to the bottom resumes following.
+    top = 1100;
+    act(() => {
+      log.dispatchEvent(new Event("scroll"));
+    });
+    contentHeight = 1800;
+    emit("session-1", { kind: "text-delta", delta: " again" });
+    expect(top).toBe(1800);
   });
 });

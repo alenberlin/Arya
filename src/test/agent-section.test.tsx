@@ -1,11 +1,30 @@
-import { render, screen } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { AgentActivityProvider } from "../agent/AgentActivity";
 import { AgentSection } from "../agent/AgentSection";
+import type { AgentEvent } from "../lib/agent";
+
+type Listener = (event: { payload: unknown }) => void;
+const listeners = new Map<string, Set<Listener>>();
 
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async () => () => {}),
+  listen: vi.fn(async (name: string, callback: Listener) => {
+    const set = listeners.get(name) ?? new Set<Listener>();
+    set.add(callback);
+    listeners.set(name, set);
+    return () => set.delete(callback);
+  }),
 }));
+
+function emitAgent(sessionId: string, event: AgentEvent) {
+  act(() => {
+    for (const listener of listeners.get("agent:event") ?? []) {
+      listener({ payload: { sessionId, event } });
+    }
+  });
+}
 
 // The sub-panels each fetch on mount; return empty/benign data so the hub can
 // render any view without a live shell.
@@ -15,6 +34,17 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "agent_list_models":
         return ["ollama:llama3.2"];
       case "agent_list_sessions":
+        return [
+          {
+            id: "chat-1",
+            title: "Morning chat",
+            model: "ollama:llama3.2",
+            mode: "default",
+            createdAt: "2026-12-11T00:00:00Z",
+            updatedAt: "2026-12-11T00:00:00Z",
+          },
+        ];
+      case "agent_get_messages":
         return [];
       case "routine_list":
         return [];
@@ -26,10 +56,17 @@ vi.mock("@tauri-apps/api/core", () => ({
   }),
 }));
 
+const renderSection = () =>
+  render(
+    <AgentActivityProvider>
+      <AgentSection />
+    </AgentActivityProvider>,
+  );
+
 describe("AgentSection", () => {
   it("folds chat, routines, MCP, and security under one Agent hub", async () => {
     const user = userEvent.setup();
-    render(<AgentSection />);
+    renderSection();
 
     // Chat is the default sub-view: the composer's New chat control is present.
     expect(await screen.findByRole("button", { name: "New chat" })).toBeInTheDocument();
@@ -51,5 +88,66 @@ describe("AgentSection", () => {
     // Back to chat.
     await user.click(screen.getByRole("tab", { name: /Chat/ }));
     expect(await screen.findByRole("button", { name: "New chat" })).toBeInTheDocument();
+  });
+
+  beforeEach(() => {
+    vi.mocked(invoke).mockClear();
+  });
+
+  // B2: approvals used to live inside the chat view. Switching sub-tab unmounted
+  // the listener, no card showed without an open chat, and opening a chat wiped
+  // the list, so the tool auto-denied after 5 minutes.
+  it("keeps a routine's tool approval visible across sub-tabs and chats", async () => {
+    const user = userEvent.setup();
+    renderSection();
+    await screen.findByRole("button", { name: "New chat" });
+    await user.click(screen.getByRole("tab", { name: /Routines/ }));
+    await screen.findByRole("button", { name: /Add routine/ });
+
+    emitAgent("routine-7", {
+      kind: "tool-approval-required",
+      callId: "call-1",
+      name: "write_file",
+      args: {},
+      description: "Write notes.md",
+    });
+    expect(await screen.findByRole("alertdialog", { name: "approve write_file" })).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: /Chat/ }));
+    await user.click(await screen.findByRole("button", { name: "Morning chat" }));
+    await screen.findByLabelText("agent composer");
+    const card = screen.getByRole("alertdialog", { name: "approve write_file" });
+    await user.click(within(card).getByRole("button", { name: "Allow once" }));
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("agent_resolve_approval", {
+        sessionId: "routine-7",
+        callId: "call-1",
+        decision: "once",
+      }),
+    );
+    expect(
+      screen.queryByRole("alertdialog", { name: "approve write_file" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clears a session's approvals when its turn finishes", async () => {
+    renderSection();
+    await screen.findByRole("button", { name: "New chat" });
+    emitAgent("routine-7", {
+      kind: "tool-approval-required",
+      callId: "call-2",
+      name: "shell",
+      args: {},
+      description: "Run ls",
+    });
+    expect(await screen.findByRole("alertdialog", { name: "approve shell" })).toBeVisible();
+    emitAgent("routine-7", {
+      kind: "turn-finished",
+      inputTokens: 0,
+      outputTokens: 0,
+      finishReason: "stop",
+    });
+    expect(screen.queryByRole("alertdialog", { name: "approve shell" })).not.toBeInTheDocument();
   });
 });

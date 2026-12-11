@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { AgentIcon, McpIcon, RoutinesIcon, ShieldIcon } from "../ui/icons";
 import { AgentPanel } from "./AgentPanel";
+import { ApprovalTray } from "./ApprovalTray";
 import { McpPanel } from "./McpPanel";
 import { RoutinesPanel } from "./RoutinesPanel";
 import { SecurityPanel } from "./SecurityPanel";
@@ -43,6 +44,7 @@ export function AgentSection() {
           </button>
         ))}
       </div>
+      <ApprovalTray />
       <div className="agent-section-body">
         {view === "chat" ? <AgentPanel /> : null}
         {view === "routines" ? <RoutinesPanel /> : null}

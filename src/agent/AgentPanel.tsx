@@ -1,4 +1,3 @@
-import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   type AgentEvent,
@@ -10,7 +9,6 @@ import {
   agentGetMessages,
   agentListModels,
   agentListSessions,
-  agentResolveApproval,
   agentSend,
   agentSteer,
   convertSessionToNote,
@@ -20,23 +18,28 @@ import { agentBranchSession } from "../lib/ecosystem";
 import { TRANSLATE_LANGUAGES, translateInstruction } from "../lib/languages";
 import { getNote, updateNote } from "../lib/notes";
 import { aiTransform } from "../lib/transform";
-import { AgentIcon, CheckIcon, FileWriteIcon, LockIcon, SendIcon } from "../ui/icons";
+import { AgentIcon, CheckIcon, LockIcon, SendIcon } from "../ui/icons";
+import { useAgentActivity } from "./AgentActivity";
 import { AgentSessionList } from "./AgentSessionList";
 import { MessageView, toolSummary } from "./MessageView";
 import { SafetyCard } from "./SafetyCard";
-import type { LiveTurn, PendingApproval } from "./types";
+import type { LiveTurn } from "./types";
 
-/** Agent chat: sessions, streaming turns, tool approvals, steering. */
+/** Pixels from the bottom within which the log counts as "at the end" and keeps
+ * following new output; covers sub-pixel rounding and a sliver of overscroll. */
+const FOLLOW_SLACK_PX = 48;
+
+/** Agent chat: sessions, streaming turns, steering. Tool approvals and the
+ * per-chat running state live in {@link useAgentActivity}, which outlives this view. */
 export function AgentPanel() {
+  const { isRunning, setRunning, subscribe } = useAgentActivity();
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [models, setModels] = useState<string[]>([]);
   const [model, setModel] = useState<string>("");
   const [active, setActive] = useState<AgentSession | null>(null);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [live, setLive] = useState<LiveTurn | null>(null);
-  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [unsaved, setUnsaved] = useState<string | null>(null);
-  const [running, setRunning] = useState(false);
   const [input, setInput] = useState("");
   const [steerText, setSteerText] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -47,6 +50,11 @@ export function AgentPanel() {
   const activeRef = useRef<string | null>(null);
   activeRef.current = active?.id ?? null;
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const logRef = useRef<HTMLDivElement>(null);
+  // Whether the log follows new output. Cleared when the reader scrolls up to
+  // re-read, restored when they scroll back to the end or open a chat.
+  const followRef = useRef(true);
+  const running = active ? isRunning(active.id) : false;
 
   // Grow the composer with its content — from a five-row floor (CSS min-height)
   // up to a cap, past which it scrolls — so pasting or writing several lines
@@ -71,9 +79,9 @@ export function AgentPanel() {
 
   const openSession = useCallback(async (session: AgentSession) => {
     setActive(session);
+    followRef.current = true;
     const pending = unsavedTurns.current.get(session.id);
     setLive(pending === undefined ? null : { text: pending, reasoning: "", tools: [] });
-    setApprovals([]);
     try {
       const list = await agentGetMessages(session.id);
       if (activeRef.current !== session.id) return;
@@ -162,32 +170,20 @@ export function AgentPanel() {
       })
       .catch((e) => setError(String(e)));
 
-    const unlisten = listen<{ sessionId: string; event: AgentEvent }>("agent:event", (raw) => {
-      const { sessionId, event } = raw.payload;
-      // Tool approvals must surface for background routine sessions too — they
-      // would otherwise be dropped and auto-deny after 5 minutes.
-      if (event.kind === "tool-approval-required") {
-        setApprovals((list) => [
-          ...list,
-          { sessionId, callId: event.callId, name: event.name, description: event.description },
-        ]);
-        return;
-      }
+    // Approvals and running state are tracked by the activity provider; this
+    // view mirrors only the open chat's stream.
+    const unsubscribe = subscribe((sessionId: string, event: AgentEvent) => {
       if (event.kind === "persistence-failed") {
         setError(event.message);
         setUnsaved(sessionId);
         unsavedTurns.current.set(sessionId, event.text);
         if (sessionId === activeRef.current) {
           setLive((turn) => ({ text: event.text, reasoning: "", tools: turn?.tools ?? [] }));
-          if (event.finished) setRunning(false);
         }
         return;
       }
-      // A finished turn (active or background) clears its pending approvals.
       if (event.kind === "turn-finished") {
-        setApprovals((list) => list.filter((a) => a.sessionId !== sessionId));
         if (sessionId !== activeRef.current) return;
-        setRunning(false);
         if (event.externalActionsMayContinue)
           setError(
             "Local work stopped. Cancellation was requested from external tools; their remote actions may still complete.",
@@ -215,7 +211,6 @@ export function AgentPanel() {
       if (sessionId !== activeRef.current) return;
       switch (event.kind) {
         case "turn-started":
-          setRunning(true);
           setLive({ text: "", reasoning: "", tools: [] });
           break;
         case "text-delta":
@@ -253,10 +248,22 @@ export function AgentPanel() {
           break;
       }
     });
-    return () => {
-      void unlisten.then((fn) => fn());
-    };
-  }, [refreshSessions]);
+    return unsubscribe;
+  }, [refreshSessions, subscribe]);
+
+  // Keep the newest output in view while following. Runs before paint so the
+  // log never flashes the old scroll position.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: messages and live are the re-scroll triggers
+  useLayoutEffect(() => {
+    const log = logRef.current;
+    if (log && followRef.current) log.scrollTop = log.scrollHeight;
+  }, [messages, live]);
+
+  const onLogScroll = () => {
+    const log = logRef.current;
+    if (!log) return;
+    followRef.current = log.scrollHeight - log.scrollTop - log.clientHeight <= FOLLOW_SLACK_PX;
+  };
 
   const onNewSession = async () => {
     if (!model) return;
@@ -270,8 +277,13 @@ export function AgentPanel() {
   };
 
   const onSend = async () => {
-    if (!active || !input.trim() || unsaved) return;
+    if (!active || running || !input.trim() || unsaved) return;
+    const sessionId = active.id;
     const text = input.trim();
+    // Count the chat as running from the moment of sending: turn-started arrives
+    // later, and a second Enter in between would otherwise send twice.
+    setRunning(sessionId, true);
+    followRef.current = true;
     setInput("");
     setMessages((m) => [
       ...m,
@@ -283,21 +295,11 @@ export function AgentPanel() {
       },
     ]);
     try {
-      await agentSend(active.id, text);
+      await agentSend(sessionId, text);
     } catch (e) {
+      setRunning(sessionId, false);
       setError(String(e));
     }
-  };
-
-  const decide = (callId: string, decision: string) => {
-    // Resolve against the approval's own session, so a background routine's
-    // approval is decided for the right session (not the active chat).
-    const approval = approvals.find((a) => a.callId === callId);
-    if (!approval) return;
-    setApprovals((list) => list.filter((a) => a.callId !== callId));
-    void agentResolveApproval(approval.sessionId, callId, decision).catch((e) =>
-      setError(String(e)),
-    );
   };
 
   const onBranch = useCallback(
@@ -387,7 +389,13 @@ export function AgentPanel() {
           </div>
         ) : (
           <>
-            <div className="panel-body" role="log" aria-label="agent conversation">
+            <div
+              ref={logRef}
+              className="panel-body"
+              role="log"
+              aria-label="agent conversation"
+              onScroll={onLogScroll}
+            >
               {messages.map((message) => (
                 <MessageView
                   key={message.id}
@@ -434,50 +442,6 @@ export function AgentPanel() {
                   </div>
                 </div>
               ) : null}
-
-              {approvals.map((approval) => (
-                <div
-                  key={approval.callId}
-                  role="alertdialog"
-                  className="approval-card"
-                  aria-label={`approve ${approval.name}`}
-                >
-                  <div className="approval-head">
-                    <span className="approval-icon">
-                      <FileWriteIcon />
-                    </span>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 3 }}>
-                        Allow Arya to run {approval.name}?
-                      </div>
-                      <div
-                        style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}
-                      >
-                        {approval.description}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="approval-actions">
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      onClick={() => decide(approval.callId, "once")}
-                    >
-                      Allow once
-                    </button>
-                    <button type="button" onClick={() => decide(approval.callId, "session")}>
-                      Allow for session
-                    </button>
-                    <button
-                      type="button"
-                      className="deny"
-                      onClick={() => decide(approval.callId, "deny")}
-                    >
-                      Deny
-                    </button>
-                  </div>
-                </div>
-              ))}
             </div>
 
             <div style={{ padding: "14px 22px 18px", borderTop: "1px solid var(--border-subtle)" }}>
