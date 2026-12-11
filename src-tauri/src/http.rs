@@ -124,7 +124,9 @@ struct OllamaStreamLine {
 /// Streaming Ollama chat completion: `on_delta` receives each piece of the
 /// reply as the model writes it, and the whole reply (trimmed) is returned.
 /// Same request as [`ollama_chat_ex`] without `format`; `timeout` bounds the
-/// whole exchange. Errors say what failed (unreachable, model error, empty).
+/// whole exchange. `images` (base64) go with the user message, for a
+/// vision-capable model. Errors say what failed (unreachable, model error,
+/// empty).
 #[allow(clippy::too_many_arguments)]
 pub fn ollama_chat_stream(
     client: &reqwest::blocking::Client,
@@ -132,6 +134,7 @@ pub fn ollama_chat_stream(
     model: &str,
     system: &str,
     user: &str,
+    images: &[String],
     temperature: f32,
     timeout: Duration,
     num_ctx: Option<u32>,
@@ -142,6 +145,10 @@ pub fn ollama_chat_stream(
     if let Some(n) = num_ctx {
         options["num_ctx"] = serde_json::Value::from(n);
     }
+    let mut user_message = serde_json::json!({ "role": "user", "content": user });
+    if !images.is_empty() {
+        user_message["images"] = serde_json::json!(images);
+    }
     let body = serde_json::json!({
         "model": model,
         "stream": true,
@@ -150,7 +157,7 @@ pub fn ollama_chat_stream(
         "options": options,
         "messages": [
             { "role": "system", "content": system },
-            { "role": "user", "content": user },
+            user_message,
         ],
     });
     let response = client
@@ -330,6 +337,7 @@ mod stream_tests {
             "m",
             "sys",
             "q",
+            &[],
             0.2,
             Duration::from_secs(5),
             Some(8192),
@@ -340,6 +348,35 @@ mod stream_tests {
         assert_eq!(reply, "Soak almonds [D1].");
         let request = server.join().unwrap();
         assert!(request.contains("\"stream\":true") && request.contains("\"num_ctx\":8192"));
+        assert!(!request.contains("\"images\""), "no images were attached");
+    }
+
+    #[test]
+    fn attached_images_go_with_the_user_message() {
+        let (url, server) = serve(
+            "200 OK",
+            "{\"message\":{\"content\":\"A chart.\"},\"done\":true}\n",
+        );
+        let reply = ollama_chat_stream(
+            &blocking_client(),
+            &url,
+            "m",
+            "sys",
+            "What is this?",
+            &["QUJD".to_string()],
+            0.0,
+            Duration::from_secs(5),
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(reply, "A chart.");
+        let request = server.join().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["messages"][1]["content"], "What is this?");
+        assert_eq!(body["messages"][1]["images"], serde_json::json!(["QUJD"]));
+        assert!(body["messages"][0].get("images").is_none());
     }
 
     #[test]
@@ -351,6 +388,7 @@ mod stream_tests {
             "x",
             "s",
             "q",
+            &[],
             0.0,
             Duration::from_secs(5),
             None,
@@ -365,6 +403,7 @@ mod stream_tests {
             "x",
             "s",
             "q",
+            &[],
             0.0,
             Duration::from_secs(5),
             None,

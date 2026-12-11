@@ -169,6 +169,13 @@ export const PlusIcon = (p: IconProps) => (
     <line x1="6" y1="12" x2="18" y2="12" />
   </svg>
 );
+/** A cross, for removing an item (an attachment from the composer). */
+export const CloseIcon = (p: IconProps) => (
+  <svg {...base} strokeWidth={2} {...p} aria-hidden="true">
+    <line x1="7" y1="7" x2="17" y2="17" />
+    <line x1="17" y1="7" x2="7" y2="17" />
+  </svg>
+);
 export const PaperclipIcon = (p: IconProps) => (
   <svg {...base} strokeWidth={1.7} {...p} aria-hidden="true">
     <path d="M17.5 8.5 9.9 16.1a3 3 0 0 1-4.24-4.24l8.14-8.14a2 2 0 0 1 2.83 2.83l-8.14 8.14a1 1 0 0 1-1.41-1.41l7.07-7.07" />

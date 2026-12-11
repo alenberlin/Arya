@@ -229,6 +229,42 @@ describe("AgentSection", () => {
     ).toHaveLength(1);
   });
 
+  it("sends an attached document with no text and shows it on the message", async () => {
+    const user = userEvent.setup();
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: "Morning chat" }));
+    await screen.findByLabelText("agent composer");
+    const send = screen.getByRole("button", { name: "send" });
+    expect(send).toBeDisabled();
+
+    await user.upload(
+      screen.getByTestId("attachment-input"),
+      new File(["hello"], "notes.txt", { type: "text/plain" }),
+    );
+    await screen.findByRole("button", { name: "Remove notes.txt" });
+    await waitFor(() => expect(send).toBeEnabled());
+    await user.click(send);
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("agent_send", {
+        sessionId: "chat-1",
+        text: "",
+        attachments: [
+          {
+            name: "notes.txt",
+            kind: "document",
+            mediaType: "text/plain",
+            data: btoa("hello"),
+            thumbnail: null,
+          },
+        ],
+      }),
+    );
+    const conversation = screen.getByLabelText("agent conversation");
+    expect(await within(conversation).findByText("notes.txt")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Remove notes.txt" })).toBeNull();
+  });
+
   // B15: with no chat model, "New chat" was disabled with no explanation.
   it("explains why a chat cannot be started without a model", async () => {
     const shell = vi.mocked(invoke).getMockImplementation();

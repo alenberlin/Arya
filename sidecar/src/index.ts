@@ -5,7 +5,13 @@
  */
 import { createInterface } from "node:readline";
 import { McpManager, type McpServerSpec } from "./mcp.js";
-import type { AgentEvent, ApprovalDecision, RpcRequest, SessionConfig } from "./protocol.js";
+import {
+  type AgentEvent,
+  type ApprovalDecision,
+  parseAttachments,
+  type RpcRequest,
+  type SessionConfig,
+} from "./protocol.js";
 import { configureProviders, listCloudModels, listOllamaModels } from "./providers.js";
 import { Session } from "./session.js";
 
@@ -111,12 +117,13 @@ async function dispatch(request: RpcRequest): Promise<void> {
         const session = sessions.get(String(params.sessionId));
         if (!session) throw new Error("unknown session");
         if (session.running) throw new Error("session is already running");
+        const attachments = parseAttachments(params.attachments);
         if (id !== null) ok(id, { accepted: true });
         // Fire and stream; completion arrives as turn-finished. Guard the
         // dropped promise so a rejection before run()'s try/catch (e.g. MCP
         // buildTools) surfaces as an error event instead of an unhandled
         // rejection that could take down the whole sidecar.
-        void session.run(String(params.text)).catch(() => {
+        void session.run(String(params.text ?? ""), attachments).catch(() => {
           notifyEvent(String(params.sessionId), {
             kind: "error",
             message: "Agent turn could not start",

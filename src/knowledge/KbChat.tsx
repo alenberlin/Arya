@@ -14,6 +14,13 @@ import {
   kbListSessions,
   kbStatus,
 } from "../lib/kb";
+import {
+  AttachButton,
+  AttachmentTray,
+  SentAttachments,
+  summarize,
+  useComposerAttachments,
+} from "../ui/attachments";
 import { CheckIcon, CopyIcon, PlusIcon, SendIcon, TrashIcon } from "../ui/icons";
 import { AnswerMarkdown } from "./markdown";
 
@@ -108,6 +115,7 @@ export function KbChat({
   collectionRef.current = collectionId;
   const messages = activeId ? (messagesBySession[activeId] ?? []) : [];
   const busy = activeId ? pendingIds.has(activeId) : creating;
+  const attachments = useComposerAttachments();
   const [input, setInput] = useState("");
   const [error, setError] = useState<string | null>(null);
   // "auto" lets the backend's classifier choose per question.
@@ -335,7 +343,7 @@ export function KbChat({
   const send = async () => {
     const q = input.trim();
     let sid = activeRef.current;
-    if (!q || (sid ? pending.current.has(sid) : creating)) return;
+    if (!q || attachments.preparing > 0 || (sid ? pending.current.has(sid) : creating)) return;
     if (sid && !loaded.current.has(sid)) {
       setError("Wait for this conversation to finish loading before sending.");
       return;
@@ -343,8 +351,10 @@ export function KbChat({
     const nav = navigation.current;
     if (!sid) setCreating(true);
     else pending.current.add(sid);
+    const attached = attachments.items;
     setInput("");
     setError(null);
+    attachments.clear();
     try {
       if (!sid) {
         const session = await kbCreateSession(collectionId);
@@ -365,6 +375,7 @@ export function KbChat({
         role: "user",
         content: q,
         citations: [],
+        attachments: summarize(attached),
         createdAt: "",
       };
       setMessagesBySession((previous) => ({
@@ -377,6 +388,7 @@ export function KbChat({
         q,
         model ? stripProvider(model) : undefined,
         mode === "auto" ? undefined : mode,
+        attached.map((item) => item.attachment),
       );
       onAnswered?.();
       if (collectionRef.current !== collectionId || deleted.current.has(sessionId)) return;
@@ -407,10 +419,12 @@ export function KbChat({
         if (activeRef.current === sid) {
           setError(String(e));
           setInput(q);
+          attachments.restore(attached);
         }
       } else if (!sid && navigation.current === nav) {
         setError(String(e));
         setInput(q);
+        attachments.restore(attached);
       }
     } finally {
       if (sid) {
@@ -534,6 +548,7 @@ export function KbChat({
                 </div>
               ) : (
                 <div className="kb-msg-body">
+                  <SentAttachments attachments={m.attachments ?? []} />
                   {m.content}
                   <div className="kb-msg-actions">
                     <CopyButton text={m.content} what="question" onError={setError} />
@@ -596,32 +611,39 @@ export function KbChat({
         ) : null}
       </div>
 
-      {error ? (
+      {error || attachments.error ? (
         <p role="alert" className="kb-chat-error">
-          {error}
+          {error ?? attachments.error}
         </p>
       ) : null}
 
-      <div className="kb-chat-composer">
-        <textarea
-          ref={composerRef}
-          aria-label="Ask a question"
-          placeholder={disabledReason ?? "Ask a question about this collection…"}
-          value={input}
-          rows={1}
-          disabled={busy}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={onKeyDown}
-        />
-        <button
-          type="button"
-          className="btn-icon btn-send"
-          aria-label="Send"
-          disabled={busy || !input.trim()}
-          onClick={() => void send()}
-        >
-          <SendIcon />
-        </button>
+      <div
+        className={`kb-chat-composer${attachments.dragOver ? " drag-over" : ""}`}
+        {...attachments.dropTarget}
+      >
+        <AttachmentTray attachments={attachments} />
+        <div className="composer-row">
+          <AttachButton onFiles={(files) => void attachments.add(files)} disabled={busy} />
+          <textarea
+            ref={composerRef}
+            aria-label="Ask a question"
+            placeholder={disabledReason ?? "Ask a question about this collection…"}
+            value={input}
+            rows={1}
+            disabled={busy}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={onKeyDown}
+          />
+          <button
+            type="button"
+            className="btn-send"
+            aria-label="Send"
+            disabled={busy || !input.trim() || attachments.preparing > 0}
+            onClick={() => void send()}
+          >
+            <SendIcon />
+          </button>
+        </div>
       </div>
     </div>
   );

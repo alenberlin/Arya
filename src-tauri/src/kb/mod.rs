@@ -10,6 +10,7 @@
 //! documents are never mixed into the personal brain and every query is scoped
 //! to one collection.
 
+pub mod attachment;
 pub mod chat;
 mod chunk;
 mod cite;

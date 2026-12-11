@@ -5,7 +5,9 @@ import { describe, expect, it, vi } from "vitest";
 import { ApprovalBroker } from "../src/approvals.js";
 import { safeMcpEnv } from "../src/mcp.js";
 import { classifyReadable, resolveInWorkspace } from "../src/paths.js";
+import { MAX_ATTACHMENTS, parseAttachments } from "../src/protocol.js";
 import { isChatModel, resolveModel } from "../src/providers.js";
+import { userContent } from "../src/session.js";
 import { buildTools, sanitizeArgsForDisplay } from "../src/tools.js";
 
 describe("workspace path jail", () => {
@@ -266,5 +268,51 @@ describe("run_command environment scrubbing (C2)", () => {
       if (saved === undefined) delete process.env.ARYA_API_TOKEN;
       else process.env.ARYA_API_TOKEN = saved;
     }
+  });
+});
+
+describe("message attachments", () => {
+  it("accepts well-formed pictures and documents and nothing when absent", () => {
+    expect(parseAttachments(undefined)).toEqual([]);
+    expect(
+      parseAttachments([
+        { kind: "image", name: "a.png", mediaType: "image/png", data: "UE5H", extra: 1 },
+        { kind: "document", name: "b.pdf", text: "Step one." },
+      ]),
+    ).toEqual([
+      { kind: "image", name: "a.png", mediaType: "image/png", data: "UE5H" },
+      { kind: "document", name: "b.pdf", text: "Step one." },
+    ]);
+  });
+
+  it("refuses malformed attachments, naming the file", () => {
+    expect(() => parseAttachments("a.png")).toThrow();
+    expect(() =>
+      parseAttachments(
+        Array.from({ length: MAX_ATTACHMENTS + 1 }, () => ({
+          kind: "document",
+          name: "x.txt",
+          text: "x",
+        })),
+      ),
+    ).toThrow();
+    expect(() =>
+      parseAttachments([{ kind: "image", name: "a.gif", mediaType: "image/gif", data: "R0lG" }]),
+    ).toThrow(/a\.gif/);
+    expect(() =>
+      parseAttachments([{ kind: "image", name: "a.png", mediaType: "image/png", data: "" }]),
+    ).toThrow(/a\.png/);
+    expect(() => parseAttachments([{ kind: "document", name: "b.pdf", text: "" }])).toThrow(
+      /b\.pdf/,
+    );
+    expect(() => parseAttachments([{ kind: "video", name: "c.mov" }])).toThrow(/c\.mov/);
+    expect(() => parseAttachments([{ kind: "document", text: "x" }])).toThrow(/no name/);
+  });
+
+  it("keeps a plain message plain and drops empty text beside attachments", () => {
+    expect(userContent("hi", [])).toBe("hi");
+    expect(
+      userContent("  ", [{ kind: "image", name: "a.png", mediaType: "image/jpeg", data: "AA" }]),
+    ).toEqual([{ type: "image", image: "AA", mediaType: "image/jpeg" }]);
   });
 });

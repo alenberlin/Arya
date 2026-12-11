@@ -1530,12 +1530,20 @@ hr {
 }
 .composer {
   display: flex;
-  align-items: flex-end;
-  gap: 10px;
+  flex-direction: column;
+  gap: var(--sp-2);
   padding: 10px var(--sp-3);
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--surface-raise);
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+.composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
 }
 .composer textarea {
   border: none;
@@ -2952,10 +2960,13 @@ mark {
 }
 .kb-chat-composer {
   display: flex;
-  align-items: flex-end;
+  flex-direction: column;
   gap: var(--sp-2);
   padding: var(--sp-3);
   border-top: 1px solid var(--border);
+}
+.kb-chat-composer .composer-row {
+  gap: var(--sp-2);
 }
 .kb-chat-composer textarea {
   flex: 1;
@@ -2970,11 +2981,157 @@ mark {
   font-size: var(--fs-md);
   line-height: 1.5;
 }
+/* --- Chat attachments (Agent, Knowledge) ---------------------------- */
+/* Files dragged over a chat box attach to the message instead of going
+   anywhere else, and the box says so. */
+.composer.drag-over,
+.kb-chat-composer.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 22%, transparent);
+}
+.kb-chat-composer.drag-over {
+  background: color-mix(in oklab, var(--accent) 6%, transparent);
+}
+.btn-attach {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 50%;
+  color: var(--text-secondary);
+  background: transparent;
+  border-color: transparent;
+}
+.btn-attach:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-2);
+  border-color: transparent;
+}
+.attachment-tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: 240px;
+  height: 44px;
+  padding: 0 var(--sp-2) 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+.attachment-chip.pending {
+  padding: 0 var(--sp-3);
+  color: var(--text-muted);
+}
+.attachment-thumb {
+  width: 36px;
+  height: 36px;
+  border-radius: 7px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.attachment-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 7px;
+  background: var(--surface-raise);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.attachment-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attachment-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-left: 2px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.attachment-remove:hover {
+  color: var(--text);
+  background: color-mix(in oklab, var(--text) 10%, transparent);
+}
+.attachment-remove-icon {
+  width: 14px;
+  height: 14px;
+}
+/* In a sent message a picture is shown large enough to recognise. */
+.attachment-tray.sent {
+  margin-bottom: var(--sp-2);
+}
+.attachment-tray.sent .attachment-chip:has(.attachment-thumb) {
+  flex-direction: column;
+  align-items: flex-start;
+  height: auto;
+  padding: 4px;
+  gap: 4px;
+}
+.attachment-tray.sent .attachment-thumb {
+  width: auto;
+  height: auto;
+  max-width: 220px;
+  max-height: 160px;
+}
+.attachment-tray.sent .attachment-chip:has(.attachment-thumb) .attachment-name {
+  max-width: 212px;
+  padding: 0 4px 2px;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.attachment-error {
+  margin: var(--sp-2) 2px 0;
+  font-size: var(--fs-sm);
+  color: var(--danger);
+}
+
+/* The send button of every chat composer (Agent, Knowledge). */
 .btn-send {
   flex: 0 0 auto;
-  width: 40px;
-  height: 40px;
-  color: var(--accent);
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 50%;
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: var(--shadow-sm);
+}
+.btn-send:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+/* Nothing to send yet: a neutral well with a clearly drawn arrow, rather than
+   the faded accent block (white on 50% accent) whose arrow all but vanishes. */
+.btn-send:disabled {
+  opacity: 1;
+  color: var(--text-muted);
+  background: var(--surface-2);
+  border-color: var(--border);
+  box-shadow: none;
 }
 
 /* --- Brain dump → coherent notes ------------------------------------ */

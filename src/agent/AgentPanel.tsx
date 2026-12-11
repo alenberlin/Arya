@@ -19,6 +19,7 @@ import { TRANSLATE_LANGUAGES, translateInstruction } from "../lib/languages";
 import { ollamaStatus } from "../lib/models";
 import { getNote, updateNote } from "../lib/notes";
 import { aiTransform } from "../lib/transform";
+import { AttachButton, AttachmentTray, summarize, useComposerAttachments } from "../ui/attachments";
 import { useConfirm } from "../ui/dialogs";
 import { AgentIcon, CheckIcon, LockIcon, SendIcon } from "../ui/icons";
 import { SidePanel, SidePanelToggle, useWideLayout } from "../ui/SidePanel";
@@ -60,6 +61,7 @@ export function AgentPanel({
   const [live, setLive] = useState<LiveTurn | null>(null);
   const [unsaved, setUnsaved] = useState<string | null>(null);
   const [input, setInput] = useState("");
+  const attachments = useComposerAttachments();
   const [steerText, setSteerText] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -338,7 +340,9 @@ export function AgentPanel({
   }, [newChatRequested, modelsLoaded, model, onNewChatConsumed, onNewSession]);
 
   const onSend = async () => {
-    if (!active || running || !input.trim() || unsaved) return;
+    const attached = attachments.items;
+    if (!active || running || unsaved || attachments.preparing > 0) return;
+    if (!input.trim() && attached.length === 0) return;
     const sessionId = active.id;
     const text = input.trim();
     // Count the chat as running from the moment of sending: turn-started arrives
@@ -346,20 +350,32 @@ export function AgentPanel({
     setRunning(sessionId, true);
     followRef.current = true;
     setInput("");
+    attachments.clear();
     setMessages((m) => [
       ...m,
       {
         id: `local-${crypto.randomUUID()}`,
         role: "user",
-        contentJson: JSON.stringify({ text, tools: [] }),
+        contentJson: JSON.stringify(
+          attached.length > 0
+            ? { text, tools: [], attachments: summarize(attached) }
+            : { text, tools: [] },
+        ),
         createdAt: new Date().toISOString(),
       },
     ]);
     try {
-      await agentSend(sessionId, text);
+      await agentSend(
+        sessionId,
+        text,
+        attached.map((item) => item.attachment),
+      );
     } catch (e) {
       setRunning(sessionId, false);
       setError(String(e));
+      // The draft comes back so a failed send loses nothing.
+      setInput(text);
+      attachments.restore(attached);
     }
   };
 
@@ -574,39 +590,56 @@ export function AgentPanel({
                   e.preventDefault();
                   void onSend();
                 }}
-                className="composer"
+                className={`composer${attachments.dragOver ? " drag-over" : ""}`}
+                {...attachments.dropTarget}
               >
-                <textarea
-                  ref={composerRef}
-                  aria-label="agent composer"
-                  placeholder="Ask, paste, or tell Arya to do something…"
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  rows={5}
-                  style={{ flex: 1 }}
-                  onKeyDown={(e) => {
-                    // Enter submits; Shift+Enter inserts a newline; Cmd/Ctrl+Enter
-                    // also submits, for hands-on-keyboard sending from anywhere in
-                    // a multi-line draft.
-                    if (e.key !== "Enter") return;
-                    if (e.metaKey || e.ctrlKey) {
-                      e.preventDefault();
-                      void onSend();
-                    } else if (!e.shiftKey) {
-                      e.preventDefault();
-                      void onSend();
+                <AttachmentTray attachments={attachments} />
+                <div className="composer-row">
+                  <AttachButton
+                    onFiles={(files) => void attachments.add(files)}
+                    disabled={running}
+                  />
+                  <textarea
+                    ref={composerRef}
+                    aria-label="agent composer"
+                    placeholder="Ask, paste, or tell Arya to do something…"
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    rows={5}
+                    style={{ flex: 1 }}
+                    onKeyDown={(e) => {
+                      // Enter submits; Shift+Enter inserts a newline; Cmd/Ctrl+Enter
+                      // also submits, for hands-on-keyboard sending from anywhere in
+                      // a multi-line draft.
+                      if (e.key !== "Enter") return;
+                      if (e.metaKey || e.ctrlKey) {
+                        e.preventDefault();
+                        void onSend();
+                      } else if (!e.shiftKey) {
+                        e.preventDefault();
+                        void onSend();
+                      }
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    className="btn-send"
+                    aria-label="send"
+                    disabled={
+                      running ||
+                      attachments.preparing > 0 ||
+                      (!input.trim() && attachments.items.length === 0)
                     }
-                  }}
-                />
-                <button
-                  type="submit"
-                  className="btn-primary btn-icon"
-                  aria-label="send"
-                  disabled={running || !input.trim()}
-                >
-                  <SendIcon />
-                </button>
+                  >
+                    <SendIcon />
+                  </button>
+                </div>
               </form>
+              {attachments.error ? (
+                <p role="alert" className="attachment-error">
+                  {attachments.error}
+                </p>
+              ) : null}
               {privacy ? (
                 <div className="privacy-note">
                   {privacy.onThisMac ? <LockIcon /> : null}

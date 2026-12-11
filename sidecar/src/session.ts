@@ -1,9 +1,9 @@
-import { type ModelMessage, stepCountIs, streamText, type Tool } from "ai";
+import { type ModelMessage, stepCountIs, streamText, type Tool, type UserContent } from "ai";
 import { ApprovalBroker } from "./approvals.js";
 import { ToolExecution } from "./execution.js";
 import type { McpManager } from "./mcp.js";
 import { EventPrivacy } from "./privacy.js";
-import type { AgentEvent, SessionConfig } from "./protocol.js";
+import type { AgentEvent, MessageAttachment, SessionConfig } from "./protocol.js";
 import { resolveModel } from "./providers.js";
 import { buildTools } from "./tools.js";
 
@@ -13,6 +13,24 @@ Be concise. Use tools when they genuinely help. Never fabricate file contents
 or command output. If a tool is denied by the user, adapt and continue.`;
 
 const MAX_STEPS = 24;
+
+/**
+ * A user turn for the model: plain text, or, with attachments, the text
+ * followed by each document's labelled text and each picture.
+ */
+export function userContent(text: string, attachments: MessageAttachment[]): UserContent {
+  if (attachments.length === 0) return text;
+  const parts: Exclude<UserContent, string> = [];
+  if (text.trim()) parts.push({ type: "text", text });
+  for (const attachment of attachments) {
+    if (attachment.kind === "document") {
+      parts.push({ type: "text", text: attachment.text });
+    } else {
+      parts.push({ type: "image", image: attachment.data, mediaType: attachment.mediaType });
+    }
+  }
+  return parts;
+}
 
 /** One agent conversation bound to a model, workspace, and approval broker. */
 export class Session {
@@ -59,7 +77,7 @@ export class Session {
     await this.finished;
   }
 
-  async run(userText: string): Promise<void> {
+  async run(userText: string, attachments: MessageAttachment[] = []): Promise<void> {
     if (this.running) {
       throw new Error("session is already running");
     }
@@ -67,7 +85,7 @@ export class Session {
     this.finished = new Promise<void>((resolve) => {
       finish = resolve;
     });
-    this.messages.push({ role: "user", content: userText });
+    this.messages.push({ role: "user", content: userContent(userText, attachments) });
     this.abort = new AbortController();
     this.emit({ kind: "turn-started" });
 

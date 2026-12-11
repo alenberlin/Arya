@@ -83,3 +83,35 @@ it("does not emit terminal completion until an in-flight tool has settled", asyn
   await run;
   expect(events.at(-1)).toMatchObject({ kind: "turn-finished", finishReason: "aborted" });
 });
+
+it("sends a message's pictures and documents to the model with its text", async () => {
+  let sent: unknown;
+  stream.mockImplementation((options) => {
+    sent = structuredClone(options.messages);
+    return {
+      fullStream: (async function* () {})(),
+      finishReason: Promise.resolve("stop"),
+      totalUsage: Promise.resolve({}),
+      response: Promise.resolve({ messages: [] }),
+    };
+  });
+  const session = new Session(
+    config,
+    () => {},
+    async () => "",
+  );
+  await session.run("What is in these?", [
+    { kind: "document", name: "plan.pdf", text: 'Attached document "plan.pdf": Step one.' },
+    { kind: "image", name: "screen.png", mediaType: "image/png", data: "UE5H" },
+  ]);
+  expect(sent).toEqual([
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "What is in these?" },
+        { type: "text", text: 'Attached document "plan.pdf": Step one.' },
+        { type: "image", image: "UE5H", mediaType: "image/png" },
+      ],
+    },
+  ]);
+});

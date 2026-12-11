@@ -1,5 +1,6 @@
 import { memo, useMemo } from "react";
 import type { AgentMessage, ToolInfo } from "../lib/agent";
+import { type AttachmentSummary, SentAttachments } from "../ui/attachments";
 import { AgentIcon, CheckIcon } from "../ui/icons";
 
 interface MessageViewProps {
@@ -30,6 +31,7 @@ export const MessageView = memo(function MessageView({
     reasoning?: string | null;
     tools?: ToolInfo[];
     finishReason?: string;
+    attachments?: AttachmentSummary[];
   }>(() => {
     try {
       return JSON.parse(message.contentJson);
@@ -41,7 +43,10 @@ export const MessageView = memo(function MessageView({
   if (message.role === "user") {
     return (
       <div style={{ marginBottom: 22 }}>
-        <div className="msg-user">{content.text}</div>
+        <div className="msg-user">
+          <SentAttachments attachments={content.attachments ?? []} />
+          {content.text}
+        </div>
       </div>
     );
   }

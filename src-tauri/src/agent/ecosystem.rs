@@ -386,6 +386,7 @@ pub async fn run_due_routines(app: &AppHandle, pool: &SqlitePool, runtime: &Agen
             runtime,
             session_id.clone(),
             routine.prompt.clone(),
+            Vec::new(),
         )
         .await;
         // Only a delivery failure ends the run here. On success it stays

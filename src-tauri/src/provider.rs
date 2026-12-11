@@ -76,13 +76,15 @@ pub fn chat_ex(
 }
 
 /// Like [`chat_ex`] without `format`, streaming: `on_delta` receives each
-/// piece of the reply as the local model writes it. Local Ollama models only.
+/// piece of the reply as the local model writes it, and `images` (base64)
+/// go with the user message. Local Ollama models only.
 #[allow(clippy::too_many_arguments)]
 pub fn chat_stream(
     qualified_model: &str,
     ollama_url: &str,
     system: &str,
     user: &str,
+    images: &[String],
     temperature: f32,
     timeout: Duration,
     num_ctx: Option<u32>,
@@ -97,6 +99,7 @@ pub fn chat_stream(
         model,
         system,
         user,
+        images,
         temperature,
         timeout,
         num_ctx,

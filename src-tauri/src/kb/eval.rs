@@ -995,6 +995,7 @@ mod runner {
                     history: &[],
                     model: Some(model.clone()),
                     mode: None,
+                    attachments: &[],
                 };
                 match answer_traced(&pool, &question, reranker.clone(), &mut |_| {}) {
                     Ok(trace) => {

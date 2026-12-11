@@ -145,11 +145,11 @@ describe("knowledge answers", () => {
     });
     render(<KbChat collectionId="c" embedderAvailable hasReadyDocs />);
     await ask("Plan a menu");
-    expect(mocks.ask).toHaveBeenLastCalledWith("s", "Plan a menu", undefined, undefined);
+    expect(mocks.ask).toHaveBeenLastCalledWith("s", "Plan a menu", undefined, undefined, []);
     fireEvent.change(screen.getByLabelText("Answer mode"), { target: { value: "apply" } });
     mocks.ask.mockClear();
     await ask("Plan a menu");
-    expect(mocks.ask).toHaveBeenLastCalledWith("s", "Plan a menu", undefined, "apply");
+    expect(mocks.ask).toHaveBeenLastCalledWith("s", "Plan a menu", undefined, "apply", []);
   });
 
   it("styles Arya's own work apart from what the books say", async () => {

@@ -131,6 +131,7 @@ pub fn install(handle: tauri::AppHandle) {
                     &runtime,
                     session.id.clone(),
                     prompt,
+                    Vec::new(),
                 )
                 .await
                 .map(|_| session.id)

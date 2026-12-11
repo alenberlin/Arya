@@ -138,10 +138,11 @@ export const commands = {
 	agentListSessions: () => typedError<AgentSession[], AryaError>(__TAURI_INVOKE("agent_list_sessions")),
 	agentGetMessages: (sessionId: string) => typedError<AgentMessage[], AryaError>(__TAURI_INVOKE("agent_get_messages", { sessionId })),
 	/**
-	 *  Sends a user message; ensures the sidecar session exists (restores
-	 *  history after an app restart), persists the user turn, and starts the run.
+	 *  Sends a user message with any files attached to it; ensures the sidecar
+	 *  session exists (restores history after an app restart), persists the user
+	 *  turn, and starts the run.
 	 */
-	agentSend: (sessionId: string, text: string) => typedError<null, AryaError>(__TAURI_INVOKE("agent_send", { sessionId, text })),
+	agentSend: (sessionId: string, text: string, attachments: ChatAttachment[] | null) => typedError<null, AryaError>(__TAURI_INVOKE("agent_send", { sessionId, text, attachments })),
 	agentSteer: (sessionId: string, text: string) => typedError<null, AryaError>(__TAURI_INVOKE("agent_steer", { sessionId, text })),
 	agentCancel: (sessionId: string) => typedError<null, AryaError>(__TAURI_INVOKE("agent_cancel", { sessionId })),
 	agentResolveApproval: (sessionId: string, callId: string, decision: string) => typedError<null, AryaError>(__TAURI_INVOKE("agent_resolve_approval", { sessionId, callId, decision })),
@@ -213,7 +214,7 @@ export const commands = {
 /**  What do the books say? */
 "lookup" | 
 /**  Use the books' principles to make something new. */
-"apply" | null) => typedError<KbAnswer, AryaError>(__TAURI_INVOKE("kb_ask", { sessionId, query, model, mode })),
+"apply" | null, attachments: ChatAttachment[] | null) => typedError<KbAnswer, AryaError>(__TAURI_INVOKE("kb_ask", { sessionId, query, model, mode, attachments })),
 	/**  Literal title+content search across all node kinds (F14). Works offline. */
 	searchAll: (query: string, limit: number | null) => typedError<TextHit[], AryaError>(__TAURI_INVOKE("search_all", { query, limit })),
 	/**  Assemble the Galaxy graph for the whole workspace (F10). */
@@ -384,7 +385,43 @@ export type Attachment = {
 	createdAt: string,
 };
 
+/**  What an attachment is to the model. */
+export type AttachmentKind = 
+/**  Shown to the model as a picture. */
+"image" | 
+/**  Read into text, which goes along with the message. */
+"document";
+
+/**
+ *  What a saved message keeps of an attachment: enough to show it in the
+ *  history, never the file's contents.
+ */
+export type AttachmentSummary = {
+	name: string,
+	kind: AttachmentKind,
+	thumbnail?: string | null,
+};
+
 export type CalendarAccess = "granted" | "denied" | "not-determined";
+
+/**  An attachment as the composer sends it. */
+export type ChatAttachment = {
+	/**  The file's name as the user knows it. */
+	name: string,
+	kind: AttachmentKind,
+	/**
+	 *  `image/png` or `image/jpeg` for an image; informational for a document,
+	 *  whose type is taken from its extension.
+	 */
+	mediaType: string,
+	/**  The file's bytes, base64 (standard alphabet). */
+	data: string,
+	/**
+	 *  A small `data:image/…;base64,` preview kept with the message so the
+	 *  chat history can show it; images only.
+	 */
+	thumbnail?: string | null,
+};
 
 /**  A source backing an assistant answer, keyed by its inline `[D#]` tag. */
 export type Citation = {
@@ -707,6 +744,8 @@ export type KbMessage = {
 	role: string,
 	content: string,
 	citations: Citation[],
+	/**  Files attached to a question (empty for answers). */
+	attachments: AttachmentSummary[],
 	createdAt: string,
 };
 

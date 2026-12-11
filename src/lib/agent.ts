@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { ChatAttachment } from "./bindings";
 import { commands, run } from "./ipc";
 
 export interface AgentSession {
@@ -54,8 +55,13 @@ export const agentCreateSession = (model: string, mode?: string) =>
 export const agentListSessions = () => invoke<AgentSession[]>("agent_list_sessions");
 export const agentGetMessages = (sessionId: string) =>
   invoke<AgentMessage[]>("agent_get_messages", { sessionId });
-export const agentSend = (sessionId: string, text: string) =>
-  invoke<void>("agent_send", { sessionId, text });
+/** Sends a message, with any files attached to it, to an agent session. */
+export const agentSend = (sessionId: string, text: string, attachments?: ChatAttachment[]) =>
+  invoke<void>("agent_send", {
+    sessionId,
+    text,
+    attachments: attachments?.length ? attachments : null,
+  });
 export const agentSteer = (sessionId: string, text: string) =>
   invoke<void>("agent_steer", { sessionId, text });
 export const agentCancel = (sessionId: string) => invoke<void>("agent_cancel", { sessionId });

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AnswerMode } from "./bindings";
+import type { AnswerMode, AttachmentSummary, ChatAttachment } from "./bindings";
 import { commands, run } from "./ipc";
 
 export type { AnswerMode };
@@ -216,6 +216,8 @@ export interface KbMessage {
   role: "user" | "assistant";
   content: string;
   citations: KbCitation[];
+  /** Files attached to a question; absent in test fixtures and empty on answers. */
+  attachments?: AttachmentSummary[];
   createdAt: string;
 }
 
@@ -237,8 +239,20 @@ export const kbGetMessages = (sessionId: string) =>
   invoke<KbMessage[]>("kb_get_messages", { sessionId });
 
 /**
- * Asks a grounded question in a session. Without `mode`, the backend's
- * classifier picks Lookup or Apply.
+ * Asks a grounded question in a session, with any files attached to it.
+ * Without `mode`, the backend's classifier picks Lookup or Apply.
  */
-export const kbAsk = (sessionId: string, query: string, model?: string, mode?: AnswerMode) =>
-  invoke<KbAnswer>("kb_ask", { sessionId, query, model: model ?? null, mode: mode ?? null });
+export const kbAsk = (
+  sessionId: string,
+  query: string,
+  model?: string,
+  mode?: AnswerMode,
+  attachments?: ChatAttachment[],
+) =>
+  invoke<KbAnswer>("kb_ask", {
+    sessionId,
+    query,
+    model: model ?? null,
+    mode: mode ?? null,
+    attachments: attachments?.length ? attachments : null,
+  });
