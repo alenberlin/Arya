@@ -1,4 +1,11 @@
-import { type ModelMessage, stepCountIs, streamText, type Tool, type UserContent } from "ai";
+import {
+  APICallError,
+  type ModelMessage,
+  stepCountIs,
+  streamText,
+  type Tool,
+  type UserContent,
+} from "ai";
 import { ApprovalBroker } from "./approvals.js";
 import { ToolExecution } from "./execution.js";
 import type { McpManager } from "./mcp.js";
@@ -45,6 +52,28 @@ export function userContent(text: string, attachments: MessageAttachment[]): Use
     }
   }
   return parts;
+}
+
+/**
+ * The error event for a failed turn. A chat model Ollama does not have is
+ * named, so the user knows to pick another; every other failure stays
+ * generic (see `EventPrivacy`), since provider text can echo credentials.
+ */
+export function failureEvent(error: unknown, model: string): AgentEvent {
+  const ollamaModel = model.startsWith("ollama:") ? model.slice("ollama:".length) : null;
+  if (
+    ollamaModel &&
+    APICallError.isInstance(error) &&
+    error.statusCode === 404 &&
+    / not found/.test(error.message)
+  ) {
+    return {
+      kind: "error",
+      message: `The model ${ollamaModel} isn't installed in Ollama. Pick another model under Chats and send again.`,
+      safe: true,
+    };
+  }
+  return { kind: "error", message: String(error) };
 }
 
 /** One agent conversation bound to a model, workspace, and approval broker. */
@@ -124,6 +153,9 @@ export class Session {
       searchWorkspace: this.searchWorkspace,
     });
     let textSegment = "";
+    // The stream reports why a request failed; the turn's final results then
+    // reject as well, and that second error must not replace the first.
+    let streamFailed = false;
     // Complete segments prevent a credential split over token deltas escaping redaction.
     const flushText = () => {
       if (textSegment) this.emit({ kind: "text-delta", delta: textSegment });
@@ -195,7 +227,8 @@ export class Session {
             });
             break;
           case "error":
-            this.emit({ kind: "error", message: String(part.error) });
+            streamFailed = true;
+            this.emit(failureEvent(part.error, this.config.model));
             break;
           default:
             break;
@@ -224,7 +257,7 @@ export class Session {
           finishReason: "aborted",
         };
       } else {
-        this.emit({ kind: "error", message: String(error) });
+        if (!streamFailed) this.emit(failureEvent(error, this.config.model));
         terminal = {
           kind: "turn-finished",
           inputTokens: 0,

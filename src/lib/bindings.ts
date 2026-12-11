@@ -142,7 +142,7 @@ export const commands = {
 	 *  session exists (restores history after an app restart), persists the user
 	 *  turn, and starts the run.
 	 */
-	agentSend: (sessionId: string, text: string, attachments: ChatAttachment[] | null) => typedError<null, AryaError>(__TAURI_INVOKE("agent_send", { sessionId, text, attachments })),
+	agentSend: (sessionId: string, text: string, attachments: ChatAttachment[] | null, model: string | null) => typedError<null, AryaError>(__TAURI_INVOKE("agent_send", { sessionId, text, attachments, model })),
 	agentSteer: (sessionId: string, text: string) => typedError<null, AryaError>(__TAURI_INVOKE("agent_steer", { sessionId, text })),
 	agentCancel: (sessionId: string) => typedError<null, AryaError>(__TAURI_INVOKE("agent_cancel", { sessionId })),
 	agentResolveApproval: (sessionId: string, callId: string, decision: string) => typedError<null, AryaError>(__TAURI_INVOKE("agent_resolve_approval", { sessionId, callId, decision })),

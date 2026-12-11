@@ -224,7 +224,11 @@ pub async fn agent_send(
     session_id: String,
     text: String,
     attachments: Option<Vec<ChatAttachment>>,
+    model: Option<String>,
 ) -> crate::error::AryaResult<()> {
+    if let Some(model) = model {
+        switch_model(&pool, &runtime, &session_id, &model).await?;
+    }
     let attachments = attachments.unwrap_or_default();
     let prepared = if attachments.is_empty() {
         Vec::new()
@@ -245,6 +249,68 @@ pub async fn agent_send(
         .map_err(crate::error::AryaError::from_display)??
     };
     agent_send_inner(&app, &pool, &runtime, session_id, text, prepared).await
+}
+
+/// Longest provider-qualified model id a chat may store.
+const MAX_MODEL_ID: usize = 256;
+
+/// Points a chat at `model` (provider-qualified, e.g. `ollama:gemma4`).
+/// Returns whether it changed. Used when a chat's own model is no longer
+/// available, so its conversation can continue with another.
+///
+/// # Errors
+/// When the id names no provider, is too long, or the chat does not exist.
+pub async fn set_session_model(
+    pool: &SqlitePool,
+    session_id: &str,
+    model: &str,
+) -> crate::error::AryaResult<bool> {
+    let model = model.trim();
+    let named = model
+        .split_once(':')
+        .is_some_and(|(provider, name)| !provider.is_empty() && !name.is_empty());
+    if !named || model.len() > MAX_MODEL_ID {
+        return Err("choose a model from the list".into());
+    }
+    let current: Option<String> =
+        sqlx::query_scalar("SELECT model FROM agent_sessions WHERE id = ?1")
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(crate::error::AryaError::from_display)?;
+    match current {
+        None => Err("that chat no longer exists".into()),
+        Some(current) if current == model => Ok(false),
+        Some(_) => {
+            sqlx::query("UPDATE agent_sessions SET model = ?2 WHERE id = ?1")
+                .bind(session_id)
+                .bind(model)
+                .execute(pool)
+                .await
+                .map_err(crate::error::AryaError::from_display)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Switches a chat's model before a send. The sidecar keeps each chat's
+/// conversation bound to the model it started with, so a changed chat is
+/// ended there; the send then restarts it from history on the new model.
+async fn switch_model(
+    pool: &SqlitePool,
+    runtime: &AgentRuntime,
+    session_id: &str,
+    model: &str,
+) -> crate::error::AryaResult<()> {
+    if set_session_model(pool, session_id, model).await? {
+        let mode: String = sqlx::query_scalar("SELECT mode FROM agent_sessions WHERE id = ?1")
+            .bind(session_id)
+            .fetch_one(pool)
+            .await
+            .map_err(crate::error::AryaError::from_display)?;
+        runtime.end_session_if_running(WriteMode::parse(&mode), session_id);
+    }
+    Ok(())
 }
 
 /// The stored form of a user turn: its text and, when files were attached,
@@ -547,6 +613,54 @@ mod tests {
             content_json: json!({ "text": text, "tools": [] }).to_string(),
             created_at: "2026-01-01".into(),
         }
+    }
+
+    async fn session_with_model(pool: &SqlitePool, model: &str) {
+        sqlx::query(
+            "INSERT INTO agent_sessions (id, title, model, mode, created_at, updated_at)
+             VALUES ('s1', 'Old chat', ?1, 'sandboxed', 'now', 'now')",
+        )
+        .bind(model)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn model_of(pool: &SqlitePool) -> String {
+        sqlx::query_scalar("SELECT model FROM agent_sessions WHERE id = 's1'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_chat_moves_to_another_model_when_its_own_is_gone() {
+        let pool = test_pool().await;
+        session_with_model(&pool, "ollama:hf.co/gone/Ornith:Q4_K_M").await;
+
+        let changed = set_session_model(&pool, "s1", "ollama:gemma4:26b-a4b")
+            .await
+            .unwrap();
+
+        assert!(changed);
+        assert_eq!(model_of(&pool).await, "ollama:gemma4:26b-a4b");
+        assert!(!set_session_model(&pool, "s1", "ollama:gemma4:26b-a4b")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_chat_model_must_name_its_provider() {
+        let pool = test_pool().await;
+        session_with_model(&pool, "ollama:gemma4:26b-a4b").await;
+
+        for bad in ["", "  ", "gemma4", &"ollama:x".repeat(100)] {
+            assert!(set_session_model(&pool, "s1", bad).await.is_err(), "{bad}");
+        }
+        assert!(set_session_model(&pool, "missing", "ollama:gemma4:26b-a4b")
+            .await
+            .is_err());
+        assert_eq!(model_of(&pool).await, "ollama:gemma4:26b-a4b");
     }
 
     #[test]

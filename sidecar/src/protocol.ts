@@ -67,7 +67,13 @@ export type AgentEvent =
       externalActionsMayContinue?: boolean;
     }
   | { kind: "steered"; text: string }
-  | { kind: "error"; message: string };
+  | {
+      kind: "error";
+      message: string;
+      /** The message names only a known cause and the user's own settings, so
+       * it may be shown as is; any other error text is replaced. */
+      safe?: boolean;
+    };
 
 export interface SessionConfig {
   sessionId: string;

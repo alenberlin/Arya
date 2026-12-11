@@ -90,8 +90,10 @@ export class EventPrivacy {
     }
     if (event.kind === "error")
       return {
-        ...event,
-        message: "Agent operation failed. Check the provider or tool configuration and retry.",
+        kind: "error",
+        message: event.safe
+          ? this.text(event.message)
+          : "Agent operation failed. Check the provider or tool configuration and retry.",
       };
     if (event.kind === "text-delta" || event.kind === "reasoning-delta")
       return { ...event, delta: this.text(event.delta) };

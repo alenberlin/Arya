@@ -99,6 +99,10 @@ export function AgentPanel({
   const creatingRef = useRef(false);
   const [creating, setCreating] = useState(false);
   const busy = running || creating;
+  // A chat keeps the model it started with. Once that model is gone (removed
+  // from Ollama, or a cloud key taken away), sends go to the picked model.
+  const modelGone =
+    active !== null && modelsLoaded && models.length > 0 && !models.includes(active.model);
 
   // Grow the composer with its content — from a five-row floor (CSS min-height)
   // up to a cap, past which it scrolls — so pasting or writing several lines
@@ -404,11 +408,18 @@ export function AgentPanel({
         }
       }
       const created = !active;
+      const switchTo = modelGone ? model : undefined;
       await agentSend(
         sessionId,
         text,
         attached.map((item) => item.attachment),
+        switchTo,
       );
+      if (switchTo) {
+        const switched = sessionId;
+        setActive((a) => (a && a.id === switched ? { ...a, model: switchTo } : a));
+        void refreshSessions();
+      }
       // The shell names a new chat after its first message as it sends it, so
       // the list (and the open chat's header) is read once that is done.
       if (created) void showRenamed(sessionId);
@@ -438,8 +449,9 @@ export function AgentPanel({
   );
 
   const tier = model ? modelPrivacy(model) : null;
-  // The open chat's own model decides where its prompts go.
-  const chatModel = active?.model ?? model;
+  // The open chat's own model decides where its prompts go, unless it is gone
+  // and the next message moves the chat to the picked one.
+  const chatModel = active && !modelGone ? active.model : model;
   const privacy = chatModel ? promptPrivacyNote(chatModel, ollamaUrl) : null;
 
   return (
@@ -624,6 +636,17 @@ export function AgentPanel({
                 Stop
               </button>
             </div>
+          ) : null}
+          {modelGone && active ? (
+            <p
+              role="status"
+              aria-label="chat model unavailable"
+              className="banner banner-info"
+              style={{ margin: "0 0 10px" }}
+            >
+              This chat's model, {active.model}, isn't available any more. Your next message
+              continues it with {model}.
+            </p>
           ) : null}
           <form
             onSubmit={(e) => {

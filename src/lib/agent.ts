@@ -59,11 +59,21 @@ export const agentListSessions = () => invoke<AgentSession[]>("agent_list_sessio
 export const agentGetMessages = (sessionId: string) =>
   invoke<AgentMessage[]>("agent_get_messages", { sessionId });
 /** Sends a message, with any files attached to it, to an agent session. */
-export const agentSend = (sessionId: string, text: string, attachments?: ChatAttachment[]) =>
+/**
+ * Sends a message to a chat. `model`, when given, first moves the chat to that
+ * model (used when the chat's own model is no longer available).
+ */
+export const agentSend = (
+  sessionId: string,
+  text: string,
+  attachments?: ChatAttachment[],
+  model?: string,
+) =>
   invoke<void>("agent_send", {
     sessionId,
     text,
     attachments: attachments?.length ? attachments : null,
+    ...(model ? { model } : {}),
   });
 export const agentSteer = (sessionId: string, text: string) =>
   invoke<void>("agent_steer", { sessionId, text });

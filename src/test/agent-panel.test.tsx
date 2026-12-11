@@ -9,6 +9,8 @@ const backend: {
   ollamaUrl: string;
   sessions: AgentSession[];
   sent: string[];
+  /** The model each send asked the chat to switch to, if any. */
+  switchedTo: (string | undefined)[];
   deleted: string[];
   failRead: boolean;
   /** Chats created through agent_create_session. */
@@ -22,6 +24,7 @@ const backend: {
   ollamaUrl: "http://127.0.0.1:11434",
   sessions: [],
   sent: [],
+  switchedTo: [],
   deleted: [],
   failRead: false,
   created: 0,
@@ -61,6 +64,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         return [];
       case "agent_send":
         backend.sent.push(String(args?.text));
+        backend.switchedTo.push(args?.model as string | undefined);
         if (backend.titleOnSend) {
           backend.sessions = backend.sessions.map((s) =>
             s.id === args?.sessionId ? { ...s, title: String(args?.text) } : s,
@@ -121,6 +125,7 @@ describe("AgentPanel", () => {
     backend.ollamaUrl = "http://127.0.0.1:11434";
     backend.sessions = [];
     backend.sent = [];
+    backend.switchedTo = [];
     backend.deleted = [];
     backend.failRead = false;
     backend.created = 0;
@@ -559,5 +564,44 @@ describe("AgentPanel", () => {
     });
     expect(screen.getByText("“deload week”")).toBeInTheDocument();
     expect(screen.queryByText(/omitted from history/)).toBeNull();
+  });
+  // A chat stays on the model it started with. When that model was removed
+  // from Ollama, every send failed with a generic error and no way forward.
+  it("continues a chat whose model is gone with the model picked under Chats", async () => {
+    const user = userEvent.setup();
+    backend.sessions = [chat(1, "ollama:ornith-1.0-35b")];
+    renderPanel();
+    await openChat(user, "Chat 1");
+
+    const notice = await screen.findByRole("status", { name: "chat model unavailable" });
+    expect(notice).toHaveTextContent(
+      "This chat's model, ollama:ornith-1.0-35b, isn't available any more. Your next message continues it with ollama:llama3.2.",
+    );
+    await user.selectOptions(screen.getByLabelText("agent model"), "openai:gpt-5-mini");
+    expect(notice).toHaveTextContent("continues it with openai:gpt-5-mini.");
+    // The footer describes where the next message actually goes.
+    expect(screen.getByText(/Cloud model/)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("agent composer"), "keep going{Enter}");
+
+    await waitFor(() => expect(backend.sent).toEqual(["keep going"]));
+    expect(backend.switchedTo).toEqual(["openai:gpt-5-mini"]);
+    await waitFor(() =>
+      expect(screen.queryByRole("status", { name: "chat model unavailable" })).toBeNull(),
+    );
+    expect(screen.getByText(/openai:gpt-5-mini · default/)).toBeInTheDocument();
+  });
+
+  it("leaves a chat on its own model while that model is available", async () => {
+    const user = userEvent.setup();
+    backend.sessions = [chat(1)];
+    renderPanel();
+    await openChat(user, "Chat 1");
+
+    await user.type(screen.getByLabelText("agent composer"), "hello{Enter}");
+
+    await waitFor(() => expect(backend.sent).toEqual(["hello"]));
+    expect(backend.switchedTo).toEqual([undefined]);
+    expect(screen.queryByRole("status", { name: "chat model unavailable" })).toBeNull();
   });
 });
