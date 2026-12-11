@@ -51,7 +51,9 @@ function fileDrop(files: File[]): Event {
 /** Renders the surface; the first collection opens on its own. */
 async function openCollection() {
   const { unmount } = render(<KnowledgeBasePanel />);
-  const toggle = await screen.findByRole("button", { name: /(Hide|Show) documents/ });
+  const toggle = await screen.findByRole("button", {
+    name: /(Hide|Show) documents|Back to chat/,
+  });
   return { toggle, unmount };
 }
 
@@ -137,6 +139,62 @@ describe("documents drawer at the minimum window width", () => {
     expect(css).toMatch(
       /@media \(min-width: 1280px\) \{[^@]*\.kb-docs-col \{[^}]*position: static;/,
     );
+  });
+});
+
+describe("documents drawer over a narrow window", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.innerWidth = 1000;
+  });
+
+  // The drawer covers the chat below the wide layout; a remembered "open"
+  // used to reopen it on every visit, so the chat never showed.
+  it("opens on the chat even after the documents were left open", async () => {
+    localStorage.setItem("arya-kb-docs-collapsed", "false");
+    const { toggle } = await openCollection();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(docsPanel()).toHaveClass("collapsed");
+  });
+
+  it("names the way back to the chat while the drawer is open", async () => {
+    const { toggle } = await openCollection();
+    expect(toggle).toHaveTextContent("Show documents");
+    await userEvent.click(toggle);
+    expect(toggle).toHaveTextContent("Back to chat");
+    // Opening the overlay is not a layout preference to carry over.
+    expect(localStorage.getItem("arya-kb-docs-collapsed")).toBeNull();
+    await userEvent.click(toggle);
+    expect(docsPanel()).toHaveClass("collapsed");
+  });
+});
+
+// Backdrops are <button>s. Without the `bare` opt-out the app-wide button
+// style made each one a 34px strip at the top of the window, so a click
+// anywhere else could not close a menu, the drawer or a dialog.
+describe("click-outside layers", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.innerWidth = 1000;
+  });
+
+  it("opt out of the button look so they cover the window", async () => {
+    const { toggle } = await openCollection();
+    await userEvent.click(toggle);
+    expect(screen.getByRole("button", { name: "Close documents" })).toHaveClass("bare");
+
+    await userEvent.click(screen.getByRole("button", { name: "Options for Fitness" }));
+    const closeMenu = screen.getByRole("button", { name: "Close menu" });
+    expect(closeMenu).toHaveClass("bare");
+    await userEvent.click(closeMenu);
+    expect(screen.queryByRole("button", { name: "Rename" })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Options for Fitness" }));
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const closeDialog = screen.getByRole("button", { name: "Close dialog" });
+    expect(closeDialog).toHaveClass("bare");
+    await userEvent.click(closeDialog);
+    expect(screen.queryByRole("button", { name: "Close dialog" })).not.toBeInTheDocument();
   });
 });
 

@@ -71,7 +71,7 @@ export function Modal({
     <div className="modal-root">
       <button
         type="button"
-        className="modal-backdrop"
+        className="modal-backdrop bare"
         aria-label="Close dialog"
         onClick={onClose}
       />

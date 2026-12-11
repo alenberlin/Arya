@@ -150,6 +150,17 @@ describe("app shell", () => {
     expect(screen.getByRole("button", { name: "Agent" })).not.toHaveAttribute("aria-current");
   });
 
+  it("closes the account menu from a click anywhere outside it", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /^Account/ }));
+    // Without `bare` the global button style shrinks the layer to a 34px strip.
+    const outside = screen.getByRole("button", { name: "Close menu" });
+    expect(outside).toHaveClass("bare");
+    await user.click(outside);
+    expect(screen.queryByRole("button", { name: "Close menu" })).not.toBeInTheDocument();
+  });
+
   it("starts a recording and opens its note", async () => {
     const user = userEvent.setup();
     render(<App />);

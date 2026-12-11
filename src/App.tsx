@@ -368,7 +368,7 @@ export function App() {
               <>
                 <button
                   type="button"
-                  className="menu-backdrop"
+                  className="menu-backdrop bare"
                   aria-label="Close menu"
                   onClick={() => setUserMenuOpen(false)}
                 />

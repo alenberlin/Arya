@@ -19,8 +19,6 @@ const DOCS_COLLAPSED_KEY = "arya-kb-docs-collapsed";
  * are a drawer over it, so the chat keeps the full width (matches app.css). */
 export const KB_WIDE_LAYOUT_PX = 1280;
 
-/** Whether the documents start hidden: the stored choice, else open only for an
- * empty collection (adding documents is all there is to do) or a wide window. */
 /** Whether `element` is on screen: the app hides inactive tabs with
  * `display: none` on a wrapper, keeping them mounted. */
 function isRendered(element: HTMLElement | null): boolean {
@@ -30,10 +28,28 @@ function isRendered(element: HTMLElement | null): boolean {
   return element !== null;
 }
 
+function isWideLayout(): boolean {
+  return window.innerWidth >= KB_WIDE_LAYOUT_PX;
+}
+
+/** Whether the documents start hidden. Below the wide layout they are a drawer
+ * over the chat, so a visit opens on the chat unless the collection is empty
+ * (adding documents is all there is to do). Beside the chat, the stored choice
+ * wins and they start open. */
 function initiallyCollapsed(documentCount: number): boolean {
-  const stored = localStorage.getItem(DOCS_COLLAPSED_KEY);
-  if (stored !== null) return stored === "true";
-  return documentCount > 0 && window.innerWidth < KB_WIDE_LAYOUT_PX;
+  if (!isWideLayout()) return documentCount > 0;
+  return localStorage.getItem(DOCS_COLLAPSED_KEY) === "true";
+}
+
+/** Whether the documents sit beside the chat, following window resizes. */
+function useWideLayout(): boolean {
+  const [wide, setWide] = useState(isWideLayout);
+  useEffect(() => {
+    const onResize = () => setWide(isWideLayout());
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  return wide;
 }
 
 /**
@@ -266,7 +282,7 @@ export function KnowledgeBasePanel({
         <>
           <button
             type="button"
-            className="menu-backdrop"
+            className="menu-backdrop bare"
             aria-label="Close menu"
             onClick={() => setMenuFor(null)}
           />
@@ -346,6 +362,7 @@ function CollectionDetail({
   revealDocs?: number;
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const wide = useWideLayout();
   const [docsCollapsed, setDocsCollapsed] = useState(() =>
     initiallyCollapsed(collection.documentCount),
   );
@@ -358,20 +375,27 @@ function CollectionDetail({
     if (revealDocs > 0) setDocsCollapsed(false);
   }, [revealDocs]);
 
-  const collapseDocs = useCallback((next: boolean) => {
-    localStorage.setItem(DOCS_COLLAPSED_KEY, String(next));
-    setDocsCollapsed(next);
-  }, []);
+  // Only the side-by-side layout is a preference worth keeping; the drawer is
+  // a passing overlay.
+  const collapseDocs = useCallback(
+    (next: boolean) => {
+      if (wide) localStorage.setItem(DOCS_COLLAPSED_KEY, String(next));
+      setDocsCollapsed(next);
+    },
+    [wide],
+  );
+  // While the drawer is open it covers the chat, so the toggle is the way back.
+  const backToChat = !docsCollapsed && !wide;
 
   // Escape closes the drawer when it covers the chat.
   useEffect(() => {
     if (docsCollapsed) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && window.innerWidth < KB_WIDE_LAYOUT_PX) collapseDocs(true);
+      if (e.key === "Escape" && !wide) collapseDocs(true);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [docsCollapsed, collapseDocs]);
+  }, [docsCollapsed, wide, collapseDocs]);
 
   return (
     <div className="kb-collection-detail">
@@ -387,12 +411,18 @@ function CollectionDetail({
           className="btn-sm btn-ghost kb-docs-toggle"
           aria-expanded={!docsCollapsed}
           aria-controls="kb-docs-panel"
-          title={docsCollapsed ? "Show the documents panel" : "Hide the documents panel"}
+          title={
+            backToChat
+              ? "Close the documents and return to the chat"
+              : docsCollapsed
+                ? "Show the documents panel"
+                : "Hide the documents panel"
+          }
           onClick={() => collapseDocs(!docsCollapsed)}
         >
           <PanelLeftIcon />
-          {docsCollapsed ? "Show documents" : "Hide documents"}
-          {collection.documentCount > 0 ? (
+          {backToChat ? "Back to chat" : docsCollapsed ? "Show documents" : "Hide documents"}
+          {collection.documentCount > 0 && !backToChat ? (
             <span className="kb-docs-count">{collection.documentCount}</span>
           ) : null}
         </button>
@@ -403,7 +433,7 @@ function CollectionDetail({
         {docsCollapsed ? null : (
           <button
             type="button"
-            className="kb-docs-backdrop"
+            className="kb-docs-backdrop bare"
             aria-label="Close documents"
             tabIndex={-1}
             onClick={() => collapseDocs(true)}
