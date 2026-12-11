@@ -37,7 +37,16 @@ import { RecentDictations } from "./RecentDictations";
 
 /** Dictation settings (hotkey, style, mic, voice profiles, dictionary) beside a
  * recent-dictations column. */
-export function DictationPanel({ active = true }: { active?: boolean } = {}) {
+export function DictationPanel({
+  active = true,
+  openId,
+  onOpenConsumed,
+}: {
+  active?: boolean;
+  /** A history entry to reveal, from a Search or Galaxy result; cleared via `onOpenConsumed`. */
+  openId?: string | null;
+  onOpenConsumed?: () => void;
+} = {}) {
   const [settings, setSettings] = useState<DictationSettings | null>(null);
   const [status, setStatus] = useState<DictationStatus | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
@@ -145,6 +154,27 @@ export function DictationPanel({ active = true }: { active?: boolean } = {}) {
       if (generation === historyGeneration.current) setHistoryLoading(false);
     }
   }, []);
+
+  // The entry a Search or Galaxy result asked for. History is paged, so older
+  // pages load until it appears or the history runs out.
+  const [focusId, setFocusId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!openId) return;
+    onOpenConsumed?.();
+    setFocusId(openId);
+    // Start from a fresh first page; the entry may be newer than the list held.
+    void refreshHistory();
+  }, [openId, onOpenConsumed, refreshHistory]);
+  useEffect(() => {
+    if (!focusId || historyLoading) return;
+    if (history.some((item) => item.id === focusId)) return;
+    if (hasMoreHistory && !historyError) {
+      void refreshHistory(true);
+      return;
+    }
+    setFocusId(null);
+    if (!historyError) setNotice("That dictation is no longer in your history.");
+  }, [focusId, history, hasMoreHistory, historyLoading, historyError, refreshHistory]);
 
   const wasActive = useRef(active);
   useEffect(() => {
@@ -308,6 +338,7 @@ export function DictationPanel({ active = true }: { active?: boolean } = {}) {
       onClearAll={() => setClearOpen(true)}
       onOpenMenu={openMenu}
       onCopy={copyText}
+      focusId={focusId}
       onRetranscribe={retranscribe}
       retranscribingId={retranscribingId}
     />

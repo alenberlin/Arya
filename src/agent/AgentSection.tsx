@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AgentIcon, McpIcon, RoutinesIcon, ShieldIcon } from "../ui/icons";
 import { AgentPanel } from "./AgentPanel";
 import { ApprovalTray } from "./ApprovalTray";
@@ -25,8 +25,21 @@ const VIEWS: {
  * the sidebar leads with the core surfaces (Notes, Dictation, …) and everything
  * agent-related is one click deep under a single "Agent" pillar (D5).
  */
-export function AgentSection() {
+export function AgentSection({
+  openSessionId,
+  onOpenConsumed,
+}: {
+  /** A chat to open, from a Search or Galaxy result; cleared via `onOpenConsumed`. */
+  openSessionId?: string | null;
+  onOpenConsumed?: () => void;
+} = {}) {
   const [view, setView] = useState<AgentView>("chat");
+
+  // A chat result must land in the chat view whichever sub-view was open.
+  useEffect(() => {
+    if (openSessionId) setView("chat");
+  }, [openSessionId]);
+
   return (
     <div className="agent-section">
       <div className="tabstrip agent-tabs" role="tablist" aria-label="agent sections">
@@ -46,7 +59,9 @@ export function AgentSection() {
       </div>
       <ApprovalTray />
       <div className="agent-section-body">
-        {view === "chat" ? <AgentPanel /> : null}
+        {view === "chat" ? (
+          <AgentPanel openSessionId={openSessionId} onOpenConsumed={onOpenConsumed} />
+        ) : null}
         {view === "routines" ? <RoutinesPanel /> : null}
         {view === "mcp" ? <McpPanel /> : null}
         {view === "security" ? <SecurityPanel /> : null}

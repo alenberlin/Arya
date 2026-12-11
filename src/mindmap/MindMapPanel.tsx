@@ -727,7 +727,14 @@ function MindMapCanvas({
 
 /** Mind Map (F11/M12): a list of maps beside the canvas. Select a node for
  * directional add-buttons; double-click to rename; right-click for shape/colour. */
-export function MindMapPanel() {
+export function MindMapPanel({
+  openId,
+  onOpenConsumed,
+}: {
+  /** A map to show, from a Search or Galaxy result; cleared via `onOpenConsumed`. */
+  openId?: string | null;
+  onOpenConsumed?: () => void;
+} = {}) {
   const [maps, setMaps] = useState<MindmapSummary[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -745,6 +752,14 @@ export function MindMapPanel() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    if (!openId) return;
+    setActiveId(openId);
+    // The map may be newer than the list loaded when this tab first mounted.
+    void refresh();
+    onOpenConsumed?.();
+  }, [openId, onOpenConsumed, refresh]);
 
   const onCreate = async () => {
     try {

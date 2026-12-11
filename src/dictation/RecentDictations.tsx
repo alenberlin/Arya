@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import type { DictationTranslation, HistoryItem } from "../lib/dictation";
 import { CheckIcon, CopyIcon } from "../ui/icons";
 import { PaneState } from "../ui/PaneState";
@@ -52,6 +53,8 @@ interface Props {
   onRetranscribe: (id: string) => void;
   /** The row being re-transcribed right now, if any. */
   retranscribingId: string | null;
+  /** A row opened from Search or Galaxy: scrolled into view and highlighted. */
+  focusId?: string | null;
 }
 
 /** The right-hand column of the Dictation screen: the recent-dictation history
@@ -71,7 +74,18 @@ export function RecentDictations({
   onCopy,
   onRetranscribe,
   retranscribingId,
+  focusId = null,
 }: Props) {
+  const listRef = useRef<HTMLUListElement>(null);
+  const focusPresent = focusId !== null && history.some((item) => item.id === focusId);
+  useEffect(() => {
+    if (!focusPresent || !focusId) return;
+    const rows = listRef.current?.querySelectorAll<HTMLElement>("li[data-id]") ?? [];
+    const row = Array.from(rows).find((el) => el.dataset.id === focusId);
+    // jsdom has no scrollIntoView; real WebKit always does.
+    row?.scrollIntoView?.({ block: "center" });
+  }, [focusId, focusPresent]);
+
   return (
     <div className="panel" style={{ width: 300, flex: "0 0 300px" }}>
       <div className="panel-head hstack spread">
@@ -93,11 +107,13 @@ export function RecentDictations({
             {notice}
           </p>
         ) : null}
-        <ul aria-label="dictation history" className="plain">
+        <ul ref={listRef} aria-label="dictation history" className="plain">
           {history.map((item) => (
             <li
               key={item.id}
-              className="card-sunken"
+              data-id={item.id}
+              aria-current={item.id === focusId ? "true" : undefined}
+              className={item.id === focusId ? "card-sunken is-focused" : "card-sunken"}
               style={{ margin: "4px 0", padding: 12 }}
               onContextMenu={(e) => {
                 e.preventDefault();

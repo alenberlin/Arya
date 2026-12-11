@@ -685,6 +685,10 @@ legend {
   padding: var(--sp-4) 18px;
   box-shadow: none;
 }
+/* A dictation opened from Search or Galaxy. */
+.card-sunken.is-focused {
+  box-shadow: 0 0 0 2px var(--accent);
+}
 .row {
   display: block;
   width: 100%;

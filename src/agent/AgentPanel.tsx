@@ -31,7 +31,14 @@ const FOLLOW_SLACK_PX = 48;
 
 /** Agent chat: sessions, streaming turns, steering. Tool approvals and the
  * per-chat running state live in {@link useAgentActivity}, which outlives this view. */
-export function AgentPanel() {
+export function AgentPanel({
+  openSessionId,
+  onOpenConsumed,
+}: {
+  /** A chat to open, from a Search or Galaxy result; cleared via `onOpenConsumed`. */
+  openSessionId?: string | null;
+  onOpenConsumed?: () => void;
+} = {}) {
   const { isRunning, setRunning, subscribe } = useAgentActivity();
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [models, setModels] = useState<string[]>([]);
@@ -92,6 +99,20 @@ export function AgentPanel() {
       setError(String(e));
     }
   }, []);
+
+  useEffect(() => {
+    if (!openSessionId) return;
+    onOpenConsumed?.();
+    // Read the list fresh: the chat may be newer than the one loaded on mount.
+    void agentListSessions()
+      .then((list) => {
+        setSessions(list);
+        const session = list.find((s) => s.id === openSessionId);
+        if (session) return openSession(session);
+        setError("That chat no longer exists.");
+      })
+      .catch((e) => setError(String(e)));
+  }, [openSessionId, onOpenConsumed, openSession]);
 
   // Auto-dismiss transient notices.
   useEffect(() => {

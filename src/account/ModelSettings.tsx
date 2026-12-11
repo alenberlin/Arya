@@ -261,7 +261,11 @@ const SPEECH_LABELS: Record<string, string> = {
   "whisper-tiny.en": "Tiny · English only",
 };
 
-function SpeechModelsCard() {
+/**
+ * Speech model downloads with progress and cancel. Shared by Account → Models
+ * and the onboarding "Try dictation" step, which cannot open Account yet.
+ */
+export function SpeechModelsCard() {
   const [error, setError] = useState<string | null>(null);
   const [models, setModels] = useState<SpeechModelStatus[]>([]);
   const [progress, setProgress] = useState<Record<string, number>>({});

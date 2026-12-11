@@ -11,6 +11,16 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (cmd === "dictation_status") {
       return { accessibilityTrusted: true, recording: false, inputDevices: ["Mic"] };
     }
+    if (cmd === "speech_models_status") {
+      return [
+        {
+          id: "whisper-base.en",
+          fileName: "ggml-base.en.bin",
+          approxBytes: 148_000_000,
+          downloaded: false,
+        },
+      ];
+    }
     return null;
   }),
 }));
@@ -50,5 +60,16 @@ describe("onboarding", () => {
     render(<Onboarding onFinish={onFinish} />);
     await user.click(screen.getByRole("button", { name: "Skip onboarding" }));
     expect(onFinish).toHaveBeenCalled();
+  });
+
+  // B6: the step used to send you to "Account → Models", which cannot be
+  // opened until onboarding ends. The download now happens in the step itself.
+  it("offers the speech model download inside the Try dictation step", async () => {
+    localStorage.setItem("arya-onboarding-step", "dictation");
+    render(<Onboarding onFinish={vi.fn()} />);
+    expect(screen.getByRole("heading", { name: /Try dictation/ })).toBeInTheDocument();
+    expect(screen.queryByText(/Account → Models/)).not.toBeInTheDocument();
+    expect(await screen.findByText("Fast · English only")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();
   });
 });

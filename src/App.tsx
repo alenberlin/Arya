@@ -52,6 +52,14 @@ type Tab =
   | "dictation"
   | "account";
 
+/** Surfaces besides Notes that can be asked to show one item (a Search or Galaxy result). */
+type OpenKind = "dictation" | "mindmap" | "agent" | "knowledge";
+
+/** A result waiting for its surface to show it; the surface clears it once shown. */
+type OpenRequest = { kind: OpenKind; id: string };
+
+const OPEN_KINDS: readonly OpenKind[] = ["dictation", "mindmap", "agent", "knowledge"];
+
 type NavItem = { id: Tab; label: string; icon: (p: { className?: string }) => React.JSX.Element };
 
 // The default surface is the five everyday pillars; the experimental visual
@@ -81,12 +89,15 @@ export function App() {
   const [autostart, setAutostart] = useState(false);
   const [autostartPrompt, setAutostartPrompt] = useState(false);
   const [pendingNote, setPendingNote] = useState<string | null>(null);
+  const [pendingOpen, setPendingOpen] = useState<OpenRequest | null>(null);
   const [labsOpen, setLabsOpen] = useState(() => localStorage.getItem("arya-labs-open") === "true");
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [cheatSheetOpen, setCheatSheetOpen] = useState(false);
   const gTimer = useRef<number | null>(null);
 
   const clearPendingNote = useCallback(() => setPendingNote(null), []);
+  const clearPendingOpen = useCallback(() => setPendingOpen(null), []);
+  const openIdFor = (kind: OpenKind) => (pendingOpen?.kind === kind ? pendingOpen.id : null);
 
   const toggleLabs = () => {
     const next = !labsOpen;
@@ -113,30 +124,31 @@ export function App() {
         setCheatSheetOpen((v) => !v);
         return;
       }
-      if (e.key.toLowerCase() === "g") {
-        if (gTimer.current !== null) window.clearTimeout(gTimer.current);
-        gTimer.current = window.setTimeout(() => {
-          gTimer.current = null;
-        }, 800);
+      // A pending prefix is checked first: otherwise the second `g` of `g g`
+      // would just restart the prefix and Galaxy could never be reached.
+      if (gTimer.current === null) {
+        if (e.key.toLowerCase() === "g") {
+          gTimer.current = window.setTimeout(() => {
+            gTimer.current = null;
+          }, 800);
+        }
         return;
       }
-      if (gTimer.current !== null) {
-        window.clearTimeout(gTimer.current);
-        gTimer.current = null;
-        const jump: Record<string, Tab> = {
-          n: "notes",
-          d: "dictation",
-          a: "agent",
-          s: "search",
-          k: "knowledge",
-          g: "galaxy",
-          m: "mindmap",
-        };
-        const to = jump[e.key.toLowerCase()];
-        if (to) {
-          e.preventDefault();
-          setTab(to);
-        }
+      window.clearTimeout(gTimer.current);
+      gTimer.current = null;
+      const jump: Record<string, Tab> = {
+        n: "notes",
+        d: "dictation",
+        a: "agent",
+        s: "search",
+        k: "knowledge",
+        g: "galaxy",
+        m: "mindmap",
+      };
+      const to = jump[e.key.toLowerCase()];
+      if (to) {
+        e.preventDefault();
+        setTab(to);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -174,15 +186,14 @@ export function App() {
       if (detail.kind === "note") {
         setPendingNote(detail.id);
         setTab("notes");
-      } else if (detail.kind === "dictation") {
-        setTab("dictation");
-      } else if (detail.kind === "mindmap") {
-        setTab("mindmap");
-      } else if (detail.kind === "agent") {
-        setTab("agent");
-      } else if (detail.kind === "knowledge") {
-        setTab("knowledge");
+        return;
       }
+      const kind = OPEN_KINDS.find((k) => k === detail.kind);
+      if (!kind) return;
+      // The tab switch alone left the user hunting for the item; the surface
+      // opens it from the request once mounted.
+      setPendingOpen({ kind, id: detail.id });
+      setTab(kind);
     };
     window.addEventListener("arya:open-node", handler);
     return () => window.removeEventListener("arya:open-node", handler);
@@ -231,12 +242,39 @@ export function App() {
         />
       ),
     },
-    { id: "agent", name: "Agent", node: <AgentSection /> },
+    {
+      id: "agent",
+      name: "Agent",
+      node: <AgentSection openSessionId={openIdFor("agent")} onOpenConsumed={clearPendingOpen} />,
+    },
     { id: "search", name: "Search", node: <SearchPanel /> },
     { id: "galaxy", name: "Galaxy", node: <GalaxyPanel /> },
-    { id: "knowledge", name: "Knowledge", node: <KnowledgeBasePanel /> },
-    { id: "mindmap", name: "Mind Map", node: <MindMapPanel /> },
-    { id: "dictation", name: "Dictation", node: <DictationPanel active={tab === "dictation"} /> },
+    {
+      id: "knowledge",
+      name: "Knowledge",
+      node: (
+        <KnowledgeBasePanel
+          openDocumentId={openIdFor("knowledge")}
+          onOpenConsumed={clearPendingOpen}
+        />
+      ),
+    },
+    {
+      id: "mindmap",
+      name: "Mind Map",
+      node: <MindMapPanel openId={openIdFor("mindmap")} onOpenConsumed={clearPendingOpen} />,
+    },
+    {
+      id: "dictation",
+      name: "Dictation",
+      node: (
+        <DictationPanel
+          active={tab === "dictation"}
+          openId={openIdFor("dictation")}
+          onOpenConsumed={clearPendingOpen}
+        />
+      ),
+    },
     { id: "account", name: "Account", node: <AccountPanel /> },
   ];
 

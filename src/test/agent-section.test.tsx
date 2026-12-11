@@ -150,4 +150,26 @@ describe("AgentSection", () => {
     });
     expect(screen.queryByRole("alertdialog", { name: "approve shell" })).not.toBeInTheDocument();
   });
+
+  // B7: a chat result from Search or Galaxy must open that chat, from any sub-view.
+  it("opens the chat a Search or Galaxy result asks for", async () => {
+    const onOpenConsumed = vi.fn();
+    const user = userEvent.setup();
+    const { rerender } = renderSection();
+    await screen.findByRole("button", { name: "New chat" });
+    await user.click(screen.getByRole("tab", { name: /Security/ }));
+    rerender(
+      <AgentActivityProvider>
+        <AgentSection openSessionId="chat-1" onOpenConsumed={onOpenConsumed} />
+      </AgentActivityProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Morning chat" })).toHaveAttribute(
+        "aria-current",
+        "true",
+      ),
+    );
+    expect(screen.getByLabelText("agent composer")).toBeInTheDocument();
+    expect(onOpenConsumed).toHaveBeenCalled();
+  });
 });

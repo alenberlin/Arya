@@ -4,6 +4,7 @@ import {
   kbCreateCollection,
   kbDeleteCollection,
   kbListCollections,
+  kbListDocuments,
   kbRenameCollection,
   kbStatus,
 } from "../lib/kb";
@@ -42,8 +43,17 @@ function initiallyCollapsed(documentCount: number): boolean {
  * in citations. This slice owns collection CRUD and status; the detail pane's
  * document ingestion and grounded chat are layered on in later slices.
  */
-export function KnowledgeBasePanel() {
+export function KnowledgeBasePanel({
+  openDocumentId,
+  onOpenConsumed,
+}: {
+  /** A document to show, from a Search or Galaxy result; cleared via `onOpenConsumed`. */
+  openDocumentId?: string | null;
+  onOpenConsumed?: () => void;
+} = {}) {
   const [collections, setCollections] = useState<KbCollection[]>([]);
+  // Bumped to open the documents panel for a document opened from a result.
+  const [revealDocs, setRevealDocs] = useState(0);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [embedderAvailable, setEmbedderAvailable] = useState<boolean | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -80,6 +90,33 @@ export function KnowledgeBasePanel() {
       .then((s) => setEmbedderAvailable(s.embedderAvailable))
       .catch(() => setEmbedderAvailable(false));
   }, [reload]);
+
+  // A document result names only the document, so find the collection that
+  // holds it. Collections are few; each lookup is one local query.
+  useEffect(() => {
+    if (!openDocumentId) return;
+    onOpenConsumed?.();
+    let cancelled = false;
+    void (async () => {
+      try {
+        for (const collection of await kbListCollections()) {
+          const documents = await kbListDocuments(collection.id);
+          if (cancelled) return;
+          if (documents.some((d) => d.id === openDocumentId)) {
+            setActiveId(collection.id);
+            setRevealDocs((n) => n + 1);
+            return;
+          }
+        }
+        if (!cancelled) setError("That document is no longer in your knowledge base.");
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [openDocumentId, onOpenConsumed]);
 
   const onCreate = async (name: string) => {
     setCreating(false);
@@ -208,6 +245,7 @@ export function KnowledgeBasePanel() {
             embedderAvailable={embedderAvailable}
             onChanged={reload}
             isOnScreen={isOnScreen}
+            revealDocs={revealDocs}
           />
         ) : (
           <div className="kb-detail-empty">
@@ -298,11 +336,14 @@ function CollectionDetail({
   embedderAvailable,
   onChanged,
   isOnScreen,
+  revealDocs = 0,
 }: {
   collection: KbCollection;
   embedderAvailable: boolean | null;
   onChanged: () => void;
   isOnScreen: () => boolean;
+  /** Opens the documents panel whenever it changes (not persisted as a choice). */
+  revealDocs?: number;
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [docsCollapsed, setDocsCollapsed] = useState(() =>
@@ -312,6 +353,10 @@ function CollectionDetail({
   useEffect(() => {
     headingRef.current?.focus?.();
   }, []);
+
+  useEffect(() => {
+    if (revealDocs > 0) setDocsCollapsed(false);
+  }, [revealDocs]);
 
   const collapseDocs = useCallback((next: boolean) => {
     localStorage.setItem(DOCS_COLLAPSED_KEY, String(next));

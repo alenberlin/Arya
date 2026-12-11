@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import brand from "../../brand.json";
+import { SpeechModelsCard } from "../account/ModelSettings";
 import { getDictationStatus, openAccessibilitySettings } from "../lib/dictation";
 import { Logo } from "../ui/Logo";
 
@@ -167,10 +168,10 @@ export function Onboarding({ onFinish }: { onFinish: () => void }) {
             <h1>Try dictation</h1>
             <p className="lead">
               Hold <span className="kbd">Right Shift</span> anywhere, say a sentence, and release.
-              Download the selected speech model in Account → Models first. Keep the original text
-              field focused. If insertion cannot be confirmed, use the saved transcript to recover
-              your words.
+              Download the selected speech model below first. Keep the original text field focused.
+              If insertion cannot be confirmed, use the saved transcript to recover your words.
             </p>
+            <SpeechModelsCard />
             {dictationText ? (
               <p role="status" style={{ color: "var(--success)", fontWeight: 500 }}>
                 Nice — you dictated: "{dictationText}"

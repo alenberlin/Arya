@@ -301,4 +301,30 @@ describe("dictation panel", () => {
       ).not.toBeInTheDocument(),
     );
   });
+
+  // B7: a dictation result from Search or Galaxy used to switch tabs only. The
+  // entry is revealed even when it sits on an older history page.
+  it("reveals the dictation a Search or Galaxy result asks for", async () => {
+    state.history = vi.fn(async (offset) =>
+      Array.from({ length: offset === 0 ? 200 : 1 }, (_, i) => ({
+        id: `${offset + i}`,
+        cleanText: `History ${offset + i}`,
+        durationMs: 100,
+        asrMs: 0,
+      })),
+    );
+    const onOpenConsumed = vi.fn();
+    render(<DictationPanel openId="200" onOpenConsumed={onOpenConsumed} />);
+    const row = (await screen.findByText("History 200")).closest("li");
+    expect(row).toHaveAttribute("aria-current", "true");
+    expect(screen.getByText("History 0").closest("li")).not.toHaveAttribute("aria-current");
+    expect(onOpenConsumed).toHaveBeenCalled();
+  });
+
+  it("says so when the requested dictation is gone", async () => {
+    render(<DictationPanel openId="deleted" onOpenConsumed={vi.fn()} />);
+    expect(
+      await screen.findByText("That dictation is no longer in your history."),
+    ).toBeInTheDocument();
+  });
 });

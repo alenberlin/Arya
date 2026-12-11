@@ -37,8 +37,12 @@ vi.mock("../notes/BlockEditor", () => ({ BlockEditor: () => null }));
 // The Labs panes pull in d3-force + xyflow; the shell tests never visit them,
 // but the import graph does — stub them so vitest doesn't try to load the real
 // heavy modules through the lazy() boundary.
-vi.mock("../galaxy/GalaxyPanel", () => ({ GalaxyPanel: () => null }));
-vi.mock("../mindmap/MindMapPanel", () => ({ MindMapPanel: () => null }));
+vi.mock("../galaxy/GalaxyPanel", () => ({ GalaxyPanel: () => <div data-testid="galaxy-pane" /> }));
+vi.mock("../mindmap/MindMapPanel", () => ({
+  MindMapPanel: ({ openId }: { openId?: string | null }) => (
+    <div data-testid="mindmap-pane">{openId ?? ""}</div>
+  ),
+}));
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
@@ -217,5 +221,31 @@ describe("app shell", () => {
       });
     });
     expect(agentNav).toHaveAccessibleName("Agent 1 pending approval");
+  });
+
+  // B5: the second `g` used to restart the prefix, so `g g` never reached Galaxy.
+  it("jumps to Galaxy on g g", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "record" });
+    await user.keyboard("gg");
+    expect(await screen.findByTestId("galaxy-pane")).toBeVisible();
+    // Other g-prefixed jumps still work after it.
+    await user.keyboard("gn");
+    expect(screen.getByRole("button", { name: "Notes" })).toHaveAttribute("aria-current", "page");
+  });
+
+  // B7: a Search or Galaxy result used to switch tabs without opening the item.
+  it("hands an opened result to its owning surface", async () => {
+    render(<App />);
+    await screen.findByRole("button", { name: "record" });
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("arya:open-node", { detail: { kind: "mindmap", id: "map-42" } }),
+      );
+    });
+    const pane = await screen.findByTestId("mindmap-pane");
+    expect(pane).toBeVisible();
+    expect(pane).toHaveTextContent("map-42");
   });
 });
