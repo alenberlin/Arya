@@ -68,6 +68,7 @@ import { type MentionTarget, parseInitialContent } from "./blockDocument";
 import { NoteBanners } from "./NoteBanners";
 import "./notes-chrome.css";
 import { useKeepInViewport } from "../ui/menuPosition";
+import { SidePanel, SidePanelToggle, useWideLayout } from "../ui/SidePanel";
 import { useMenuKeyboard } from "../ui/useMenuKeyboard";
 import { useTabList } from "../ui/useTabList";
 import { DocumentSaveQueue, type DocumentSaveStatus } from "./documentSaveQueue";
@@ -131,6 +132,9 @@ export function NotesWorkspace({
   const [folders, setFolders] = useState<Folder[]>([]);
   const [activeFolder, setActiveFolder] = useState<string | null>(null);
   const [openTabs, setOpenTabs] = useState<string[]>([]);
+  const wide = useWideLayout();
+  // Below the wide layout the list is a drawer over the editor.
+  const [listOpen, setListOpen] = useState(false);
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [detail, setDetail] = useState<NoteDetail | null>(null);
   const [corruptNote, setCorruptNote] = useState<NoteDetail | null>(null);
@@ -858,7 +862,10 @@ export function NotesWorkspace({
       expanded,
       childrenByParent,
       activeNoteId,
-      onOpen: openNote,
+      onOpen: (id) => {
+        setListOpen(false);
+        return openNote(id);
+      },
       onContextMenu: (note, x, y) => setNoteMenu({ id: note.id, x, y }),
       onToggleExpand: toggleExpand,
       onRequestDelete: (id) => setDeleteTargetId(id),
@@ -872,7 +879,14 @@ export function NotesWorkspace({
   return (
     <div className="screen">
       {/* LIST PANEL */}
-      <div className="panel" style={{ width: 314, flex: "0 0 314px" }}>
+      <SidePanel
+        id="notes-list-panel"
+        label="Note list"
+        width={314}
+        wide={wide}
+        open={listOpen}
+        onClose={() => setListOpen(false)}
+      >
         <div className="panel-head">
           <div className="spread hstack" style={{ marginBottom: 12 }}>
             <div className="panel-title">Notes</div>
@@ -1154,17 +1168,24 @@ export function NotesWorkspace({
             </button>
           ) : null}
         </div>
-      </div>
+      </SidePanel>
 
       {/* EDITOR PANEL */}
       <div className="panel panel-grow">
-        {openTabs.length > 0 ? (
-          <div className="panel-head" style={{ paddingBottom: 8 }}>
+        {openTabs.length > 0 || !wide ? (
+          <div className="panel-head hstack" style={{ paddingBottom: 8, gap: 8 }}>
+            <SidePanelToggle
+              controls="notes-list-panel"
+              label="Note list"
+              wide={wide}
+              open={listOpen}
+              onToggle={() => setListOpen((o) => !o)}
+            />
             <div
               role="tablist"
               aria-label="open notes"
               className="tabstrip"
-              style={{ margin: 0, border: "none", padding: 0 }}
+              style={{ margin: 0, border: "none", padding: 0, flex: 1, minWidth: 0 }}
             >
               {openTabs.map((id) => {
                 const tab = noteTabs.tabProps(id);

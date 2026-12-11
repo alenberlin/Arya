@@ -103,6 +103,13 @@ vi.mock("@tauri-apps/api/core", () => ({
   }),
 }));
 
+function setWindowWidth(width: number) {
+  act(() => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    window.dispatchEvent(new Event("resize"));
+  });
+}
+
 describe("NotesWorkspace", () => {
   beforeEach(() => {
     noteDetail.id = "note-1";
@@ -114,6 +121,7 @@ describe("NotesWorkspace", () => {
     state.pendingDetail = null;
     state.folders = [];
     localStorage.clear();
+    setWindowWidth(1024);
   });
 
   it("blocks corrupt canonical blocks and recovers Markdown only into a new note", async () => {
@@ -287,6 +295,36 @@ describe("NotesWorkspace", () => {
     await user.keyboard("{Delete}");
     expect(screen.queryByRole("tab", { name: "Saved note" })).not.toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Second note" })).toBeInTheDocument();
+  });
+
+  // U4: at the 800 px minimum window the 314 px list left the editor 222 px.
+  it("puts the notes list in a drawer below the wide layout", async () => {
+    const user = userEvent.setup();
+    setWindowWidth(800);
+    render(<NotesWorkspace />);
+    const toggle = await screen.findByRole("button", { name: "Note list", expanded: false });
+    const list = await screen.findByRole("list", { name: "notes" });
+    const drawer = document.getElementById("notes-list-panel") as HTMLElement;
+    expect(drawer).toContainElement(list);
+    expect(drawer).toHaveClass("side-drawer", "collapsed");
+
+    await user.click(toggle);
+    expect(drawer).not.toHaveClass("collapsed");
+    // Opening a note is the pick: the drawer gives the editor back.
+    await user.click(within(list).getAllByRole("button", { name: /Saved note/ })[0]);
+    expect(drawer).toHaveClass("collapsed");
+    expect(await screen.findByLabelText("note title")).toHaveValue("Saved note");
+    expect(toggle).toHaveFocus();
+  });
+
+  it("keeps the notes list beside the editor in the wide layout", async () => {
+    setWindowWidth(1280);
+    render(<NotesWorkspace />);
+    await screen.findByRole("list", { name: "notes" });
+    expect(
+      screen.queryByRole("button", { name: "Note list", expanded: false }),
+    ).not.toBeInTheDocument();
+    expect(document.getElementById("notes-list-panel")).not.toHaveClass("side-drawer");
   });
 
   it("shows the Sort preview as a modal dialog that Escape discards", async () => {

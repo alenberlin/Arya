@@ -4,10 +4,6 @@
  * language (no separate dark sub-system; the graph lives in the app's world).
  */
 
-.galaxy-rail {
-  width: 236px;
-  flex: 0 0 236px;
-}
 .galaxy-rail .panel-body {
   display: flex;
   flex-direction: column;

@@ -605,7 +605,57 @@ legend {
   display: flex;
   gap: 14px;
   min-width: 0;
+  /* Anchors the side-panel drawers below the wide layout. */
+  position: relative;
   animation: ar-rise 0.22s ease;
+}
+/* Below the wide layout (SIDE_PANEL_WIDE_PX in ui/SidePanel.tsx) a screen's
+ * side panel is a drawer over its main column, so the main column keeps the
+ * screen's full width at the 800 px minimum window. */
+.side-drawer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 6;
+  box-shadow: var(--shadow-lg);
+}
+.side-drawer.left {
+  left: 0;
+}
+.side-drawer.right {
+  right: 0;
+}
+/* Hidden, not unmounted: the panel keeps its state and listeners. */
+.side-drawer.collapsed {
+  display: none;
+}
+/* The drawer takes focus only as a landing point for the keyboard. */
+.side-drawer:focus-visible {
+  outline: none;
+}
+.side-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  border: 0;
+  padding: 0;
+  border-radius: var(--r-xl);
+  background: rgba(0, 0, 0, 0.18);
+  cursor: default;
+}
+.side-drawer-toggle {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+/* The toggle floating over a canvas (Galaxy, Mind Map), opposite the
+ * canvas's own top-right controls. */
+.stage-drawer-toggle {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 10;
+  border: 1px solid var(--border);
+  background: var(--surface-raise);
 }
 .screen-center {
   flex: 1;

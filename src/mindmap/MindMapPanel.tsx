@@ -33,6 +33,7 @@ import {
 import { PromptDialog, useConfirm } from "../ui/dialogs";
 import { MindMapIcon, PencilIcon, PlusIcon, StickyNoteIcon, TrashIcon } from "../ui/icons";
 import { PaneState } from "../ui/PaneState";
+import { SidePanel, SidePanelToggle, useWideLayout } from "../ui/SidePanel";
 import "./mindmap.css";
 import { DocumentSaveQueue, type DocumentSaveStatus } from "../notes/documentSaveQueue";
 import { parseMindmapDocument } from "./document";
@@ -738,6 +739,9 @@ export function MindMapPanel({
 } = {}) {
   const [maps, setMaps] = useState<MindmapSummary[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const wide = useWideLayout();
+  // Below the wide layout the map list is a drawer over the canvas.
+  const [listOpen, setListOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<MindmapSummary | null>(null);
   const [confirm, confirmDialog] = useConfirm();
@@ -765,6 +769,7 @@ export function MindMapPanel({
   }, [openId, onOpenConsumed, refresh]);
 
   const onCreate = async () => {
+    setListOpen(false);
     try {
       const map = await createMindmap();
       await refresh();
@@ -812,7 +817,14 @@ export function MindMapPanel({
 
   return (
     <div className="screen">
-      <div className="panel" style={{ width: 240, flex: "0 0 240px" }}>
+      <SidePanel
+        id="mindmap-list-panel"
+        label="Mind maps"
+        width={240}
+        wide={wide}
+        open={listOpen}
+        onClose={() => setListOpen(false)}
+      >
         <div className="panel-head hstack spread">
           <span className="panel-title">Mind maps</span>
           <button
@@ -833,7 +845,10 @@ export function MindMapPanel({
                   type="button"
                   className="row"
                   aria-current={map.id === activeId ? "true" : undefined}
-                  onClick={() => setActiveId(map.id)}
+                  onClick={() => {
+                    setListOpen(false);
+                    setActiveId(map.id);
+                  }}
                 >
                   {map.title}
                 </button>
@@ -862,9 +877,17 @@ export function MindMapPanel({
             ) : null}
           </ul>
         </div>
-      </div>
+      </SidePanel>
 
       <div className="panel panel-grow" style={{ position: "relative", overflow: "hidden" }}>
+        <SidePanelToggle
+          controls="mindmap-list-panel"
+          label="Mind maps"
+          wide={wide}
+          open={listOpen}
+          onToggle={() => setListOpen((o) => !o)}
+          className="stage-drawer-toggle"
+        />
         {error ? (
           <p role="alert" style={{ padding: "8px 12px" }}>
             {error}

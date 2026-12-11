@@ -66,6 +66,13 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 // The panel reads approvals and running state from the app-wide provider, which
 // owns the one agent:event listener the mock captures.
+function setWindowWidth(width: number) {
+  act(() => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    window.dispatchEvent(new Event("resize"));
+  });
+}
+
 const renderPanel = () =>
   render(
     <AgentActivityProvider>
@@ -75,6 +82,7 @@ const renderPanel = () =>
 
 describe("AgentPanel", () => {
   beforeEach(() => {
+    setWindowWidth(1024);
     backend.sessions = [];
     backend.sent = [];
     backend.deleted = [];
@@ -278,6 +286,37 @@ describe("AgentPanel", () => {
     contentHeight = 1800;
     emit("session-1", { kind: "text-delta", delta: " again" });
     expect(top).toBe(1800);
+  });
+
+  // U4: at the 800 px minimum window the 270 px chat list left the
+  // conversation 266 px.
+  it("puts the chat list in a drawer below the wide layout", async () => {
+    const user = userEvent.setup();
+    setWindowWidth(800);
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    const drawer = document.getElementById("agent-chats-panel") as HTMLElement;
+    expect(drawer).toHaveClass("side-drawer", "collapsed");
+    const toggle = screen.getByRole("button", { name: "Chats", expanded: false });
+
+    await user.click(toggle);
+    expect(drawer).not.toHaveClass("collapsed");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await screen.findByRole("button", { name: "actions for Chat 1" });
+    expect(drawer).toHaveClass("collapsed");
+
+    // Picking a chat from the drawer also gives the conversation back.
+    await user.click(toggle);
+    await user.click(screen.getByRole("button", { name: /^Chat 1/ }));
+    expect(drawer).toHaveClass("collapsed");
+  });
+
+  it("keeps the chat list beside the conversation in the wide layout", async () => {
+    setWindowWidth(1280);
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    expect(screen.queryByRole("button", { name: "Chats" })).not.toBeInTheDocument();
+    expect(document.getElementById("agent-chats-panel")).not.toHaveClass("side-drawer");
   });
 
   // U3: the chat actions menu could not be used from the keyboard.

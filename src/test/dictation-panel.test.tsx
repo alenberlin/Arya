@@ -117,6 +117,13 @@ vi.mock("@tauri-apps/api/core", () => ({
   }),
 }));
 
+function setWindowWidth(width: number) {
+  act(() => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    window.dispatchEvent(new Event("resize"));
+  });
+}
+
 /** Press `button` in the confirmation dialog whose name matches `title`. */
 async function confirmIn(title: RegExp, button: string) {
   const dialog = await screen.findByRole("dialog", { name: title });
@@ -125,6 +132,7 @@ async function confirmIn(title: RegExp, button: string) {
 
 describe("dictation panel", () => {
   beforeEach(() => {
+    setWindowWidth(1024);
     state.saved = [];
     state.recovery = [];
     state.settings.loadWarning = null;
@@ -343,6 +351,40 @@ describe("dictation panel", () => {
     expect(row).toHaveAttribute("aria-current", "true");
     expect(screen.getByText("History 0").closest("li")).not.toHaveAttribute("aria-current");
     expect(onOpenConsumed).toHaveBeenCalled();
+  });
+
+  // U4: at the 800 px minimum window the 300 px history left the settings
+  // 236 px.
+  it("puts the history in a drawer below the wide layout", async () => {
+    const user = userEvent.setup();
+    setWindowWidth(800);
+    render(<DictationPanel />);
+    await screen.findByRole("heading", { name: "Dictation" });
+    const toggle = screen.getByRole("button", {
+      name: "Recent dictations",
+      expanded: false,
+    });
+    const drawer = document.getElementById("dictation-history-panel") as HTMLElement;
+    expect(drawer).toHaveClass("side-drawer", "right", "collapsed");
+    expect(drawer).toContainElement(await screen.findByRole("list", { name: "dictation history" }));
+    await user.click(toggle);
+    expect(drawer).not.toHaveClass("collapsed");
+  });
+
+  it("opens the history drawer to reveal a requested dictation", async () => {
+    setWindowWidth(800);
+    render(<DictationPanel openId="h1" onOpenConsumed={vi.fn()} />);
+    const row = (await screen.findByText("Hello there.")).closest("li");
+    await waitFor(() => expect(row).toHaveAttribute("aria-current", "true"));
+    expect(document.getElementById("dictation-history-panel")).not.toHaveClass("collapsed");
+  });
+
+  it("keeps the history beside the settings in the wide layout", async () => {
+    setWindowWidth(1280);
+    render(<DictationPanel />);
+    await screen.findByRole("list", { name: "dictation history" });
+    expect(screen.queryByRole("button", { name: "Recent dictations" })).not.toBeInTheDocument();
+    expect(document.getElementById("dictation-history-panel")).not.toHaveClass("side-drawer");
   });
 
   it("says so when the requested dictation is gone", async () => {

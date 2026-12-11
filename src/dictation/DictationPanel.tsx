@@ -33,6 +33,7 @@ import {
 import { TRANSLATE_LANGUAGES } from "../lib/languages";
 import { TypeToConfirmDialog, useConfirm } from "../ui/dialogs";
 import { useKeepInViewport } from "../ui/menuPosition";
+import { SidePanel, SidePanelToggle, useWideLayout } from "../ui/SidePanel";
 import { useMenuKeyboard } from "../ui/useMenuKeyboard";
 import { POLISH_LEVELS, SPEECH_LANGUAGES, SPEECH_MODELS, STYLES, TONES } from "./options";
 import { RecentDictations } from "./RecentDictations";
@@ -73,6 +74,9 @@ export function DictationPanel({
   const [confirm, confirmDialog] = useConfirm();
   const [notice, setNotice] = useState<string | null>(null);
   const [menuFor, setMenuFor] = useState<{ id: string; x: number; y: number } | null>(null);
+  const wide = useWideLayout();
+  // Below the wide layout the history is a drawer over the settings.
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [retranscribingId, setRetranscribingId] = useState<string | null>(null);
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
@@ -169,6 +173,8 @@ export function DictationPanel({
     if (!openId) return;
     onOpenConsumed?.();
     setFocusId(openId);
+    // Below the wide layout the history is a drawer; open it to show the entry.
+    setHistoryOpen(true);
     // Start from a fresh first page; the entry may be newer than the list held.
     void refreshHistory();
   }, [openId, onOpenConsumed, refreshHistory]);
@@ -352,22 +358,41 @@ export function DictationPanel({
   };
 
   const historyPanel = (
-    <RecentDictations
-      loading={historyLoading}
-      error={historyError}
-      hasMore={hasMoreHistory}
-      onLoadMore={() => void refreshHistory(true)}
-      onRefresh={() => void refreshHistory()}
-      history={history}
-      translations={translations}
-      notice={notice}
-      copiedId={copiedId}
-      onClearAll={() => setClearOpen(true)}
-      onOpenMenu={openMenu}
-      onCopy={copyText}
-      focusId={focusId}
-      onRetranscribe={(id) => void retranscribe(id)}
-      retranscribingId={retranscribingId}
+    <SidePanel
+      id="dictation-history-panel"
+      label="Recent dictations"
+      side="right"
+      width={300}
+      wide={wide}
+      open={historyOpen}
+      onClose={() => setHistoryOpen(false)}
+    >
+      <RecentDictations
+        loading={historyLoading}
+        error={historyError}
+        hasMore={hasMoreHistory}
+        onLoadMore={() => void refreshHistory(true)}
+        onRefresh={() => void refreshHistory()}
+        history={history}
+        translations={translations}
+        notice={notice}
+        copiedId={copiedId}
+        onClearAll={() => setClearOpen(true)}
+        onOpenMenu={openMenu}
+        onCopy={copyText}
+        focusId={focusId}
+        onRetranscribe={(id) => void retranscribe(id)}
+        retranscribingId={retranscribingId}
+      />
+    </SidePanel>
+  );
+  const historyToggle = (
+    <SidePanelToggle
+      controls="dictation-history-panel"
+      label="Recent dictations"
+      wide={wide}
+      open={historyOpen}
+      onToggle={() => setHistoryOpen((o) => !o)}
     />
   );
 
@@ -376,6 +401,7 @@ export function DictationPanel({
       <div className="screen">
         <div className="panel panel-grow">
           <div className="panel-body">
+            {historyToggle}
             <p style={{ padding: 20 }}>
               {error ? `Settings unavailable: ${error}` : "Loading dictation settings…"}
             </p>
@@ -396,7 +422,10 @@ export function DictationPanel({
       {/* SETTINGS PANEL */}
       <div className="panel panel-grow">
         <div className="panel-body" style={{ padding: "26px 30px" }}>
-          <h1>Dictation</h1>
+          <div className="hstack spread" style={{ gap: 8 }}>
+            <h1>Dictation</h1>
+            {historyToggle}
+          </div>
           <p className="muted" style={{ margin: "4px 0 24px" }}>
             Hold a hotkey, speak, release. Speech recognition runs on this Mac; cleanup and
             translation follow your configured provider. Saved text stays available if insertion is

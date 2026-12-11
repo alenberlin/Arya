@@ -7,6 +7,7 @@ import ForceGraph2D, {
 import { type Graph, galaxyGraph } from "../lib/galaxy";
 import { GalaxyIcon } from "../ui/icons";
 import { PaneState } from "../ui/PaneState";
+import { SidePanel, SidePanelToggle, useWideLayout } from "../ui/SidePanel";
 import "./galaxy.css";
 
 type GNode = { id: string; kind: string; label: string };
@@ -70,6 +71,9 @@ export function GalaxyPanel({
   const [hiddenKinds, setHiddenKinds] = useState<Set<string>>(new Set());
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [dark, setDark] = useState(isDarkTheme);
+  const wide = useWideLayout();
+  // Below the wide layout the rail is a drawer over the canvas.
+  const [railOpen, setRailOpen] = useState(false);
 
   const fgRef = useRef<ForceGraphMethods<FGNode, FGLink> | undefined>(undefined);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -277,7 +281,16 @@ export function GalaxyPanel({
 
   return (
     <div className="screen">
-      <aside className="panel galaxy-rail">
+      <SidePanel
+        as="aside"
+        id="galaxy-rail-panel"
+        label="Stars and filters"
+        className="galaxy-rail"
+        width={236}
+        wide={wide}
+        open={railOpen}
+        onClose={() => setRailOpen(false)}
+      >
         <div className="panel-head">
           <div className="panel-title">Galaxy</div>
           <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
@@ -325,7 +338,10 @@ export function GalaxyPanel({
                       type="button"
                       className="galaxy-row"
                       aria-current={n.id === selectedId ? "true" : undefined}
-                      onClick={() => onNodeClick(n)}
+                      onClick={() => {
+                        setRailOpen(false);
+                        onNodeClick(n);
+                      }}
                     >
                       <span
                         className="galaxy-dot"
@@ -362,9 +378,17 @@ export function GalaxyPanel({
             </button>
           </div>
         </div>
-      </aside>
+      </SidePanel>
 
       <div ref={wrapRef} className="panel panel-grow galaxy-stage">
+        <SidePanelToggle
+          controls="galaxy-rail-panel"
+          label="Stars and filters"
+          wide={wide}
+          open={railOpen}
+          onToggle={() => setRailOpen((o) => !o)}
+          className="stage-drawer-toggle"
+        />
         {showGraph ? (
           <ForceGraph2D<GNode, GLink>
             ref={fgRef}

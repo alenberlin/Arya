@@ -20,6 +20,7 @@ import { getNote, updateNote } from "../lib/notes";
 import { aiTransform } from "../lib/transform";
 import { useConfirm } from "../ui/dialogs";
 import { AgentIcon, CheckIcon, LockIcon, SendIcon } from "../ui/icons";
+import { SidePanel, SidePanelToggle, useWideLayout } from "../ui/SidePanel";
 import { useMenuKeyboard } from "../ui/useMenuKeyboard";
 import { useAgentActivity } from "./AgentActivity";
 import { AgentSessionList } from "./AgentSessionList";
@@ -62,6 +63,9 @@ export function AgentPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [sessionMenu, setSessionMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const sessionMenuRef = useRef<HTMLDivElement | null>(null);
+  const wide = useWideLayout();
+  // Below the wide layout the chat list is a drawer over the conversation.
+  const [chatsOpen, setChatsOpen] = useState(false);
   useMenuKeyboard(sessionMenuRef, sessionMenu !== null, () => setSessionMenu(null));
   const unsavedTurns = useRef(new Map<string, string>());
   const activeRef = useRef<string | null>(null);
@@ -361,26 +365,54 @@ export function AgentPanel({
   return (
     <div className="screen">
       {/* SESSION PANEL */}
-      <AgentSessionList
-        sessions={sessions}
-        activeId={active?.id ?? null}
-        models={models}
-        model={model}
-        onNewSession={() => void onNewSession()}
-        onSelectSession={(s) => void openSession(s)}
-        onSetModel={setModel}
-        modelsLoaded={modelsLoaded}
-        onOpenSessionMenu={openSessionMenu}
-      />
+      <SidePanel
+        id="agent-chats-panel"
+        label="Chats"
+        width={270}
+        wide={wide}
+        open={chatsOpen}
+        onClose={() => setChatsOpen(false)}
+      >
+        <AgentSessionList
+          sessions={sessions}
+          activeId={active?.id ?? null}
+          models={models}
+          model={model}
+          onNewSession={() => {
+            setChatsOpen(false);
+            void onNewSession();
+          }}
+          onSelectSession={(s) => {
+            setChatsOpen(false);
+            void openSession(s);
+          }}
+          onSetModel={setModel}
+          modelsLoaded={modelsLoaded}
+          onOpenSessionMenu={openSessionMenu}
+        />
+      </SidePanel>
 
       {/* CONVERSATION PANEL */}
       <div className="panel panel-grow">
-        {active ? (
+        {active || !wide ? (
           <div className="panel-head hstack spread">
-            <div className="panel-title truncate">{active.title}</div>
-            <span className="mono muted" style={{ fontSize: 11 }}>
-              {active.model} · {active.mode}
-            </span>
+            <SidePanelToggle
+              controls="agent-chats-panel"
+              label="Chats"
+              wide={wide}
+              open={chatsOpen}
+              onToggle={() => setChatsOpen((o) => !o)}
+            />
+            {active ? (
+              <>
+                <div className="panel-title truncate" style={{ flex: 1, minWidth: 0 }}>
+                  {active.title}
+                </div>
+                <span className="mono muted" style={{ fontSize: 11 }}>
+                  {active.model} · {active.mode}
+                </span>
+              </>
+            ) : null}
           </div>
         ) : null}
 

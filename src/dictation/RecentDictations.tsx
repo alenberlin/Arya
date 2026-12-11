@@ -88,7 +88,7 @@ export function RecentDictations({
   }, [focusId, focusPresent]);
 
   return (
-    <div className="panel" style={{ width: 300, flex: "0 0 300px" }}>
+    <>
       <div className="panel-head hstack spread">
         <span className="section-label">Recent dictations</span>
         <button type="button" className="btn-sm" onClick={onRefresh} disabled={loading}>
@@ -209,6 +209,6 @@ export function RecentDictations({
           />
         ) : null}
       </div>
-    </div>
+    </>
   );
 }

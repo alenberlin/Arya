@@ -34,7 +34,7 @@ export function AgentSessionList({
 }: AgentSessionListProps) {
   const tier = model ? modelPrivacy(model) : null;
   return (
-    <div className="panel" style={{ width: 270, flex: "0 0 270px" }}>
+    <>
       <div className="panel-head">
         <button
           type="button"
@@ -107,6 +107,6 @@ export function AgentSessionList({
           ))}
         </ul>
       </div>
-    </div>
+    </>
   );
 }

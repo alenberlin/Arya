@@ -1,6 +1,6 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { deleteMindmap, updateMindmap } from "../lib/mindmap";
 import { MindMapPanel } from "../mindmap/MindMapPanel";
 
@@ -25,7 +25,16 @@ vi.mock("../lib/mindmap", () => ({
   renameMindmap: vi.fn(),
 }));
 
+function setWindowWidth(width: number) {
+  act(() => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    window.dispatchEvent(new Event("resize"));
+  });
+}
+
 describe("MindMapPanel", () => {
+  afterEach(() => setWindowWidth(1024));
+
   // B7: opening a mind map from Search or Galaxy must select that map, not
   // just switch to the tab showing whichever map was open before.
   it("selects the map a Search or Galaxy result asks for", async () => {
@@ -72,5 +81,32 @@ describe("MindMapPanel", () => {
       }),
     );
     await waitFor(() => expect(deleteMindmap).toHaveBeenCalledWith("map-b"));
+  });
+
+  // U4: at the 800 px minimum window the 240 px list left the canvas 296 px.
+  it("puts the map list in a drawer below the wide layout", async () => {
+    const user = userEvent.setup();
+    setWindowWidth(800);
+    render(<MindMapPanel />);
+    const list = await screen.findByRole("list", { name: "mind maps" });
+    const drawer = document.getElementById("mindmap-list-panel") as HTMLElement;
+    expect(drawer).toContainElement(list);
+    expect(drawer).toHaveClass("side-drawer", "collapsed");
+    await user.click(screen.getByRole("button", { name: "Mind maps", expanded: false }));
+    expect(drawer).not.toHaveClass("collapsed");
+    await user.click(within(list).getByRole("button", { name: "Beta" }));
+    expect(drawer).toHaveClass("collapsed");
+    expect(within(list).getByRole("button", { name: "Beta" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+  });
+
+  it("keeps the map list beside the canvas in the wide layout", async () => {
+    setWindowWidth(1280);
+    render(<MindMapPanel />);
+    await screen.findByRole("list", { name: "mind maps" });
+    expect(screen.queryByRole("button", { name: "Mind maps" })).not.toBeInTheDocument();
+    expect(document.getElementById("mindmap-list-panel")).not.toHaveClass("side-drawer");
   });
 });
