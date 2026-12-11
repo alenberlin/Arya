@@ -1814,6 +1814,16 @@ mark {
   padding: var(--sp-5) var(--sp-5) var(--sp-4);
   animation: ar-rise 0.18s ease;
 }
+/* The dialog box takes focus only as a landing point for screen readers and
+   Tab containment; a ring around the whole card would read as a selection. */
+.modal:focus-visible {
+  outline: none;
+}
+/* Wider review cards (Sort preview, brain dump) inside the shared shell. */
+.modal.modal-card {
+  max-width: none;
+  overflow: hidden;
+}
 .modal-label {
   font-size: var(--fs-sm);
   color: var(--text-secondary);
@@ -2025,14 +2035,6 @@ mark {
 }
 
 /* Sort (F16) non-destructive preview. */
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 50;
-  display: grid;
-  place-items: center;
-  background: rgb(0 0 0 / 40%);
-}
 .modal-card {
   display: flex;
   flex-direction: column;

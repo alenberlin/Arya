@@ -88,6 +88,8 @@ vi.mock("@tauri-apps/api/core", () => ({
         return args?.id === "note-b"
           ? { ...noteDetail, id: "note-b", title: "Second note" }
           : { ...noteDetail };
+      case "ai_transform":
+        return "Sorted body";
       case "update_note":
         state.writes.push(args ?? {});
         if (state.fail) throw new Error("disk full");
@@ -208,5 +210,34 @@ describe("NotesWorkspace", () => {
     expect(title).toHaveValue("Unsaved title");
     expect(screen.getByRole("button", { name: "Retry save" })).toBeInTheDocument();
     expect(localStorage.getItem("arya:draft:v1:note:note-1")).toContain("Unsaved title");
+  });
+  it("shows the Sort preview as a modal dialog that Escape discards", async () => {
+    const user = userEvent.setup();
+    render(<NotesWorkspace />);
+    const list = await screen.findByRole("list", { name: "notes" });
+    await user.click(within(list).getAllByRole("button", { name: /Saved note/ })[0]);
+    const sort = await screen.findByRole("button", { name: "Sort" });
+    await user.click(sort);
+    const dialog = await screen.findByRole("dialog", { name: "Sorted note" });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Sorted note" })).not.toBeInTheDocument();
+    expect(sort).toHaveFocus();
+  });
+
+  it("shows Split into notes as a modal dialog that Escape closes", async () => {
+    const user = userEvent.setup();
+    render(<NotesWorkspace />);
+    const list = await screen.findByRole("list", { name: "notes" });
+    await user.click(within(list).getAllByRole("button", { name: /Saved note/ })[0]);
+    const split = await screen.findByRole("button", { name: "Split into notes" });
+    await user.click(split);
+    const dialog = await screen.findByRole("dialog", { name: "Organize into notes" });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(screen.getByLabelText("Brain dump")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Organize into notes" })).not.toBeInTheDocument();
+    expect(split).toHaveFocus();
   });
 });

@@ -261,6 +261,20 @@ describe("app shell", () => {
     expect(screen.getByRole("button", { name: "Notes" })).toHaveAttribute("aria-current", "page");
   });
 
+  // U3: the sheet has no controls, so Tab used to walk out into the app behind it.
+  it("keeps keyboard focus inside the shortcut sheet", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "record" });
+    await user.keyboard("?");
+    const sheet = await screen.findByRole("dialog", { name: "Keyboard shortcuts" });
+    expect(sheet).toHaveFocus();
+    await user.tab();
+    expect(sheet).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).not.toBeInTheDocument();
+  });
+
   // B7: a Search or Galaxy result used to switch tabs without opening the item.
   it("hands an opened result to its owning surface", async () => {
     render(<App />);

@@ -1,5 +1,5 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   createFolder,
   createNotesFromSplit,
@@ -9,6 +9,7 @@ import {
   readTextFiles,
   splitBraindumpIntoNotes,
 } from "../lib/notes";
+import { Modal } from "../ui/dialogs";
 
 /** Text formats that can be added to a dump via the picker. */
 const TEXT_EXTENSIONS = ["txt", "md", "markdown", "csv", "json", "log", "text"];
@@ -46,6 +47,7 @@ export function BrainDumpDialog({
   const [busy, setBusy] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const titleId = useId();
 
   // Reset the flow whenever the dialog (re)opens.
   useEffect(() => {
@@ -132,179 +134,184 @@ export function BrainDumpDialog({
   const acceptedCount = proposed ? proposed.length - skipped.size : 0;
 
   return (
-    <div role="dialog" aria-label="Organize into notes" className="modal-overlay">
-      <div className="panel modal-card brain-card">
-        {proposed === null ? (
-          <>
-            <div className="panel-title" style={{ marginBottom: 4 }}>
-              Organize into notes
-            </div>
-            <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
-              Dump any jumble of ideas — unrelated is fine. Arya groups them by topic into separate,
-              coherent notes. You can type, paste, dictate, or add text files.
+    <Modal
+      open
+      onClose={onClose}
+      labelledBy={titleId}
+      className="modal-card brain-card"
+      // The dump can be long, hand-typed text; a stray click must not lose it.
+      dismissOnBackdrop={false}
+    >
+      {proposed === null ? (
+        <>
+          <div id={titleId} className="panel-title" style={{ marginBottom: 4 }}>
+            Organize into notes
+          </div>
+          <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
+            Dump any jumble of ideas — unrelated is fine. Arya groups them by topic into separate,
+            coherent notes. You can type, paste, dictate, or add text files.
+          </p>
+          <textarea
+            className="brain-input"
+            aria-label="Brain dump"
+            placeholder="Paste or type your brain dump here…"
+            value={input}
+            // biome-ignore lint/a11y/noAutofocus: focusing the input in this dialog is expected
+            autoFocus
+            onChange={(e) => setInput(e.target.value)}
+          />
+          {error ? (
+            <p role="alert" className="brain-error">
+              {error}
             </p>
-            <textarea
-              className="brain-input"
-              aria-label="Brain dump"
-              placeholder="Paste or type your brain dump here…"
-              value={input}
-              // biome-ignore lint/a11y/noAutofocus: focusing the input in this dialog is expected
-              autoFocus
-              onChange={(e) => setInput(e.target.value)}
-            />
-            {error ? (
-              <p role="alert" className="brain-error">
-                {error}
-              </p>
-            ) : null}
-            {busy ? (
-              <p className="brain-status muted" role="status">
-                <span className="brain-spinner" aria-hidden="true" />
-                Organizing your dump… {elapsed}s. A large dump can take a minute or two on the local
-                model — hang tight.
-              </p>
-            ) : null}
-            <div className="hstack spread" style={{ marginTop: 14 }}>
+          ) : null}
+          {busy ? (
+            <p className="brain-status muted" role="status">
+              <span className="brain-spinner" aria-hidden="true" />
+              Organizing your dump… {elapsed}s. A large dump can take a minute or two on the local
+              model — hang tight.
+            </p>
+          ) : null}
+          <div className="hstack spread" style={{ marginTop: 14 }}>
+            <button
+              type="button"
+              className="btn-sm btn-ghost"
+              disabled={busy}
+              onClick={() => void addFiles()}
+            >
+              Add text files
+            </button>
+            <div className="hstack" style={{ gap: 8 }}>
+              <button type="button" className="btn-sm btn-ghost" onClick={onClose}>
+                Cancel
+              </button>
               <button
                 type="button"
-                className="btn-sm btn-ghost"
-                disabled={busy}
-                onClick={() => void addFiles()}
+                className="btn-sm btn-primary"
+                disabled={busy || input.trim().length < MIN_CHARS}
+                onClick={() => void organize()}
               >
-                Add text files
+                {busy ? "Organizing…" : "Organize into notes"}
               </button>
-              <div className="hstack" style={{ gap: 8 }}>
-                <button type="button" className="btn-sm btn-ghost" onClick={onClose}>
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="btn-sm btn-primary"
-                  disabled={busy || input.trim().length < MIN_CHARS}
-                  onClick={() => void organize()}
+            </div>
+          </div>
+        </>
+      ) : (
+        <>
+          <div id={titleId} className="panel-title" style={{ marginBottom: 4 }}>
+            Review notes
+          </div>
+          <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
+            Arya split your dump into {proposed.length} note{proposed.length === 1 ? "" : "s"}. Edit
+            titles, skip any you don't want, pick a folder, then create — nothing is saved until you
+            do.
+          </p>
+          <div className="brain-review-list">
+            {proposed.map((p, i) => {
+              const isSkipped = skipped.has(i);
+              return (
+                <div
+                  // biome-ignore lint/suspicious/noArrayIndexKey: proposals are a stable, non-reordered list for this render
+                  key={i}
+                  className={`brain-note${isSkipped ? " skipped" : ""}`}
                 >
-                  {busy ? "Organizing…" : "Organize into notes"}
-                </button>
-              </div>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="panel-title" style={{ marginBottom: 4 }}>
-              Review notes
-            </div>
-            <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
-              Arya split your dump into {proposed.length} note{proposed.length === 1 ? "" : "s"}.
-              Edit titles, skip any you don't want, pick a folder, then create — nothing is saved
-              until you do.
-            </p>
-            <div className="brain-review-list">
-              {proposed.map((p, i) => {
-                const isSkipped = skipped.has(i);
-                return (
-                  <div
-                    // biome-ignore lint/suspicious/noArrayIndexKey: proposals are a stable, non-reordered list for this render
-                    key={i}
-                    className={`brain-note${isSkipped ? " skipped" : ""}`}
-                  >
-                    <div className="brain-note-head">
-                      <input
-                        className="brain-note-title"
-                        aria-label={`Title for note ${i + 1}`}
-                        value={titles[i] ?? ""}
-                        disabled={isSkipped}
-                        onChange={(e) =>
-                          setTitles((prev) => {
-                            const next = [...prev];
-                            next[i] = e.target.value;
-                            return next;
-                          })
-                        }
-                      />
-                      <button
-                        type="button"
-                        className="btn-sm btn-ghost"
-                        onClick={() =>
-                          setSkipped((prev) => {
-                            const next = new Set(prev);
-                            if (next.has(i)) next.delete(i);
-                            else next.add(i);
-                            return next;
-                          })
-                        }
-                      >
-                        {isSkipped ? "Keep" : "Skip"}
-                      </button>
-                    </div>
-                    <div className="brain-note-body">{p.body.slice(0, 280)}</div>
+                  <div className="brain-note-head">
+                    <input
+                      className="brain-note-title"
+                      aria-label={`Title for note ${i + 1}`}
+                      value={titles[i] ?? ""}
+                      disabled={isSkipped}
+                      onChange={(e) =>
+                        setTitles((prev) => {
+                          const next = [...prev];
+                          next[i] = e.target.value;
+                          return next;
+                        })
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn-sm btn-ghost"
+                      onClick={() =>
+                        setSkipped((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(i)) next.delete(i);
+                          else next.add(i);
+                          return next;
+                        })
+                      }
+                    >
+                      {isSkipped ? "Keep" : "Skip"}
+                    </button>
                   </div>
-                );
-              })}
-            </div>
+                  <div className="brain-note-body">{p.body.slice(0, 280)}</div>
+                </div>
+              );
+            })}
+          </div>
 
-            <div className="brain-options">
-              <label className="brain-folder">
-                Add to
-                <select value={folderChoice} onChange={(e) => setFolderChoice(e.target.value)}>
-                  <option value="">No folder</option>
-                  {folders.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.name}
-                    </option>
-                  ))}
-                  <option value="__new__">New folder…</option>
-                </select>
-              </label>
-              {folderChoice === "__new__" ? (
-                <input
-                  className="brain-newfolder"
-                  aria-label="New folder name"
-                  placeholder="Folder name"
-                  value={newFolderName}
-                  onChange={(e) => setNewFolderName(e.target.value)}
-                />
-              ) : null}
-              {sourceNoteId ? (
-                <label className="brain-delete-source">
-                  <input
-                    type="checkbox"
-                    checked={deleteSource}
-                    onChange={(e) => setDeleteSource(e.target.checked)}
-                  />
-                  Delete the original note
-                </label>
-              ) : null}
-            </div>
-
-            {error ? (
-              <p role="alert" className="brain-error">
-                {error}
-              </p>
+          <div className="brain-options">
+            <label className="brain-folder">
+              Add to
+              <select value={folderChoice} onChange={(e) => setFolderChoice(e.target.value)}>
+                <option value="">No folder</option>
+                {folders.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name}
+                  </option>
+                ))}
+                <option value="__new__">New folder…</option>
+              </select>
+            </label>
+            {folderChoice === "__new__" ? (
+              <input
+                className="brain-newfolder"
+                aria-label="New folder name"
+                placeholder="Folder name"
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+              />
             ) : null}
+            {sourceNoteId ? (
+              <label className="brain-delete-source">
+                <input
+                  type="checkbox"
+                  checked={deleteSource}
+                  onChange={(e) => setDeleteSource(e.target.checked)}
+                />
+                Delete the original note
+              </label>
+            ) : null}
+          </div>
 
-            <div className="hstack spread" style={{ marginTop: 14 }}>
-              <button type="button" className="btn-sm btn-ghost" onClick={() => setProposed(null)}>
-                Back
+          {error ? (
+            <p role="alert" className="brain-error">
+              {error}
+            </p>
+          ) : null}
+
+          <div className="hstack spread" style={{ marginTop: 14 }}>
+            <button type="button" className="btn-sm btn-ghost" onClick={() => setProposed(null)}>
+              Back
+            </button>
+            <div className="hstack" style={{ gap: 8 }}>
+              <button type="button" className="btn-sm btn-ghost" onClick={onClose}>
+                Cancel
               </button>
-              <div className="hstack" style={{ gap: 8 }}>
-                <button type="button" className="btn-sm btn-ghost" onClick={onClose}>
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="btn-sm btn-primary"
-                  disabled={busy || acceptedCount === 0}
-                  onClick={() => void create()}
-                >
-                  {busy
-                    ? "Creating…"
-                    : `Create ${acceptedCount} note${acceptedCount === 1 ? "" : "s"}`}
-                </button>
-              </div>
+              <button
+                type="button"
+                className="btn-sm btn-primary"
+                disabled={busy || acceptedCount === 0}
+                onClick={() => void create()}
+              >
+                {busy
+                  ? "Creating…"
+                  : `Create ${acceptedCount} note${acceptedCount === 1 ? "" : "s"}`}
+              </button>
             </div>
-          </>
-        )}
-      </div>
-    </div>
+          </div>
+        </>
+      )}
+    </Modal>
   );
 }

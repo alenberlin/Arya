@@ -9,16 +9,26 @@ const FOCUSABLE =
 
 /** The shared modal shell: backdrop, focus trap, Escape-to-close, and focus
  * restore on close. Exported so richer one-off dialogs (e.g. the AI-sort
- * review) get the same behaviour without duplicating it. */
+ * review) get the same behaviour without duplicating it.
+ *
+ * @param className Extra classes for the dialog box (e.g. a wider card).
+ * @param dismissOnBackdrop Whether a click outside closes the dialog. Turn it
+ * off for dialogs holding work that a stray click must not discard; Escape and
+ * the dialog's own buttons still close them.
+ */
 export function Modal({
   open,
   onClose,
   labelledBy,
+  className,
+  dismissOnBackdrop = true,
   children,
 }: {
   open: boolean;
   onClose: () => void;
   labelledBy: string;
+  className?: string;
+  dismissOnBackdrop?: boolean;
   children: ReactNode;
 }) {
   const modalRef = useRef<HTMLDivElement>(null);
@@ -40,14 +50,30 @@ export function Modal({
         return;
       }
       if (e.key !== "Tab") return;
-      const nodes = modalRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE);
-      if (!nodes || nodes.length === 0) return;
+      const dialog = modalRef.current;
+      if (!dialog) return;
+      const nodes = dialog.querySelectorAll<HTMLElement>(FOCUSABLE);
+      if (nodes.length === 0) {
+        // Nothing to move to: keep focus on the dialog rather than letting Tab
+        // walk into the page behind it.
+        e.preventDefault();
+        dialog.focus();
+        return;
+      }
       const first = nodes[0];
       const last = nodes[nodes.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
+      const active = document.activeElement;
+      // Focus on the dialog box itself (or somehow outside it) has no place in
+      // the cycle, so Tab enters at the first control and Shift+Tab at the last.
+      const insideCycle =
+        active instanceof HTMLElement && active !== dialog && dialog.contains(active);
+      if (!insideCycle) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && active === first) {
         e.preventDefault();
         last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
+      } else if (!e.shiftKey && active === last) {
         e.preventDefault();
         first.focus();
       }
@@ -55,6 +81,15 @@ export function Modal({
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [open, onClose]);
+
+  // Move focus into the dialog when it opens, unless a control inside already
+  // took it with autoFocus; otherwise screen readers stay on the page behind
+  // and the first Tab lands there.
+  useEffect(() => {
+    if (!open) return;
+    const dialog = modalRef.current;
+    if (dialog && !dialog.contains(document.activeElement)) dialog.focus();
+  }, [open]);
 
   // Return focus to the trigger when the modal closes (keyed on `open` alone so
   // an unstable onClose closure can't fire this on every re-render).
@@ -69,18 +104,23 @@ export function Modal({
   if (!open) return null;
   return (
     <div className="modal-root">
-      <button
-        type="button"
-        className="modal-backdrop bare"
-        aria-label="Close dialog"
-        onClick={onClose}
-      />
+      {dismissOnBackdrop ? (
+        <button
+          type="button"
+          className="modal-backdrop bare"
+          aria-label="Close dialog"
+          onClick={onClose}
+        />
+      ) : (
+        <div className="modal-backdrop" aria-hidden="true" />
+      )}
       <div
         ref={modalRef}
-        className="modal"
+        className={className ? `modal ${className}` : "modal"}
         role="dialog"
         aria-modal="true"
         aria-labelledby={labelledBy}
+        tabIndex={-1}
       >
         {children}
       </div>

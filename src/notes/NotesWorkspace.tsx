@@ -1733,43 +1733,42 @@ export function NotesWorkspace({
         </div>
       </Modal>
 
-      {sortPreview !== null ? (
-        <div role="dialog" aria-label="sorted note preview" className="modal-overlay">
-          <div className="panel modal-card">
-            <div className="panel-title" style={{ marginBottom: 4 }}>
-              Sorted note
-            </div>
-            <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
-              A reorganized version of your notes, grouped into coherent sections. Accept to replace
-              the note, or discard.
-            </p>
-            <pre className="sort-preview">{sortPreview}</pre>
-            <div className="hstack spread" style={{ marginTop: 14 }}>
-              <button
-                type="button"
-                className="btn-sm btn-ghost"
-                onClick={() => setSortPreview(null)}
-              >
-                Discard
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={() => {
-                  const sorted = sortPreview;
-                  setSortPreview(null);
-                  if (!sorted || !detail) return;
-                  editDetail({ documentJson: "", bodyMd: sorted });
-                  setEditorEpoch((e) => e + 1);
-                  void noteSaves.flush(detail.id);
-                }}
-              >
-                Accept &amp; replace
-              </button>
-            </div>
-          </div>
+      <Modal
+        open={sortPreview !== null}
+        onClose={() => setSortPreview(null)}
+        labelledBy="sort-preview-title"
+        className="modal-card"
+        // Discarding throws away a model run; only Discard or Escape should.
+        dismissOnBackdrop={false}
+      >
+        <div id="sort-preview-title" className="panel-title" style={{ marginBottom: 4 }}>
+          Sorted note
         </div>
-      ) : null}
+        <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
+          A reorganized version of your notes, grouped into coherent sections. Accept to replace the
+          note, or discard.
+        </p>
+        <pre className="sort-preview">{sortPreview}</pre>
+        <div className="hstack spread" style={{ marginTop: 14 }}>
+          <button type="button" className="btn-sm btn-ghost" onClick={() => setSortPreview(null)}>
+            Discard
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => {
+              const sorted = sortPreview;
+              setSortPreview(null);
+              if (!sorted || !detail) return;
+              editDetail({ documentJson: "", bodyMd: sorted });
+              setEditorEpoch((e) => e + 1);
+              void noteSaves.flush(detail.id);
+            }}
+          >
+            Accept &amp; replace
+          </button>
+        </div>
+      </Modal>
 
       <BrainDumpDialog
         open={brainDump !== null}
