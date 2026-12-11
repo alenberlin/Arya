@@ -32,12 +32,13 @@ function isWideLayout(): boolean {
   return window.innerWidth >= KB_WIDE_LAYOUT_PX;
 }
 
-/** Whether the documents start hidden. Below the wide layout they are a drawer
- * over the chat, so a visit opens on the chat unless the collection is empty
- * (adding documents is all there is to do). Beside the chat, the stored choice
- * wins and they start open. */
+/** Whether a collection's documents start hidden. An empty collection always
+ * opens on them: adding documents is all there is to do. Otherwise, below the
+ * wide layout they are a drawer over the chat, so a visit opens on the chat;
+ * beside the chat, the stored choice wins. */
 function initiallyCollapsed(documentCount: number): boolean {
-  if (!isWideLayout()) return documentCount > 0;
+  if (documentCount === 0) return false;
+  if (!isWideLayout()) return true;
   return localStorage.getItem(DOCS_COLLAPSED_KEY) === "true";
 }
 
@@ -366,6 +367,14 @@ function CollectionDetail({
   const [docsCollapsed, setDocsCollapsed] = useState(() =>
     initiallyCollapsed(collection.documentCount),
   );
+  // This component stays mounted across collections, so each newly selected
+  // one gets its own starting state (set during render, so it never flashes
+  // the previous collection's). A reveal request below still wins.
+  const [shownId, setShownId] = useState(collection.id);
+  if (shownId !== collection.id) {
+    setShownId(collection.id);
+    setDocsCollapsed(initiallyCollapsed(collection.documentCount));
+  }
   // Refocus the heading when the selection changes, for screen-reader context.
   useEffect(() => {
     headingRef.current?.focus?.();

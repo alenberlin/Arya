@@ -169,6 +169,73 @@ describe("documents drawer over a narrow window", () => {
   });
 });
 
+// Each collection decides for itself whether it opens on its documents: the
+// state used to be computed once, so a new (empty) collection inherited the
+// previous collection's hidden documents and offered no way to add any.
+describe("switching to an empty collection", () => {
+  const twoCollections = (cmd: string) =>
+    cmd === "kb_list_collections"
+      ? [
+          {
+            id: "c1",
+            name: "Fitness",
+            description: "",
+            createdAt: "",
+            updatedAt: "",
+            documentCount: 1,
+            readyCount: 1,
+          },
+          {
+            id: "c2",
+            name: "Bodybuilding",
+            description: "",
+            createdAt: "",
+            updatedAt: "",
+            documentCount: 0,
+            readyCount: 0,
+          },
+        ]
+      : undefined;
+
+  async function withTwoCollections(run: () => Promise<void>) {
+    const shell = vi.mocked(invoke).getMockImplementation();
+    vi.mocked(invoke).mockImplementation(
+      async (cmd, ...rest) => twoCollections(cmd) ?? shell?.(cmd, ...rest),
+    );
+    try {
+      await run();
+    } finally {
+      if (shell) vi.mocked(invoke).mockImplementation(shell);
+    }
+  }
+
+  beforeEach(() => localStorage.clear());
+
+  it("opens its documents in a narrow window, and the next collection on the chat", async () => {
+    window.innerWidth = 1000;
+    await withTwoCollections(async () => {
+      await openCollection();
+      expect(docsPanel()).toHaveClass("collapsed");
+      await userEvent.click(screen.getByRole("button", { name: /^Bodybuilding/ }));
+      expect(docsPanel()).not.toHaveClass("collapsed");
+      expect(screen.getByRole("button", { name: "Add documents" })).toBeVisible();
+      await userEvent.click(screen.getByRole("button", { name: /^Fitness/ }));
+      expect(docsPanel()).toHaveClass("collapsed");
+    });
+  });
+
+  it("opens its documents beside the chat even when they were hidden before", async () => {
+    window.innerWidth = 1440;
+    localStorage.setItem("arya-kb-docs-collapsed", "true");
+    await withTwoCollections(async () => {
+      await openCollection();
+      expect(docsPanel()).toHaveClass("collapsed");
+      await userEvent.click(screen.getByRole("button", { name: /^Bodybuilding/ }));
+      expect(docsPanel()).not.toHaveClass("collapsed");
+    });
+  });
+});
+
 // Backdrops are <button>s. Without the `bare` opt-out the app-wide button
 // style made each one a 34px strip at the top of the window, so a click
 // anywhere else could not close a menu, the drawer or a dialog.
