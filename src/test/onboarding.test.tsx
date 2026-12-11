@@ -1,7 +1,10 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { invoke } from "@tauri-apps/api/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Onboarding, onboardingComplete } from "../onboarding/Onboarding";
+
+const dictationStatus = { inputMonitoringGranted: true };
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
@@ -9,7 +12,12 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string) => {
     if (cmd === "dictation_status") {
-      return { accessibilityTrusted: true, recording: false, inputDevices: ["Mic"] };
+      return {
+        accessibilityTrusted: true,
+        inputMonitoringGranted: dictationStatus.inputMonitoringGranted,
+        recording: false,
+        inputDevices: ["Mic"],
+      };
     }
     if (cmd === "speech_models_status") {
       return [
@@ -28,6 +36,33 @@ vi.mock("@tauri-apps/api/core", () => ({
 describe("onboarding", () => {
   afterEach(() => {
     localStorage.clear();
+    dictationStatus.inputMonitoringGranted = true;
+  });
+
+  // U3: the Input Monitoring row only described System Settings; there was no
+  // control to get there.
+  it("offers a button to Input Monitoring settings until it is granted", async () => {
+    const user = userEvent.setup();
+    dictationStatus.inputMonitoringGranted = false;
+    localStorage.setItem("arya-onboarding-step", "permissions");
+    render(<Onboarding onFinish={() => {}} />);
+    const open = await screen.findByRole(
+      "button",
+      { name: "Open Input Monitoring" },
+      { timeout: 2500 },
+    );
+    await user.click(open);
+    expect(invoke).toHaveBeenCalledWith("open_input_monitoring_settings");
+  });
+
+  it("shows Input Monitoring as granted without a button once it is", async () => {
+    localStorage.setItem("arya-onboarding-step", "permissions");
+    render(<Onboarding onFinish={() => {}} />);
+    await waitFor(
+      () => expect(screen.getByTestId("ob-input-monitoring")).toHaveTextContent("✓"),
+      { timeout: 2500 },
+    );
+    expect(screen.queryByRole("button", { name: "Open Input Monitoring" })).not.toBeInTheDocument();
   });
 
   it("walks welcome → done and marks complete on finish", async () => {

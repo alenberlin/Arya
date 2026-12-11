@@ -168,6 +168,11 @@ describe("app shell", () => {
     await waitFor(() => {
       expect(screen.getByLabelText("note title")).toHaveValue("New recording");
     });
+    // U3: the Stop button used to be announced as "record".
+    expect(await screen.findByRole("button", { name: "Stop recording" })).toHaveTextContent(
+      "Stop",
+    );
+    expect(screen.queryByRole("button", { name: "record" })).not.toBeInTheDocument();
   });
 
   it("offers recovery for interrupted recordings and recovers on click", async () => {

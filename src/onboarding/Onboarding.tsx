@@ -2,7 +2,11 @@ import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import brand from "../../brand.json";
 import { SpeechModelsCard } from "../account/ModelSettings";
-import { getDictationStatus, openAccessibilitySettings } from "../lib/dictation";
+import {
+  getDictationStatus,
+  openAccessibilitySettings,
+  openInputMonitoringSettings,
+} from "../lib/dictation";
 import { Logo } from "../ui/Logo";
 
 const STORAGE_KEY = "arya-onboarded";
@@ -25,6 +29,7 @@ export function Onboarding({ onFinish }: { onFinish: () => void }) {
     return (ORDER.includes(saved as Step) ? saved : "welcome") as Step;
   });
   const [accessibility, setAccessibility] = useState(false);
+  const [inputMonitoring, setInputMonitoring] = useState(false);
   const [micDevices, setMicDevices] = useState<string[]>([]);
   const [dictationText, setDictationText] = useState<string | null>(null);
 
@@ -37,6 +42,7 @@ export function Onboarding({ onFinish }: { onFinish: () => void }) {
       void getDictationStatus()
         .then((s) => {
           setAccessibility(s.accessibilityTrusted);
+          setInputMonitoring(s.inputMonitoringGranted === true);
           setMicDevices(s.inputDevices);
         })
         .catch(() => {});
@@ -145,10 +151,24 @@ export function Onboarding({ onFinish }: { onFinish: () => void }) {
                 </span>
               </li>
               <li>
-                <span className="ob-check">○</span>
+                <span
+                  className={inputMonitoring ? "ob-check on" : "ob-check"}
+                  data-testid="ob-input-monitoring"
+                >
+                  {inputMonitoring ? "✓" : "○"}
+                </span>
                 <span>
                   <strong>Input Monitoring</strong> — required for the Right Shift trigger. Enable
-                  Arya in System Settings → Privacy &amp; Security → Input Monitoring.
+                  Arya in System Settings → Privacy &amp; Security → Input Monitoring.{" "}
+                  {!inputMonitoring ? (
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={() => void openInputMonitoringSettings()}
+                    >
+                      Open Input Monitoring
+                    </button>
+                  ) : null}
                 </span>
               </li>
             </ul>

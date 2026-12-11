@@ -926,7 +926,7 @@ export function NotesWorkspace({
                   type="button"
                   className="btn-primary"
                   onClick={() => void onRecord()}
-                  aria-label="record"
+                  aria-label="Stop recording"
                 >
                   <StopIcon /> Stop · {formatElapsed(recorder.elapsedMs)}
                 </button>

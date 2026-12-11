@@ -37,6 +37,16 @@ describe("API keys", () => {
     expect(field).toHaveValue("sk-ant-test-value");
   });
 
+  // U3: the key fields had no accessible name, only a placeholder.
+  it("names each API key field after its provider", async () => {
+    render(<ModelSettings />);
+    expect(await screen.findByLabelText("Anthropic (Claude) API key")).toHaveAttribute(
+      "type",
+      "password",
+    );
+    expect(screen.getByLabelText("OpenAI (GPT) API key")).toHaveAttribute("type", "password");
+  });
+
   // B17: `target="_blank"` links did nothing in the app's webview.
   it("opens external links in the browser through the opener plugin", async () => {
     render(<ModelSettings />);

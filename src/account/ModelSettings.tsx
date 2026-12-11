@@ -132,6 +132,7 @@ function ApiKeyRow({
       <div className="hstack" style={{ gap: 8 }}>
         <input
           type="password"
+          aria-label={`${provider.label} API key`}
           className="input"
           style={{ flex: 1, minWidth: 0 }}
           placeholder={isSet ? "Enter a new key to replace" : provider.placeholder}
