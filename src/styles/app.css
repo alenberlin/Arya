@@ -753,6 +753,14 @@ legend {
   color: var(--danger);
   background: var(--danger-soft);
 }
+/* Rename sits left of the trash and is not a destructive action. */
+.note-del.note-rename {
+  right: 40px;
+}
+.note-del.note-rename:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
 .note-del svg {
   width: 15px;
   height: 15px;

@@ -46,6 +46,15 @@ vi.mock("@tauri-apps/api/core", () => ({
         ];
       case "agent_get_messages":
         return [];
+      case "agent_create_session":
+        return {
+          id: "chat-new",
+          title: "New session",
+          model: "ollama:llama3.2",
+          mode: "default",
+          createdAt: "2026-12-11T00:00:00Z",
+          updatedAt: "2026-12-11T00:00:00Z",
+        };
       case "routine_list":
         return [];
       case "mcp_list_servers":
@@ -171,5 +180,30 @@ describe("AgentSection", () => {
     );
     expect(screen.getByLabelText("agent composer")).toBeInTheDocument();
     expect(onOpenConsumed).toHaveBeenCalled();
+  });
+
+  // B8: the tray's "New agent session" only switched to the Agent tab.
+  it("creates and opens a chat when asked to start a new one", async () => {
+    const user = userEvent.setup();
+    const onNewChatConsumed = vi.fn();
+    const { rerender } = renderSection();
+    await screen.findByRole("button", { name: "New chat" });
+    await user.click(screen.getByRole("tab", { name: /Routines/ }));
+    rerender(
+      <AgentActivityProvider>
+        <AgentSection newChatRequested onNewChatConsumed={onNewChatConsumed} />
+      </AgentActivityProvider>,
+    );
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("agent_create_session", {
+        model: "ollama:llama3.2",
+        mode: null,
+      }),
+    );
+    expect(await screen.findByLabelText("agent composer")).toBeInTheDocument();
+    expect(onNewChatConsumed).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "agent_create_session"),
+    ).toHaveLength(1);
   });
 });

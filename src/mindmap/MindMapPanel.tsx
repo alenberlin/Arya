@@ -30,7 +30,8 @@ import {
   type MindmapSummary,
   updateMindmap,
 } from "../lib/mindmap";
-import { MindMapIcon, PlusIcon, StickyNoteIcon, TrashIcon } from "../ui/icons";
+import { PromptDialog } from "../ui/dialogs";
+import { MindMapIcon, PencilIcon, PlusIcon, StickyNoteIcon, TrashIcon } from "../ui/icons";
 import { PaneState } from "../ui/PaneState";
 import "./mindmap.css";
 import { DocumentSaveQueue, type DocumentSaveStatus } from "../notes/documentSaveQueue";
@@ -738,6 +739,7 @@ export function MindMapPanel({
   const [maps, setMaps] = useState<MindmapSummary[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<MindmapSummary | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -766,6 +768,23 @@ export function MindMapPanel({
       const map = await createMindmap();
       await refresh();
       setActiveId(map.id);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const onRename = async (id: string, title: string) => {
+    setRenaming(null);
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    try {
+      // The title shares the canvas's revision chain: written through the save
+      // queue, the canvas's next save carries the revision this rename creates.
+      const base = mapSaves.revision(id) ?? (await getMindmap(id)).revision;
+      await mapSaves.writeExclusive(id, base, (revision) =>
+        updateMindmap(id, { title: trimmed }, revision),
+      );
+      await refresh();
     } catch (e) {
       setError(String(e));
     }
@@ -809,6 +828,15 @@ export function MindMapPanel({
                   onClick={() => setActiveId(map.id)}
                 >
                   {map.title}
+                </button>
+                <button
+                  type="button"
+                  className="note-del note-rename"
+                  aria-label={`rename ${map.title}`}
+                  title="Rename mind map"
+                  onClick={() => setRenaming(map)}
+                >
+                  <PencilIcon />
                 </button>
                 <button
                   type="button"
@@ -863,6 +891,17 @@ export function MindMapPanel({
           />
         )}
       </div>
+      <PromptDialog
+        open={renaming !== null}
+        title="Rename mind map"
+        label="Name"
+        initialValue={renaming?.title ?? ""}
+        submitLabel="Rename"
+        onSubmit={(title) => {
+          if (renaming) void onRename(renaming.id, title);
+        }}
+        onCancel={() => setRenaming(null)}
+      />
     </div>
   );
 }

@@ -34,15 +34,21 @@ const FOLLOW_SLACK_PX = 48;
 export function AgentPanel({
   openSessionId,
   onOpenConsumed,
+  newChatRequested = false,
+  onNewChatConsumed,
 }: {
   /** A chat to open, from a Search or Galaxy result; cleared via `onOpenConsumed`. */
   openSessionId?: string | null;
   onOpenConsumed?: () => void;
+  /** Start a new chat once a model is known; cleared via `onNewChatConsumed`. */
+  newChatRequested?: boolean;
+  onNewChatConsumed?: () => void;
 } = {}) {
   const { isRunning, setRunning, subscribe } = useAgentActivity();
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [models, setModels] = useState<string[]>([]);
   const [model, setModel] = useState<string>("");
+  const [modelsLoaded, setModelsLoaded] = useState(false);
   const [active, setActive] = useState<AgentSession | null>(null);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [live, setLive] = useState<LiveTurn | null>(null);
@@ -189,7 +195,8 @@ export function AgentPanel({
         setModels(list);
         setModel((current) => current || list[0] || "");
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => setError(String(e)))
+      .finally(() => setModelsLoaded(true));
 
     // Approvals and running state are tracked by the activity provider; this
     // view mirrors only the open chat's stream.
@@ -286,7 +293,7 @@ export function AgentPanel({
     followRef.current = log.scrollHeight - log.scrollTop - log.clientHeight <= FOLLOW_SLACK_PX;
   };
 
-  const onNewSession = async () => {
+  const onNewSession = useCallback(async () => {
     if (!model) return;
     try {
       const session = await agentCreateSession(model);
@@ -295,7 +302,16 @@ export function AgentPanel({
     } catch (e) {
       setError(String(e));
     }
-  };
+  }, [model, refreshSessions, openSession]);
+
+  // The request is consumed before creating, so a remount (switching sub-view
+  // and back) can never start a second chat for the same request.
+  useEffect(() => {
+    if (!newChatRequested || !modelsLoaded) return;
+    onNewChatConsumed?.();
+    if (model) void onNewSession();
+    else setError("No chat model is available. Set one up in Account → Models.");
+  }, [newChatRequested, modelsLoaded, model, onNewChatConsumed, onNewSession]);
 
   const onSend = async () => {
     if (!active || running || !input.trim() || unsaved) return;

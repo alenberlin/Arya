@@ -90,6 +90,7 @@ export function App() {
   const [autostartPrompt, setAutostartPrompt] = useState(false);
   const [pendingNote, setPendingNote] = useState<string | null>(null);
   const [pendingOpen, setPendingOpen] = useState<OpenRequest | null>(null);
+  const [newChatRequested, setNewChatRequested] = useState(false);
   const [labsOpen, setLabsOpen] = useState(() => localStorage.getItem("arya-labs-open") === "true");
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [cheatSheetOpen, setCheatSheetOpen] = useState(false);
@@ -97,6 +98,7 @@ export function App() {
 
   const clearPendingNote = useCallback(() => setPendingNote(null), []);
   const clearPendingOpen = useCallback(() => setPendingOpen(null), []);
+  const clearNewChat = useCallback(() => setNewChatRequested(false), []);
   const openIdFor = (kind: OpenKind) => (pendingOpen?.kind === kind ? pendingOpen.id : null);
 
   const toggleLabs = () => {
@@ -200,7 +202,10 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const unlisten = listen("tray:new-session", () => setTab("agent"));
+    const unlisten = listen("tray:new-session", () => {
+      setNewChatRequested(true);
+      setTab("agent");
+    });
     return () => {
       void unlisten.then((fn) => fn());
     };
@@ -245,7 +250,14 @@ export function App() {
     {
       id: "agent",
       name: "Agent",
-      node: <AgentSection openSessionId={openIdFor("agent")} onOpenConsumed={clearPendingOpen} />,
+      node: (
+        <AgentSection
+          openSessionId={openIdFor("agent")}
+          onOpenConsumed={clearPendingOpen}
+          newChatRequested={newChatRequested}
+          onNewChatConsumed={clearNewChat}
+        />
+      ),
     },
     { id: "search", name: "Search", node: <SearchPanel /> },
     { id: "galaxy", name: "Galaxy", node: <GalaxyPanel /> },

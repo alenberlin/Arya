@@ -1,20 +1,27 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { updateMindmap } from "../lib/mindmap";
 import { MindMapPanel } from "../mindmap/MindMapPanel";
 
 const maps = [
   { id: "map-a", title: "Alpha", createdAt: "", updatedAt: "" },
   { id: "map-b", title: "Beta", createdAt: "", updatedAt: "" },
 ];
+let pendingCanvas = true;
 
 // The canvas loads its document through getMindmap; leaving that pending keeps
 // these tests on the list and selection logic rather than xyflow rendering.
 vi.mock("../lib/mindmap", () => ({
   listMindmaps: vi.fn(async () => maps),
-  getMindmap: vi.fn(() => new Promise(() => {})),
+  getMindmap: vi.fn((id: string) =>
+    pendingCanvas
+      ? new Promise(() => {})
+      : Promise.resolve({ id, revision: 7, title: "", docJson: "", createdAt: "", updatedAt: "" }),
+  ),
   createMindmap: vi.fn(),
   deleteMindmap: vi.fn(),
-  updateMindmap: vi.fn(),
+  updateMindmap: vi.fn(async (_id: string, _fields: unknown, revision: number) => revision + 1),
   renameMindmap: vi.fn(),
 }));
 
@@ -29,5 +36,22 @@ describe("MindMapPanel", () => {
     );
     expect(screen.getByRole("button", { name: "Alpha" })).not.toHaveAttribute("aria-current");
     expect(onOpenConsumed).toHaveBeenCalled();
+  });
+
+  // B9: maps could not be renamed, so every row read "New mind map".
+  it("renames a map from its row", async () => {
+    const user = userEvent.setup();
+    render(<MindMapPanel />);
+    const list = await screen.findByRole("list", { name: "mind maps" });
+    await within(list).findByRole("button", { name: "Beta" });
+    pendingCanvas = false;
+    await user.click(within(list).getByRole("button", { name: "rename Beta" }));
+    const field = screen.getByRole("textbox");
+    expect(field).toHaveValue("Beta");
+    await user.clear(field);
+    await user.type(field, "Quarterly plan{Enter}");
+    await waitFor(() =>
+      expect(updateMindmap).toHaveBeenCalledWith("map-b", { title: "Quarterly plan" }, 7),
+    );
   });
 });

@@ -28,17 +28,22 @@ const VIEWS: {
 export function AgentSection({
   openSessionId,
   onOpenConsumed,
+  newChatRequested = false,
+  onNewChatConsumed,
 }: {
   /** A chat to open, from a Search or Galaxy result; cleared via `onOpenConsumed`. */
   openSessionId?: string | null;
   onOpenConsumed?: () => void;
+  /** Start a new chat (the tray's "New agent session"); cleared via `onNewChatConsumed`. */
+  newChatRequested?: boolean;
+  onNewChatConsumed?: () => void;
 } = {}) {
   const [view, setView] = useState<AgentView>("chat");
 
   // A chat result must land in the chat view whichever sub-view was open.
   useEffect(() => {
-    if (openSessionId) setView("chat");
-  }, [openSessionId]);
+    if (openSessionId || newChatRequested) setView("chat");
+  }, [openSessionId, newChatRequested]);
 
   return (
     <div className="agent-section">
@@ -60,7 +65,12 @@ export function AgentSection({
       <ApprovalTray />
       <div className="agent-section-body">
         {view === "chat" ? (
-          <AgentPanel openSessionId={openSessionId} onOpenConsumed={onOpenConsumed} />
+          <AgentPanel
+            openSessionId={openSessionId}
+            onOpenConsumed={onOpenConsumed}
+            newChatRequested={newChatRequested}
+            onNewChatConsumed={onNewChatConsumed}
+          />
         ) : null}
         {view === "routines" ? <RoutinesPanel /> : null}
         {view === "mcp" ? <McpPanel /> : null}

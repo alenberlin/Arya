@@ -142,6 +142,54 @@ export class DocumentSaveQueue<T> {
     entry.running = undefined;
   }
 
+  /**
+   * Run a write outside the snapshot chain (a rename) without breaking it. It
+   * waits for any in-flight save, writes against the acknowledged revision, and
+   * rebases a draft staged meanwhile onto the result, so the next save does not
+   * fail its compare-and-swap. Saves staged during the write wait for it.
+   *
+   * @param id - The document.
+   * @param baseRevision - The revision to write against when nothing was saved yet.
+   * @param write - Performs the write at the given revision; resolves to the new one.
+   * @throws Whatever `write` throws; the revision is then left unchanged.
+   */
+  async writeExclusive(
+    id: string,
+    baseRevision: number,
+    write: (revision: number) => Promise<number>,
+  ): Promise<void> {
+    let entry = this.entries.get(id);
+    if (!entry) {
+      entry = { draft: null, revision: baseRevision, status: { state: "idle", error: null } };
+      this.entries.set(id, entry);
+    }
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    while (entry.running) await entry.running;
+    const target = entry;
+    // Held as `running` so a flush started meanwhile waits instead of writing
+    // with the revision this write is about to replace.
+    const exclusive = (async () => {
+      target.revision = await write(target.revision);
+      if (target.draft) {
+        target.draft.revision = target.revision;
+        localStorage.setItem(this.key(id), JSON.stringify(target.draft));
+      }
+    })();
+    target.running = exclusive;
+    try {
+      await exclusive;
+    } finally {
+      target.running = undefined;
+      this.emit(id);
+      if (target.draft && this.entries.get(id) === target) {
+        target.timer = setTimeout(() => void this.flush(id), 600);
+      }
+    }
+  }
+
   /** Flush all pending documents on navigation/shutdown; journals cover abrupt exit. */
   async flushAll(): Promise<void> {
     await Promise.all([...this.entries.keys()].map((id) => this.flush(id)));

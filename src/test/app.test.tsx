@@ -95,6 +95,21 @@ vi.mock("@tauri-apps/api/core", () => ({
         return [];
       case "list_links_to":
         return [];
+      case "agent_list_models":
+        return ["ollama:llama3.2"];
+      case "agent_list_sessions":
+        return [];
+      case "agent_create_session":
+        return {
+          id: "tray-chat",
+          title: "New session",
+          model: "ollama:llama3.2",
+          mode: "default",
+          createdAt: "2026-12-11T00:00:00Z",
+          updatedAt: "2026-12-11T00:00:00Z",
+        };
+      case "agent_get_messages":
+        return [];
       case "recover_recording":
         backend.recovered.push(String(args?.sessionId));
         return "n1";
@@ -247,5 +262,27 @@ describe("app shell", () => {
     const pane = await screen.findByTestId("mindmap-pane");
     expect(pane).toBeVisible();
     expect(pane).toHaveTextContent("map-42");
+  });
+
+  // B8: the tray's "New agent session" used to switch tabs without a new chat.
+  it("starts a new chat from the tray", async () => {
+    render(<App />);
+    await screen.findByRole("button", { name: "record" });
+    const trayListener = () =>
+      vi
+        .mocked(listen)
+        .mock.calls.filter(([name]) => name === "tray:new-session")
+        .at(-1)?.[1];
+    await waitFor(() => expect(trayListener()).toBeDefined());
+    act(() => {
+      trayListener()?.({ event: "tray:new-session", id: 1, payload: null });
+    });
+    expect(screen.getByRole("button", { name: /^Agent/ })).toHaveAttribute("aria-current", "page");
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("agent_create_session", {
+        model: "ollama:llama3.2",
+        mode: null,
+      }),
+    );
   });
 });

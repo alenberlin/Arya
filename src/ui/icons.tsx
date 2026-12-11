@@ -148,6 +148,12 @@ export const ThemeIcon = (p: IconProps) => (
     <line x1="16.6" y1="7.4" x2="18" y2="6" />
   </svg>
 );
+export const PencilIcon = (p: IconProps) => (
+  <svg {...base} strokeWidth={1.7} {...p} aria-hidden="true">
+    <path d="M14.5 5.5l4 4" />
+    <path d="M4 20l1-4.5L15.8 4.7a1.8 1.8 0 0 1 2.5 0l1 1a1.8 1.8 0 0 1 0 2.5L8.5 19z" />
+  </svg>
+);
 export const TrashIcon = (p: IconProps) => (
   <svg {...base} strokeWidth={1.7} {...p} aria-hidden="true">
     <path d="M4 7h16" />
