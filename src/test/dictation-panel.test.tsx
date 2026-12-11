@@ -425,4 +425,20 @@ describe("dictation panel", () => {
     expect(menu.style.left).toBe("400px");
     expect(menu.style.top).toBe("228px");
   });
+
+  // U3: menus opened from the keyboard left focus on the trigger, so arrow
+  // keys did nothing and screen readers never entered the menu.
+  it("moves focus through the actions menu from the keyboard and back", async () => {
+    const user = userEvent.setup();
+    render(<DictationPanel />);
+    const trigger = await screen.findByRole("button", { name: "dictation actions" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("menuitem", { name: "Convert to note" })).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menuitem", { name: "Convert to meeting minutes" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
 });

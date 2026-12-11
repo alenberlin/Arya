@@ -33,6 +33,7 @@ import {
 import { TRANSLATE_LANGUAGES } from "../lib/languages";
 import { TypeToConfirmDialog, useConfirm } from "../ui/dialogs";
 import { useKeepInViewport } from "../ui/menuPosition";
+import { useMenuKeyboard } from "../ui/useMenuKeyboard";
 import { POLISH_LEVELS, SPEECH_LANGUAGES, SPEECH_MODELS, STYLES, TONES } from "./options";
 import { RecentDictations } from "./RecentDictations";
 
@@ -77,6 +78,7 @@ export function DictationPanel({
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
   const menuRef = useRef<HTMLDivElement | null>(null);
   useKeepInViewport(menuRef, menuFor);
+  useMenuKeyboard(menuRef, menuFor !== null, () => setMenuFor(null));
 
   // Open the ⋯ menu, clamped so it never spills off the bottom/right edge.
   const openMenu = (id: string, clientX: number, clientY: number) => {

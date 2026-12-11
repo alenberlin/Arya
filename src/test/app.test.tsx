@@ -150,6 +150,21 @@ describe("app shell", () => {
     expect(screen.getByRole("button", { name: "Agent" })).not.toHaveAttribute("aria-current");
   });
 
+  // U3: the account menu kept focus on its button and ignored Escape.
+  it("moves focus into the account menu and closes it with Escape", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    const account = await screen.findByRole("button", { name: /^Account/ });
+    account.focus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("button", { name: /Account & models/ })).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByLabelText("theme")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("button", { name: "Close menu" })).not.toBeInTheDocument();
+    expect(account).toHaveFocus();
+  });
+
   it("closes the account menu from a click anywhere outside it", async () => {
     const user = userEvent.setup();
     render(<App />);

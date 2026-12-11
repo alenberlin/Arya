@@ -68,6 +68,7 @@ import { type MentionTarget, parseInitialContent } from "./blockDocument";
 import { NoteBanners } from "./NoteBanners";
 import "./notes-chrome.css";
 import { useKeepInViewport } from "../ui/menuPosition";
+import { useMenuKeyboard } from "../ui/useMenuKeyboard";
 import { DocumentSaveQueue, type DocumentSaveStatus } from "./documentSaveQueue";
 import { splitFolders } from "./folders";
 import {
@@ -193,6 +194,11 @@ export function NotesWorkspace({
   const savedDetailRef = useRef<NoteDetail | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   useKeepInViewport(menuRef, noteMenu);
+  useMenuKeyboard(menuRef, noteMenu !== null, () => setNoteMenu(null));
+  // The folder dropdown's wrapper also holds its trigger, so the keyboard
+  // behaviour needs the menu element itself.
+  const folderMenuListRef = useRef<HTMLDivElement | null>(null);
+  useMenuKeyboard(folderMenuListRef, folderMenuOpen, () => setFolderMenuOpen(false));
   const mentionsRef = useRef<MentionTarget[]>([]);
   const deletedNoteIds = useRef(new Set<string>());
   // Mirrors `detail` so the debounced auto-title callback below can read the
@@ -1049,7 +1055,7 @@ export function NotesWorkspace({
                   <ChevronDownIcon />
                 </button>
                 {folderMenuOpen ? (
-                  <div className="folder-menu" role="menu">
+                  <div className="folder-menu" role="menu" ref={folderMenuListRef}>
                     {folders.length > 8 ? (
                       <input
                         // biome-ignore lint/a11y/noAutofocus: opening the folder menu should focus its filter

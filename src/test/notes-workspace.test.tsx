@@ -24,6 +24,7 @@ const state = {
   summaries: false,
   writes: [] as Record<string, unknown>[],
   pendingDetail: null as Promise<typeof noteDetail> | null,
+  folders: [] as { id: string; name: string; createdAt: string }[],
 };
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -74,6 +75,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "create_recording_summary_note":
         return "summary-note";
       case "list_folders":
+        return state.folders;
       case "get_note_turns":
       case "list_attachments":
       case "list_links_to":
@@ -109,6 +111,7 @@ describe("NotesWorkspace", () => {
     state.summaries = false;
     state.writes = [];
     state.pendingDetail = null;
+    state.folders = [];
     localStorage.clear();
   });
 
@@ -211,6 +214,45 @@ describe("NotesWorkspace", () => {
     expect(screen.getByRole("button", { name: "Retry save" })).toBeInTheDocument();
     expect(localStorage.getItem("arya:draft:v1:note:note-1")).toContain("Unsaved title");
   });
+  // U3: the note options menu could not be used from the keyboard.
+  it("moves focus into the note options menu from the keyboard and back", async () => {
+    const user = userEvent.setup();
+    render(<NotesWorkspace />);
+    const list = await screen.findByRole("list", { name: "notes" });
+    await user.click(within(list).getAllByRole("button", { name: /Saved note/ })[0]);
+    const trigger = await screen.findByRole("button", { name: "Note options" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("menuitem", { name: "Add sub-page" })).toHaveFocus();
+    await user.keyboard("{End}");
+    expect(screen.getByRole("menuitem", { name: "Delete note" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it("moves focus into the overflow folder menu, keeping its filter first", async () => {
+    const user = userEvent.setup();
+    const folder = (n: number) => ({ id: `f${n}`, name: `Folder ${n}`, createdAt: "" });
+    state.folders = Array.from({ length: 5 }, (_, i) => folder(i + 1));
+    const { unmount } = render(<NotesWorkspace />);
+    const more = await screen.findByRole("button", { name: /More/ });
+    more.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("menuitem", { name: "Folder 4" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(more).toHaveFocus();
+    unmount();
+
+    // With many folders the filter field opens focused, and Arrow Down enters the list.
+    state.folders = Array.from({ length: 10 }, (_, i) => folder(i + 1));
+    render(<NotesWorkspace />);
+    await user.click(await screen.findByRole("button", { name: /More/ }));
+    expect(screen.getByLabelText("Filter folders")).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menuitem", { name: "Folder 4" })).toHaveFocus();
+  });
+
   it("shows the Sort preview as a modal dialog that Escape discards", async () => {
     const user = userEvent.setup();
     render(<NotesWorkspace />);

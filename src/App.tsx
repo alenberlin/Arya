@@ -41,6 +41,7 @@ import {
 } from "./ui/icons";
 import { Logo } from "./ui/Logo";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
+import { useMenuKeyboard } from "./ui/useMenuKeyboard";
 
 type Tab =
   | "notes"
@@ -82,6 +83,10 @@ const LABS_NAV: NavItem[] = [
  * Main-window shell: a tinted sidebar of pillars over a warm ground, with each
  * screen laid out as its own inset panel in the padded main region.
  */
+/** The account menu mixes buttons with the theme select, so the arrow keys
+ * move between all of its controls (the select keeps its own arrows). */
+const USER_MENU_CONTROLS = "button:not([disabled]), select:not([disabled])";
+
 export function App() {
   const [tab, setTab] = useState<Tab>("notes");
   const [onboarded, setOnboarded] = useState(onboardingComplete);
@@ -93,6 +98,8 @@ export function App() {
   const [newChatRequested, setNewChatRequested] = useState(false);
   const [labsOpen, setLabsOpen] = useState(() => localStorage.getItem("arya-labs-open") === "true");
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const userMenuRef = useRef<HTMLDivElement>(null);
+  useMenuKeyboard(userMenuRef, userMenuOpen, () => setUserMenuOpen(false), USER_MENU_CONTROLS);
   const [cheatSheetOpen, setCheatSheetOpen] = useState(false);
   const gTimer = useRef<number | null>(null);
 
@@ -372,7 +379,7 @@ export function App() {
                   aria-label="Close menu"
                   onClick={() => setUserMenuOpen(false)}
                 />
-                <div className="context-menu user-menu">
+                <div ref={userMenuRef} className="context-menu user-menu">
                   <button
                     type="button"
                     onClick={() => {

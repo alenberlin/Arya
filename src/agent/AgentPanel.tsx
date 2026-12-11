@@ -20,6 +20,7 @@ import { getNote, updateNote } from "../lib/notes";
 import { aiTransform } from "../lib/transform";
 import { useConfirm } from "../ui/dialogs";
 import { AgentIcon, CheckIcon, LockIcon, SendIcon } from "../ui/icons";
+import { useMenuKeyboard } from "../ui/useMenuKeyboard";
 import { useAgentActivity } from "./AgentActivity";
 import { AgentSessionList } from "./AgentSessionList";
 import { MessageView, toolSummary } from "./MessageView";
@@ -61,6 +62,7 @@ export function AgentPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [sessionMenu, setSessionMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const sessionMenuRef = useRef<HTMLDivElement | null>(null);
+  useMenuKeyboard(sessionMenuRef, sessionMenu !== null, () => setSessionMenu(null));
   const unsavedTurns = useRef(new Map<string, string>());
   const activeRef = useRef<string | null>(null);
   activeRef.current = active?.id ?? null;

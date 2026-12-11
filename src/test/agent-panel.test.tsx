@@ -280,6 +280,23 @@ describe("AgentPanel", () => {
     expect(top).toBe(1800);
   });
 
+  // U3: the chat actions menu could not be used from the keyboard.
+  it("moves focus through the chat actions menu from the keyboard and back", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    const trigger = await screen.findByRole("button", { name: "actions for Chat 1" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("menuitem", { name: "Convert to note" })).toHaveFocus();
+    await user.keyboard("{End}");
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
   // B10: deleting a chat used to happen on the first click, with no way back.
   it("asks before deleting a chat", async () => {
     const user = userEvent.setup();
