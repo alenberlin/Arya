@@ -118,7 +118,7 @@ export function SafetyCard({ tier }: SafetyCardProps) {
           <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
             {tier === "cloud"
               ? "Your text leaves this Mac to reach the cloud model. Three guards decide what it can do:"
-              : "Everything runs on this Mac. Two guards decide what the agent can touch:"}
+              : "Two guards decide what the agent can touch:"}
           </div>
         </div>
       </div>
@@ -137,19 +137,19 @@ export function SafetyCard({ tier }: SafetyCardProps) {
         <SafetyItem
           icon={<LockIcon />}
           title="Seatbelt write-jail"
-          body="The sidecar runs under a macOS sandbox profile that whitelists the agent workspace and your notes folder. Anything outside is denied at the kernel level — no prompt, no override."
+          body="The agent runs under a macOS sandbox that lets it write only inside its own workspace folder. Writing anywhere else is blocked by the kernel, and no prompt can allow it."
         />
         <SafetyItem
           icon={<CheckIcon />}
-          title="Per-tool approval"
-          body={`Before the agent runs a tool, you'll see a prompt like "Allow Arya to run name?" — approve or deny each one individually. Nothing runs without an explicit OK.`}
+          title="Approval for anything riskier"
+          body={`Running a program, using an MCP tool, or reading a file outside the workspace pauses with "Allow Arya to run name?" — allow once, for this session, or deny. Reading, writing and searching inside the workspace don't ask.`}
           em="name"
         />
         {tier === "cloud" ? (
           <SafetyItem
             icon={<ShieldIcon />}
             title="Scope"
-            body="The agent can read your notes and the workspace folder, and propose edits to either. It cannot read other apps, your desktop, browser, or system files. Your text is sent only when a turn is in flight — no background uploads."
+            body="The agent can search your notes, transcripts, dictations and past chats, and read files in its workspace; what it finds goes to the cloud model with your prompt. It can't edit your notes. Your text is sent only when a turn is in flight — no background uploads."
           />
         ) : null}
       </ul>

@@ -11,6 +11,12 @@ const backend: {
   sent: string[];
   deleted: string[];
   failRead: boolean;
+  /** Chats created through agent_create_session. */
+  created: number;
+  /** While set, agent_create_session waits for it. */
+  createGate?: Promise<void>;
+  /** Name a chat after its first message on send, as the shell does. */
+  titleOnSend: boolean;
   event?: (event: { payload: { sessionId: string; event: AgentEvent } }) => void;
 } = {
   ollamaUrl: "http://127.0.0.1:11434",
@@ -18,6 +24,8 @@ const backend: {
   sent: [],
   deleted: [],
   failRead: false,
+  created: 0,
+  titleOnSend: false,
 };
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -35,6 +43,8 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "agent_list_sessions":
         return backend.sessions;
       case "agent_create_session": {
+        backend.created += 1;
+        await backend.createGate;
         const session: AgentSession = {
           id: `session-${backend.sessions.length + 1}`,
           title: `Chat ${backend.sessions.length + 1}`,
@@ -51,6 +61,11 @@ vi.mock("@tauri-apps/api/core", () => ({
         return [];
       case "agent_send":
         backend.sent.push(String(args?.text));
+        if (backend.titleOnSend) {
+          backend.sessions = backend.sessions.map((s) =>
+            s.id === args?.sessionId ? { ...s, title: String(args?.text) } : s,
+          );
+        }
         return null;
       case "agent_cancel":
         throw new Error("The agent did not answer the stop request.");
@@ -84,6 +99,22 @@ const renderPanel = () =>
     </AgentActivityProvider>,
   );
 
+/** A stored chat, as agent_list_sessions returns it. */
+const chat = (n: number, model = "ollama:llama3.2"): AgentSession => ({
+  id: `session-${n}`,
+  title: `Chat ${n}`,
+  model,
+  mode: "default",
+  createdAt: "2026-07-06T00:00:00Z",
+  updatedAt: "2026-07-06T00:00:00Z",
+});
+
+/** Opens a stored chat from the list and waits for its composer. */
+async function openChat(user: ReturnType<typeof userEvent.setup>, name: string) {
+  await user.click(await screen.findByRole("button", { name }));
+  await screen.findByLabelText("agent composer");
+}
+
 describe("AgentPanel", () => {
   beforeEach(() => {
     setWindowWidth(1024);
@@ -92,6 +123,9 @@ describe("AgentPanel", () => {
     backend.sent = [];
     backend.deleted = [];
     backend.failRead = false;
+    backend.created = 0;
+    backend.createGate = undefined;
+    backend.titleOnSend = false;
   });
 
   it("shows local privacy copy only for local models", async () => {
@@ -128,10 +162,11 @@ describe("AgentPanel", () => {
 
   it("keeps describing the open chat's model when the new-chat picker changes", async () => {
     const user = userEvent.setup();
+    backend.sessions = [chat(1)];
     renderPanel();
 
     await screen.findByLabelText("agent model");
-    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await openChat(user, "Chat 1");
     expect(await screen.findByText(/Ollama on this Mac/)).toBeInTheDocument();
 
     await user.selectOptions(screen.getByLabelText("agent model"), "openai:gpt-5-mini");
@@ -177,9 +212,10 @@ describe("AgentPanel", () => {
   });
   it("retains the response and offers retry when completion cannot be saved", async () => {
     const user = userEvent.setup();
+    backend.sessions = [chat(1)];
     renderPanel();
     await screen.findByLabelText("agent model");
-    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await openChat(user, "Chat 1");
     backend.failRead = true;
     act(() =>
       backend.event?.({
@@ -212,34 +248,37 @@ describe("AgentPanel", () => {
   // chat showed the previous chat's Stop button and Stop cancelled the wrong chat.
   it("keeps the running state with its own chat", async () => {
     const user = userEvent.setup();
+    backend.sessions = [chat(1)];
     renderPanel();
     await screen.findByLabelText("agent model");
-    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await openChat(user, "Chat 1");
     await screen.findByLabelText("agent composer");
     emit("session-1", { kind: "turn-started" });
     expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "New chat" }));
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Chat 2" })).toHaveAttribute(
-        "aria-current",
-        "true",
-      ),
-    );
-    await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument(),
     );
     const composer = screen.getByLabelText<HTMLTextAreaElement>("agent composer");
     await user.type(composer, "hello two{Enter}");
     await waitFor(() => expect(backend.sent).toEqual(["hello two"]));
+    // The new chat is stored with its first message and is the open one.
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Chat 2" })).toHaveAttribute(
+        "aria-current",
+        "true",
+      ),
+    );
   });
 
   // B4: the Send button was disabled while running but Enter was not.
   it("does not send on Enter while the chat's turn is running", async () => {
     const user = userEvent.setup();
+    backend.sessions = [chat(1)];
     renderPanel();
     await screen.findByLabelText("agent model");
-    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await openChat(user, "Chat 1");
     const composer = await screen.findByLabelText<HTMLTextAreaElement>("agent composer");
     emit("session-1", { kind: "turn-started" });
     await user.type(composer, "too soon{Enter}");
@@ -272,9 +311,10 @@ describe("AgentPanel", () => {
   // B13: new output used to land below the fold with no scrolling at all.
   it("follows new output unless the reader has scrolled up", async () => {
     const user = userEvent.setup();
+    backend.sessions = [chat(1)];
     renderPanel();
     await screen.findByLabelText("agent model");
-    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await openChat(user, "Chat 1");
     const log = await screen.findByRole("log", { name: "agent conversation" });
     // jsdom has no layout: give the log a fixed viewport and a growing content height.
     let contentHeight = 1000;
@@ -317,6 +357,7 @@ describe("AgentPanel", () => {
   it("puts the chat list in a drawer below the wide layout", async () => {
     const user = userEvent.setup();
     setWindowWidth(800);
+    backend.sessions = [chat(1)];
     renderPanel();
     await screen.findByLabelText("agent model");
     const drawer = document.getElementById("agent-chats-panel") as HTMLElement;
@@ -326,7 +367,6 @@ describe("AgentPanel", () => {
     await user.click(toggle);
     expect(drawer).not.toHaveClass("collapsed");
     await user.click(screen.getByRole("button", { name: "New chat" }));
-    await screen.findByRole("button", { name: "actions for Chat 1" });
     expect(drawer).toHaveClass("collapsed");
 
     // Picking a chat from the drawer also gives the conversation back.
@@ -359,9 +399,9 @@ describe("AgentPanel", () => {
   // U3: the chat actions menu could not be used from the keyboard.
   it("moves focus through the chat actions menu from the keyboard and back", async () => {
     const user = userEvent.setup();
+    backend.sessions = [chat(1)];
     renderPanel();
     await screen.findByLabelText("agent model");
-    await user.click(screen.getByRole("button", { name: "New chat" }));
     const trigger = await screen.findByRole("button", { name: "actions for Chat 1" });
     trigger.focus();
     await user.keyboard("{Enter}");
@@ -376,9 +416,9 @@ describe("AgentPanel", () => {
   // B10: deleting a chat used to happen on the first click, with no way back.
   it("asks before deleting a chat", async () => {
     const user = userEvent.setup();
+    backend.sessions = [chat(1)];
     renderPanel();
     await screen.findByLabelText("agent model");
-    await user.click(screen.getByRole("button", { name: "New chat" }));
     await user.click(await screen.findByRole("button", { name: "actions for Chat 1" }));
     await user.click(screen.getByRole("menuitem", { name: "Delete" }));
     const dialog = await screen.findByRole("dialog", { name: /Delete this chat/ });
@@ -398,9 +438,10 @@ describe("AgentPanel", () => {
   // B11: Steer and Stop dropped their failures, so a dead agent looked obedient.
   it("says when Stop or Steer fails", async () => {
     const user = userEvent.setup();
+    backend.sessions = [chat(1)];
     renderPanel();
     await screen.findByLabelText("agent model");
-    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await openChat(user, "Chat 1");
     await screen.findByLabelText("agent composer");
     emit("session-1", { kind: "turn-started" });
     await user.click(screen.getByRole("button", { name: "Stop" }));
@@ -408,5 +449,90 @@ describe("AgentPanel", () => {
     await user.type(screen.getByLabelText("steer"), "shorter");
     await user.click(screen.getByRole("button", { name: "Steer" }));
     expect(await screen.findByText(/did not take the new direction/)).toBeInTheDocument();
+  });
+  // Every "New chat" click used to create a stored chat at once, so chats that
+  // were never used piled up as "New session" (and a doubled request made two).
+  it("creates a chat only when its first message is sent", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByLabelText("agent model");
+
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    const composer = await screen.findByLabelText<HTMLTextAreaElement>("agent composer");
+    expect(backend.created).toBe(0);
+    expect(backend.sessions).toEqual([]);
+
+    await user.type(composer, "plan my week{Enter}");
+
+    await waitFor(() => expect(backend.sent).toEqual(["plan my week"]));
+    expect(backend.created).toBe(1);
+    expect(backend.sessions.map((s) => s.model)).toEqual(["ollama:llama3.2"]);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Chat 1" })).toHaveAttribute(
+        "aria-current",
+        "true",
+      ),
+    );
+    expect(screen.getByText("plan my week")).toBeInTheDocument();
+  });
+
+  it("is ready to type into before any chat exists", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByLabelText("agent model");
+
+    const composer = await screen.findByLabelText<HTMLTextAreaElement>("agent composer");
+    await user.type(composer, "hello{Enter}");
+
+    await waitFor(() => expect(backend.sent).toEqual(["hello"]));
+    expect(backend.created).toBe(1);
+  });
+
+  it("creates one chat when Enter is pressed again while it is being created", async () => {
+    const user = userEvent.setup();
+    let open!: () => void;
+    backend.createGate = new Promise((resolve) => {
+      open = resolve;
+    });
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    const composer = await screen.findByLabelText<HTMLTextAreaElement>("agent composer");
+
+    await user.type(composer, "first{Enter}");
+    await user.type(composer, "second{Enter}");
+    await act(async () => open());
+
+    await waitFor(() => expect(backend.sent).toEqual(["first"]));
+    expect(backend.created).toBe(1);
+    expect(composer.value).toBe("second");
+  });
+
+  it("leaves the open chat for a blank one on New chat", async () => {
+    const user = userEvent.setup();
+    backend.sessions = [chat(1)];
+    renderPanel();
+    await openChat(user, "Chat 1");
+
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+
+    expect(screen.getByRole("button", { name: "Chat 1" })).not.toHaveAttribute("aria-current");
+    expect(screen.getByLabelText("agent composer")).toHaveFocus();
+    expect(backend.created).toBe(0);
+  });
+  it("shows a new chat under the name its first message gave it", async () => {
+    const user = userEvent.setup();
+    backend.titleOnSend = true;
+    renderPanel();
+    await screen.findByLabelText("agent model");
+
+    await user.type(await screen.findByLabelText("agent composer"), "Plan a deload week{Enter}");
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Plan a deload week" })).toHaveAttribute(
+        "aria-current",
+        "true",
+      ),
+    );
+    expect(document.querySelector(".panel-title")?.textContent).toBe("Plan a deload week");
   });
 });

@@ -11,8 +11,9 @@ interface Posture {
  * Each item states a guarantee the agent runtime actually enforces, in plain
  * language, so the posture is legible without reading the code:
  *  - sandbox → the macOS Seatbelt profile in agent/sidecar.rs (writes confined
- *    to the workspace; default write-mode is "sandboxed")
- *  - approvals → the ApprovalBroker (once / session / deny; unanswered → denied)
+ *    to the workspace, with no approval path out; default write-mode is "sandboxed")
+ *  - approvals → the ApprovalBroker (once / session / deny; unanswered → denied),
+ *    asked by run_command, MCP tools and reads outside the workspace (sidecar tools.ts)
  *  - on-device → the agent lists Ollama models first and Ollama defaults to
  *    this Mac; the chat footer (agent/privacy.ts) names where each prompt goes
  *  - MCP → external tools launch only after confirmation and are gated through
@@ -22,12 +23,12 @@ const POSTURE: Posture[] = [
   {
     icon: ShieldIcon,
     title: "Sandboxed by default",
-    body: "Arya runs the agent under a macOS Seatbelt profile that confines file writes to its own workspace — a kernel boundary, not a policy. Reading or writing anywhere else has to be approved first.",
+    body: "Arya runs the agent under a macOS Seatbelt profile that lets it write only inside its own workspace folder — a kernel boundary, not a policy. Writing anywhere else is blocked outright; reading outside the workspace needs your approval.",
   },
   {
     icon: CheckIcon,
     title: "Every risky tool asks first",
-    body: "Running a command, writing a file, or reaching outside the workspace pauses for your approval — allow once, allow for this session, or deny. Anything you don't answer is denied automatically.",
+    body: "Running a program, using an MCP tool, or reading outside the workspace pauses for your approval — allow once, allow for this session, or deny. Anything you don't answer is denied automatically. Work inside the workspace — reading, writing, searching your notes — doesn't ask.",
   },
   {
     icon: LockIcon,

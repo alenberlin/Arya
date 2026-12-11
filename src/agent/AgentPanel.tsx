@@ -94,6 +94,11 @@ export function AgentPanel({
   // re-read, restored when they scroll back to the end or open a chat.
   const followRef = useRef(true);
   const running = active ? isRunning(active.id) : false;
+  // A new chat is stored when its first message is sent; until the shell
+  // answers, a second Enter must not create (and send to) another one.
+  const creatingRef = useRef(false);
+  const [creating, setCreating] = useState(false);
+  const busy = running || creating;
 
   // Grow the composer with its content — from a five-row floor (CSS min-height)
   // up to a cap, past which it scrolls — so pasting or writing several lines
@@ -319,35 +324,48 @@ export function AgentPanel({
     followRef.current = log.scrollHeight - log.scrollTop - log.clientHeight <= FOLLOW_SLACK_PX;
   };
 
-  const onNewSession = useCallback(async () => {
-    if (!model) return;
+  const showRenamed = useCallback(async (sessionId: string) => {
     try {
-      const session = await agentCreateSession(model);
-      await refreshSessions();
-      await openSession(session);
+      const list = await agentListSessions();
+      setSessions(list);
+      const fresh = list.find((s) => s.id === sessionId);
+      if (fresh && activeRef.current === sessionId) setActive(fresh);
     } catch (e) {
       setError(String(e));
     }
-  }, [model, refreshSessions, openSession]);
+  }, []);
 
-  // The request is consumed before creating, so a remount (switching sub-view
-  // and back) can never start a second chat for the same request.
+  /** Leaves the open chat for a blank one. Nothing is stored until the first
+   * message is sent, so chats that are never used don't pile up. */
+  const startNewChat = useCallback(() => {
+    activeRef.current = null;
+    setActive(null);
+    setMessages([]);
+    setLive(null);
+    followRef.current = true;
+    composerRef.current?.focus();
+  }, []);
+
   useEffect(() => {
     if (!newChatRequested || !modelsLoaded) return;
     onNewChatConsumed?.();
-    if (model) void onNewSession();
+    if (model) startNewChat();
     else setError(NO_CHAT_MODEL_MESSAGE);
-  }, [newChatRequested, modelsLoaded, model, onNewChatConsumed, onNewSession]);
+  }, [newChatRequested, modelsLoaded, model, onNewChatConsumed, startNewChat]);
 
   const onSend = async () => {
     const attached = attachments.items;
-    if (!active || running || unsaved || attachments.preparing > 0) return;
+    if (running || creatingRef.current || unsaved || attachments.preparing > 0) return;
     if (!input.trim() && attached.length === 0) return;
-    const sessionId = active.id;
+    if (!active && !model) {
+      setError(NO_CHAT_MODEL_MESSAGE);
+      return;
+    }
+    let sessionId = active?.id ?? null;
     const text = input.trim();
     // Count the chat as running from the moment of sending: turn-started arrives
     // later, and a second Enter in between would otherwise send twice.
-    setRunning(sessionId, true);
+    if (sessionId) setRunning(sessionId, true);
     followRef.current = true;
     setInput("");
     attachments.clear();
@@ -365,17 +383,36 @@ export function AgentPanel({
       },
     ]);
     try {
+      if (!sessionId) {
+        creatingRef.current = true;
+        setCreating(true);
+        const session = await agentCreateSession(model);
+        sessionId = session.id;
+        setRunning(sessionId, true);
+        // Stay on the new chat unless another one was opened meanwhile.
+        if (activeRef.current === null) {
+          activeRef.current = session.id;
+          setActive(session);
+        }
+      }
+      const created = !active;
       await agentSend(
         sessionId,
         text,
         attached.map((item) => item.attachment),
       );
+      // The shell names a new chat after its first message as it sends it, so
+      // the list (and the open chat's header) is read once that is done.
+      if (created) void showRenamed(sessionId);
     } catch (e) {
-      setRunning(sessionId, false);
+      if (sessionId) setRunning(sessionId, false);
       setError(String(e));
       // The draft comes back so a failed send loses nothing.
       setInput(text);
       attachments.restore(attached);
+    } finally {
+      creatingRef.current = false;
+      setCreating(false);
     }
   };
 
@@ -415,7 +452,7 @@ export function AgentPanel({
           model={model}
           onNewSession={() => {
             setChatsOpen(false);
-            void onNewSession();
+            startNewChat();
           }}
           onSelectSession={(s) => {
             setChatsOpen(false);
@@ -486,169 +523,159 @@ export function AgentPanel({
 
         {tier ? <SafetyCard tier={tier} /> : null}
 
-        {!active ? (
-          <div className="panel-body">
+        <div
+          ref={logRef}
+          className="panel-body"
+          role="log"
+          aria-label="agent conversation"
+          onScroll={onLogScroll}
+        >
+          {!active && messages.length === 0 ? (
             <div className="empty">
               <AgentIcon className="muted" />
               <p style={{ marginTop: 8 }}>
-                Create a session to chat with the agent. Ollama uses your configured endpoint; cloud
-                models send context to the selected provider.
+                Ask anything, or tell Arya to do something. It can search your notes, work with
+                files in its workspace, and run programs you approve.
               </p>
             </div>
-          </div>
-        ) : (
-          <>
-            <div
-              ref={logRef}
-              className="panel-body"
-              role="log"
-              aria-label="agent conversation"
-              onScroll={onLogScroll}
-            >
-              {messages.map((message) => (
-                <MessageView
-                  key={message.id}
-                  message={message}
-                  branchable={!message.id.startsWith("local-")}
-                  onBranch={onBranch}
-                />
-              ))}
-              {live ? (
-                <div className="msg-assistant" style={{ marginBottom: 22 }}>
-                  <div className="agent-avatar">
-                    <AgentIcon />
-                  </div>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    {live.reasoning ? (
-                      <details className="reason" open>
-                        <summary>Reasoning</summary>
-                        <div className="reason-body" style={{ whiteSpace: "pre-wrap" }}>
-                          {live.reasoning}
-                        </div>
-                      </details>
-                    ) : null}
-                    {live.tools.length > 0 ? (
-                      <div className="stack" style={{ gap: 8, marginBottom: 14 }}>
-                        {live.tools.map((tool) => (
-                          <div key={tool.callId} className="tool-chip">
-                            {tool.result ? (
-                              <CheckIcon className="tool-check" />
-                            ) : (
-                              <span className="spinner" />
-                            )}
-                            <span className="tool-name">{tool.name}</span>
-                            <span className="tool-args">
-                              {tool.result ? toolSummary(tool) : "working…"}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    ) : null}
-                    <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.65 }}>
-                      {live.text}
-                      <span className="caret" />
+          ) : null}
+          {messages.map((message) => (
+            <MessageView
+              key={message.id}
+              message={message}
+              branchable={!message.id.startsWith("local-")}
+              onBranch={onBranch}
+            />
+          ))}
+          {live ? (
+            <div className="msg-assistant" style={{ marginBottom: 22 }}>
+              <div className="agent-avatar">
+                <AgentIcon />
+              </div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                {live.reasoning ? (
+                  <details className="reason" open>
+                    <summary>Reasoning</summary>
+                    <div className="reason-body" style={{ whiteSpace: "pre-wrap" }}>
+                      {live.reasoning}
                     </div>
+                  </details>
+                ) : null}
+                {live.tools.length > 0 ? (
+                  <div className="stack" style={{ gap: 8, marginBottom: 14 }}>
+                    {live.tools.map((tool) => (
+                      <div key={tool.callId} className="tool-chip">
+                        {tool.result ? (
+                          <CheckIcon className="tool-check" />
+                        ) : (
+                          <span className="spinner" />
+                        )}
+                        <span className="tool-name">{tool.name}</span>
+                        <span className="tool-args">
+                          {tool.result ? toolSummary(tool) : "working…"}
+                        </span>
+                      </div>
+                    ))}
                   </div>
+                ) : null}
+                <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.65 }}>
+                  {live.text}
+                  <span className="caret" />
                 </div>
-              ) : null}
+              </div>
             </div>
+          ) : null}
+        </div>
 
-            <div style={{ padding: "14px 22px 18px", borderTop: "1px solid var(--border-subtle)" }}>
-              {running ? (
-                <div className="hstack" style={{ marginBottom: 8 }}>
-                  <input
-                    aria-label="steer"
-                    placeholder="Steer the agent…"
-                    value={steerText}
-                    onChange={(e) => setSteerText(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (active && steerText.trim()) {
-                        void agentSteer(active.id, steerText.trim()).catch((e) =>
-                          setError(String(e)),
-                        );
-                        setSteerText("");
-                      }
-                    }}
-                  >
-                    Steer
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (active) void agentCancel(active.id).catch((e) => setError(String(e)));
-                    }}
-                  >
-                    Stop
-                  </button>
-                </div>
-              ) : null}
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void onSend();
+        <div style={{ padding: "14px 22px 18px", borderTop: "1px solid var(--border-subtle)" }}>
+          {running ? (
+            <div className="hstack" style={{ marginBottom: 8 }}>
+              <input
+                aria-label="steer"
+                placeholder="Steer the agent…"
+                value={steerText}
+                onChange={(e) => setSteerText(e.target.value)}
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (active && steerText.trim()) {
+                    void agentSteer(active.id, steerText.trim()).catch((e) => setError(String(e)));
+                    setSteerText("");
+                  }
                 }}
-                className={`composer${attachments.dragOver ? " drag-over" : ""}`}
-                {...attachments.dropTarget}
               >
-                <AttachmentTray attachments={attachments} />
-                <div className="composer-row">
-                  <AttachButton
-                    onFiles={(files) => void attachments.add(files)}
-                    disabled={running}
-                  />
-                  <textarea
-                    ref={composerRef}
-                    aria-label="agent composer"
-                    placeholder="Ask, paste, or tell Arya to do something…"
-                    value={input}
-                    onChange={(e) => setInput(e.target.value)}
-                    rows={5}
-                    style={{ flex: 1 }}
-                    onKeyDown={(e) => {
-                      // Enter submits; Shift+Enter inserts a newline; Cmd/Ctrl+Enter
-                      // also submits, for hands-on-keyboard sending from anywhere in
-                      // a multi-line draft.
-                      if (e.key !== "Enter") return;
-                      if (e.metaKey || e.ctrlKey) {
-                        e.preventDefault();
-                        void onSend();
-                      } else if (!e.shiftKey) {
-                        e.preventDefault();
-                        void onSend();
-                      }
-                    }}
-                  />
-                  <button
-                    type="submit"
-                    className="btn-send"
-                    aria-label="send"
-                    disabled={
-                      running ||
-                      attachments.preparing > 0 ||
-                      (!input.trim() && attachments.items.length === 0)
-                    }
-                  >
-                    <SendIcon />
-                  </button>
-                </div>
-              </form>
-              {attachments.error ? (
-                <p role="alert" className="attachment-error">
-                  {attachments.error}
-                </p>
-              ) : null}
-              {privacy ? (
-                <div className="privacy-note">
-                  {privacy.onThisMac ? <LockIcon /> : null}
-                  {privacy.text}
-                </div>
-              ) : null}
+                Steer
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (active) void agentCancel(active.id).catch((e) => setError(String(e)));
+                }}
+              >
+                Stop
+              </button>
             </div>
-          </>
-        )}
+          ) : null}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void onSend();
+            }}
+            className={`composer${attachments.dragOver ? " drag-over" : ""}`}
+            {...attachments.dropTarget}
+          >
+            <AttachmentTray attachments={attachments} />
+            <div className="composer-row">
+              <AttachButton onFiles={(files) => void attachments.add(files)} disabled={busy} />
+              <textarea
+                ref={composerRef}
+                aria-label="agent composer"
+                placeholder="Ask, paste, or tell Arya to do something…"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                rows={5}
+                style={{ flex: 1 }}
+                onKeyDown={(e) => {
+                  // Enter submits; Shift+Enter inserts a newline; Cmd/Ctrl+Enter
+                  // also submits, for hands-on-keyboard sending from anywhere in
+                  // a multi-line draft.
+                  if (e.key !== "Enter") return;
+                  if (e.metaKey || e.ctrlKey) {
+                    e.preventDefault();
+                    void onSend();
+                  } else if (!e.shiftKey) {
+                    e.preventDefault();
+                    void onSend();
+                  }
+                }}
+              />
+              <button
+                type="submit"
+                className="btn-send"
+                aria-label="send"
+                disabled={
+                  busy ||
+                  attachments.preparing > 0 ||
+                  (!input.trim() && attachments.items.length === 0)
+                }
+              >
+                <SendIcon />
+              </button>
+            </div>
+          </form>
+          {attachments.error ? (
+            <p role="alert" className="attachment-error">
+              {attachments.error}
+            </p>
+          ) : null}
+          {privacy ? (
+            <div className="privacy-note">
+              {privacy.onThisMac ? <LockIcon /> : null}
+              {privacy.text}
+            </div>
+          ) : null}
+        </div>
       </div>
 
       {notice ? (

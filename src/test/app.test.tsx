@@ -439,6 +439,11 @@ describe("app shell", () => {
       trayListener()?.({ event: "tray:new-session", id: 1, payload: null });
     });
     expect(screen.getByRole("button", { name: /^Agent/ })).toHaveAttribute("aria-current", "page");
+    // A blank chat is ready to type into; it is stored with its first message.
+    const composer = await screen.findByLabelText("agent composer");
+    await waitFor(() => expect(composer).toHaveFocus());
+    expect(invoke).not.toHaveBeenCalledWith("agent_create_session", expect.anything());
+    await userEvent.setup().type(composer, "hello{Enter}");
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("agent_create_session", {
         model: "ollama:llama3.2",

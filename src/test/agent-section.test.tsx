@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentActivityProvider } from "../agent/AgentActivity";
 import { AgentSection } from "../agent/AgentSection";
@@ -204,29 +205,45 @@ describe("AgentSection", () => {
     expect(onOpenConsumed).toHaveBeenCalled();
   });
 
-  // B8: the tray's "New agent session" only switched to the Agent tab.
-  it("creates and opens a chat when asked to start a new one", async () => {
+  // B8: the tray's "New agent session" only switched to the Agent tab. It now
+  // opens a blank chat, stored with its first message. It used to store a chat
+  // at once, and under React's StrictMode one request stored two.
+  it("opens a blank chat when asked to start a new one, stored when first sent", async () => {
     const user = userEvent.setup();
     const onNewChatConsumed = vi.fn();
-    const { rerender } = renderSection();
-    await screen.findByRole("button", { name: "New chat" });
-    await user.click(screen.getByRole("tab", { name: /Routines/ }));
-    rerender(
-      <AgentActivityProvider>
-        <AgentSection newChatRequested onNewChatConsumed={onNewChatConsumed} />
-      </AgentActivityProvider>,
+    const view = (newChatRequested: boolean) => (
+      <StrictMode>
+        <AgentActivityProvider>
+          <AgentSection newChatRequested={newChatRequested} onNewChatConsumed={onNewChatConsumed} />
+        </AgentActivityProvider>
+      </StrictMode>
     );
+    const { rerender } = render(view(false));
+    await user.click(await screen.findByRole("button", { name: "Morning chat" }));
+    await user.click(screen.getByRole("tab", { name: /Routines/ }));
+
+    rerender(view(true));
+
+    const composer = await screen.findByLabelText("agent composer");
+    await waitFor(() => expect(onNewChatConsumed).toHaveBeenCalled());
+    rerender(view(false));
+    expect(screen.getByRole("button", { name: "Morning chat" })).not.toHaveAttribute(
+      "aria-current",
+    );
+    const created = () =>
+      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "agent_create_session");
+    expect(created()).toHaveLength(0);
+
+    await user.type(composer, "plan my week{Enter}");
+
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("agent_create_session", {
-        model: "ollama:llama3.2",
-        mode: null,
+      expect(invoke).toHaveBeenCalledWith("agent_send", {
+        sessionId: "chat-new",
+        text: "plan my week",
+        attachments: null,
       }),
     );
-    expect(await screen.findByLabelText("agent composer")).toBeInTheDocument();
-    expect(onNewChatConsumed).toHaveBeenCalledTimes(1);
-    expect(
-      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "agent_create_session"),
-    ).toHaveLength(1);
+    expect(created()).toEqual([["agent_create_session", { model: "ollama:llama3.2", mode: null }]]);
   });
 
   it("sends an attached document with no text and shows it on the message", async () => {
