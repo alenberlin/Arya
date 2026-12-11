@@ -1001,7 +1001,8 @@ hr {
   border-radius: var(--r-sm);
   cursor: pointer;
 }
-.tab[aria-selected="true"] {
+.tab[aria-selected="true"],
+.tab.tab-current {
   background: var(--accent-soft);
   color: var(--accent);
 }

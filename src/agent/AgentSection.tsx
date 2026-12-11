@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AgentIcon, McpIcon, RoutinesIcon, ShieldIcon } from "../ui/icons";
+import { useTabList } from "../ui/useTabList";
 import { AgentPanel } from "./AgentPanel";
 import { ApprovalTray } from "./ApprovalTray";
 import { McpPanel } from "./McpPanel";
@@ -18,6 +19,7 @@ const VIEWS: {
   { id: "mcp", label: "MCP servers", icon: McpIcon },
   { id: "security", label: "Security", icon: ShieldIcon },
 ];
+const VIEW_IDS = VIEWS.map((v) => v.id);
 
 /**
  * The Agent hub: chat, scheduled routines, MCP servers, and the security
@@ -39,6 +41,7 @@ export function AgentSection({
   onNewChatConsumed?: () => void;
 } = {}) {
   const [view, setView] = useState<AgentView>("chat");
+  const tabs = useTabList(VIEW_IDS, view, setView);
 
   // A chat result must land in the chat view whichever sub-view was open.
   useEffect(() => {
@@ -52,9 +55,8 @@ export function AgentSection({
           <button
             key={id}
             type="button"
-            role="tab"
             className="tab"
-            aria-selected={view === id}
+            {...tabs.tabProps(id)}
             onClick={() => setView(id)}
           >
             <Icon />
@@ -63,7 +65,7 @@ export function AgentSection({
         ))}
       </div>
       <ApprovalTray />
-      <div className="agent-section-body">
+      <div className="agent-section-body" {...tabs.panelProps}>
         {view === "chat" ? (
           <AgentPanel
             openSessionId={openSessionId}

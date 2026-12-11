@@ -106,6 +106,24 @@ describe("AgentSection", () => {
   // B2: approvals used to live inside the chat view. Switching sub-tab unmounted
   // the listener, no card showed without an open chat, and opening a chat wiped
   // the list, so the tool auto-denied after 5 minutes.
+  // U3: the sub-tabs controlled no tabpanel and ignored the arrow keys.
+  it("follows the ARIA tabs pattern for the Agent sub-views", async () => {
+    const user = userEvent.setup();
+    renderSection();
+    const chat = screen.getByRole("tab", { name: "Chat" });
+    const panel = screen.getByRole("tabpanel", { name: "Chat" });
+    expect(chat).toHaveAttribute("aria-controls", panel.id);
+    expect(screen.getByRole("tab", { name: "Routines" })).toHaveAttribute("tabindex", "-1");
+    chat.focus();
+    await user.keyboard("{ArrowRight}");
+    const routines = screen.getByRole("tab", { name: "Routines" });
+    expect(routines).toHaveFocus();
+    expect(routines).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel", { name: "Routines" })).toBeInTheDocument();
+    await user.keyboard("{End}");
+    expect(screen.getByRole("tab", { name: "Security" })).toHaveFocus();
+  });
+
   it("keeps a routine's tool approval visible across sub-tabs and chats", async () => {
     const user = userEvent.setup();
     renderSection();

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { axe } from "vitest-axe";
 import { NotesWorkspace } from "../notes/NotesWorkspace";
 
 const noteDetail = {
@@ -147,7 +148,8 @@ describe("NotesWorkspace", () => {
     render(<NotesWorkspace />);
     const list = await screen.findByRole("list", { name: "notes" });
     fireEvent.click(within(list).getAllByRole("button", { name: /Saved note/ })[0]);
-    fireEvent.click(await screen.findByRole("button", { name: "close Saved note" }));
+    // The × is hidden from assistive tech (U3), so it is found by its label.
+    fireEvent.click(await screen.findByLabelText("close Saved note"));
     await act(async () => resolve({ ...noteDetail }));
     expect(screen.queryByLabelText("note title")).not.toBeInTheDocument();
   });
@@ -251,6 +253,40 @@ describe("NotesWorkspace", () => {
     expect(screen.getByLabelText("Filter folders")).toHaveFocus();
     await user.keyboard("{ArrowDown}");
     expect(screen.getByRole("menuitem", { name: "Folder 4" })).toHaveFocus();
+  });
+
+  // U3: each open-note tab was a focusable span wrapping two buttons, with no
+  // tabpanel, so screen readers met nested controls and arrows did nothing.
+  it("follows the ARIA tabs pattern for open notes", async () => {
+    const user = userEvent.setup();
+    state.fail = false;
+    state.extra = true;
+    render(<NotesWorkspace />);
+    const list = await screen.findByRole("list", { name: "notes" });
+    await user.click(within(list).getAllByRole("button", { name: /Saved note/ })[0]);
+    await screen.findByRole("tab", { name: "Saved note" });
+    await user.click(within(list).getAllByRole("button", { name: /Second note/ })[0]);
+    const second = await screen.findByRole("tab", { name: "Second note" });
+    await waitFor(() => expect(second).toHaveAttribute("aria-selected", "true"));
+    const tablist = screen.getByRole("tablist");
+    for (const tab of within(tablist).getAllByRole("tab")) {
+      expect(within(tab).queryByRole("button")).not.toBeInTheDocument();
+    }
+    expect(screen.getByRole("tabpanel", { name: "Second note" })).toContainElement(
+      screen.getByLabelText("note title"),
+    );
+    expect(await axe(tablist)).toHaveNoViolations();
+
+    second.focus();
+    await user.keyboard("{ArrowLeft}");
+    const first = screen.getByRole("tab", { name: "Saved note" });
+    expect(first).toHaveFocus();
+    await waitFor(() => expect(screen.getByLabelText("note title")).toHaveValue("Saved note"));
+
+    // Delete closes the focused tab, as the × button does.
+    await user.keyboard("{Delete}");
+    expect(screen.queryByRole("tab", { name: "Saved note" })).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Second note" })).toBeInTheDocument();
   });
 
   it("shows the Sort preview as a modal dialog that Escape discards", async () => {

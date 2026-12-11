@@ -69,6 +69,7 @@ import { NoteBanners } from "./NoteBanners";
 import "./notes-chrome.css";
 import { useKeepInViewport } from "../ui/menuPosition";
 import { useMenuKeyboard } from "../ui/useMenuKeyboard";
+import { useTabList } from "../ui/useTabList";
 import { DocumentSaveQueue, type DocumentSaveStatus } from "./documentSaveQueue";
 import { splitFolders } from "./folders";
 import {
@@ -864,6 +865,7 @@ export function NotesWorkspace({
     });
 
   const tabTitle = (id: string) => notes.find((n) => n.id === id)?.title ?? "Note";
+  const noteTabs = useTabList(openTabs, activeNoteId, (id) => void openNote(id));
   const recording = recorder.state !== "idle";
   const source = detail && recording ? "mic + system audio" : "";
 
@@ -1160,36 +1162,55 @@ export function NotesWorkspace({
           <div className="panel-head" style={{ paddingBottom: 8 }}>
             <div
               role="tablist"
+              aria-label="open notes"
               className="tabstrip"
               style={{ margin: 0, border: "none", padding: 0 }}
             >
-              {openTabs.map((id) => (
-                <span
-                  key={id}
-                  role="tab"
-                  className="tab"
-                  aria-selected={id === activeNoteId}
-                  tabIndex={0}
-                >
-                  <button type="button" className="tab bare" onClick={() => void openNote(id)}>
-                    {tabTitle(id)}
-                  </button>
-                  <button
-                    type="button"
-                    className="tab-close bare"
-                    aria-label={`close ${tabTitle(id)}`}
-                    onClick={() => closeTab(id)}
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
+              {openTabs.map((id) => {
+                const tab = noteTabs.tabProps(id);
+                return (
+                  <span key={id} className={id === activeNoteId ? "tab tab-current" : "tab"}>
+                    <button
+                      type="button"
+                      className="tab bare"
+                      {...tab}
+                      aria-keyshortcuts="Delete"
+                      onClick={() => void openNote(id)}
+                      onKeyDown={(e) => {
+                        // The × is out of the Tab order (one stop per tab list),
+                        // so the key the Mac labels Delete closes the tab instead.
+                        if (e.key === "Delete" || e.key === "Backspace") {
+                          e.preventDefault();
+                          closeTab(id);
+                          return;
+                        }
+                        tab.onKeyDown(e);
+                      }}
+                    >
+                      {tabTitle(id)}
+                    </button>
+                    {/* A tab list may hold only tabs, so the × is a pointer
+                        shortcut hidden from assistive tech; Delete on the tab
+                        does the same. */}
+                    <button
+                      type="button"
+                      className="tab-close bare"
+                      tabIndex={-1}
+                      aria-hidden="true"
+                      aria-label={`close ${tabTitle(id)}`}
+                      onClick={() => closeTab(id)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
             </div>
           </div>
         ) : null}
 
         {corruptNote ? (
-          <div className="panel-body">
+          <div className="panel-body" {...noteTabs.panelProps}>
             <p role="alert">{error}</p>
             <p>
               The original blocks remain untouched. You can copy the preserved data or recover the
@@ -1222,6 +1243,7 @@ export function NotesWorkspace({
           <div
             className="panel-body note-doc"
             style={{ padding: "22px 28px 28px", maxWidth: 760, width: "100%", margin: "0 auto" }}
+            {...noteTabs.panelProps}
           >
             {error ? (
               <p role="alert" style={{ marginBottom: 12 }}>
