@@ -174,7 +174,11 @@ pub fn is_text_ext(ext: &str) -> bool {
 pub fn extract(ext: &str, bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
     crate::filestage::validate_size(bytes.len() as u64)?;
     if matches!(ext, "docx" | "epub" | "xlsx" | "xlsm") {
-        validate_archive(bytes)?;
+        validate_archive(bytes).map_err(|e| {
+            crate::error::AryaError::message(format!(
+                "this .{ext} file is damaged or is not really a .{ext} ({e})"
+            ))
+        })?;
     }
     let result = match ext {
         "pdf" => extract_pdf(bytes),
@@ -980,6 +984,23 @@ fn entity(name: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn corrupt_pdf_epub_and_docx_files_fail_with_a_message_naming_the_problem() {
+        let garbage = b"\x00\x01 this is not a real document \xff\xfe".repeat(20);
+        let err = extract("pdf", &garbage).expect_err("pdf").to_string();
+        assert!(err.starts_with("could not read PDF"), "{err}");
+        for ext in ["epub", "docx"] {
+            let err = extract(ext, &garbage).expect_err(ext).to_string();
+            assert!(
+                err.starts_with(&format!("this .{ext} file is damaged")),
+                "{err}"
+            );
+        }
+        // A truncated archive is as unreadable as garbage.
+        let err = extract("epub", b"PK\x03\x04truncated").expect_err("truncated epub");
+        assert!(err.to_string().contains("damaged"), "{err}");
+    }
     use super::*;
 
     #[test]

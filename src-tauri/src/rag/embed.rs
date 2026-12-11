@@ -119,6 +119,17 @@ impl OllamaEmbedder {
     }
 }
 
+/// What to tell the user when the request to Ollama never got an answer.
+fn unreachable_message(base_url: &str, e: &reqwest::Error) -> crate::error::AryaError {
+    crate::error::AryaError::message(if e.is_timeout() {
+        format!("Ollama at {base_url} took too long to answer; it may be busy loading a model — try again")
+    } else if e.is_connect() {
+        format!("Ollama isn't running (nothing answered at {base_url}); start Ollama and try again")
+    } else {
+        format!("could not reach Ollama at {base_url}: {e}")
+    })
+}
+
 impl Embedder for OllamaEmbedder {
     fn embed(&self, scheme: &Scheme, texts: &[String]) -> crate::error::AryaResult<Vec<Vec<f32>>> {
         if texts.is_empty() {
@@ -130,7 +141,7 @@ impl Embedder for OllamaEmbedder {
             .timeout(self.timeout)
             .json(&json!({ "model": scheme.model, "input": texts }))
             .send()
-            .map_err(crate::error::AryaError::from_display)?;
+            .map_err(|e| unreachable_message(&self.base_url, &e))?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(crate::error::AryaError::message(format!(
                 "the embedding model {model} is not installed in Ollama; install it with `ollama pull {model}`",
@@ -271,6 +282,22 @@ pub(crate) mod tests {
             self.0.lock().unwrap().extend(texts.iter().cloned());
             Ok(texts.iter().map(|t| vec![t.len() as f32, 1.0]).collect())
         }
+    }
+
+    #[test]
+    fn a_stopped_ollama_is_named_as_not_running() {
+        // A port nothing listens on: bind, note it, then close it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let embedder = OllamaEmbedder::new(format!("http://127.0.0.1:{port}"));
+        let err = embedder
+            .embed(&NOMIC_V1, &["q".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("Ollama isn't running"), "{err}");
     }
 
     #[test]
