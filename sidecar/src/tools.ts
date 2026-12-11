@@ -93,6 +93,31 @@ export function sanitizeArgsForDisplay(args: unknown): unknown {
   return args;
 }
 
+const MAX_LABEL_CHARS = 120;
+
+/**
+ * A short label for what a built-in tool call works on: the path, the search
+ * words or the command line. Full arguments and results never leave the
+ * sidecar's execution, so this is all the chat (and its history) shows of a
+ * call. Credentials in it are blanked by {@link EventPrivacy}. MCP tools
+ * carry arbitrary third-party arguments and get no label.
+ */
+export function toolLabel(name: string, input: unknown): string | undefined {
+  const args = (input ?? {}) as Record<string, unknown>;
+  let label: string | undefined;
+  if (name === "read_file" || name === "write_file" || name === "list_dir") {
+    if (typeof args.path === "string") label = args.path;
+  } else if (name === "search_workspace") {
+    if (typeof args.query === "string") label = `“${args.query}”`;
+  } else if (name === "run_command" && typeof args.program === "string") {
+    const rest = Array.isArray(args.args) ? args.args.filter((a) => typeof a === "string") : [];
+    label = [args.program, ...rest].join(" ");
+  }
+  if (label === undefined) return undefined;
+  const clean = sanitizeForDisplay(label);
+  return clean.length > MAX_LABEL_CHARS ? `${clean.slice(0, MAX_LABEL_CHARS - 1)}…` : clean;
+}
+
 export function buildTools(ctx: ToolContext) {
   const tools = {
     read_file: tool({

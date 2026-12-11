@@ -43,7 +43,14 @@ export type AgentEvent =
   | { kind: "turn-started" }
   | { kind: "text-delta"; delta: string }
   | { kind: "reasoning-delta"; delta: string }
-  | { kind: "tool-call"; callId: string; name: string; args: unknown }
+  | {
+      kind: "tool-call";
+      callId: string;
+      name: string;
+      args: unknown;
+      /** What the call works on, for display; see `toolLabel`. */
+      label?: string;
+    }
   | {
       kind: "tool-approval-required";
       callId: string;

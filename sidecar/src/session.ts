@@ -5,7 +5,7 @@ import type { McpManager } from "./mcp.js";
 import { EventPrivacy } from "./privacy.js";
 import type { AgentEvent, MessageAttachment, SessionConfig } from "./protocol.js";
 import { resolveModel } from "./providers.js";
-import { buildTools } from "./tools.js";
+import { buildTools, toolLabel } from "./tools.js";
 
 /**
  * The default instructions. The workspace is named in full so the model can
@@ -183,6 +183,7 @@ export class Session {
               callId: part.toolCallId,
               name: part.toolName,
               args: part.input,
+              label: toolLabel(part.toolName, part.input),
             });
             break;
           case "tool-result":

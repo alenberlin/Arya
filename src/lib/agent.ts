@@ -23,6 +23,9 @@ export interface ToolInfo {
   name: string;
   args: unknown;
   result?: string;
+  /** What the call works on (a path, search words, a command line), already
+   * redacted by the sidecar; absent for MCP tools and older history. */
+  label?: string;
 }
 
 export type AgentEvent =
@@ -30,7 +33,7 @@ export type AgentEvent =
   | { kind: "turn-started" }
   | { kind: "text-delta"; delta: string }
   | { kind: "reasoning-delta"; delta: string }
-  | { kind: "tool-call"; callId: string; name: string; args: unknown }
+  | { kind: "tool-call"; callId: string; name: string; args: unknown; label?: string }
   | {
       kind: "tool-approval-required";
       callId: string;

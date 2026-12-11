@@ -535,4 +535,29 @@ describe("AgentPanel", () => {
     );
     expect(document.querySelector(".panel-title")?.textContent).toBe("Plan a deload week");
   });
+  it("labels a running tool with what it works on, and keeps the label once done", async () => {
+    const user = userEvent.setup();
+    backend.sessions = [chat(1)];
+    renderPanel();
+    await openChat(user, "Chat 1");
+
+    emit("session-1", { kind: "turn-started" });
+    emit("session-1", {
+      kind: "tool-call",
+      callId: "c1",
+      name: "search_workspace",
+      args: "[arguments omitted from history]",
+      label: "“deload week”",
+    });
+    expect(screen.getByText("“deload week”")).toBeInTheDocument();
+
+    emit("session-1", {
+      kind: "tool-result",
+      callId: "c1",
+      name: "search_workspace",
+      result: "[output omitted from history]",
+    });
+    expect(screen.getByText("“deload week”")).toBeInTheDocument();
+    expect(screen.queryByText(/omitted from history/)).toBeNull();
+  });
 });

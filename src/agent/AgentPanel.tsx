@@ -283,7 +283,15 @@ export function AgentPanel({
             t
               ? {
                   ...t,
-                  tools: [...t.tools, { callId: event.callId, name: event.name, args: event.args }],
+                  tools: [
+                    ...t.tools,
+                    {
+                      callId: event.callId,
+                      name: event.name,
+                      args: event.args,
+                      label: event.label,
+                    },
+                  ],
                 }
               : t,
           );
@@ -572,7 +580,7 @@ export function AgentPanel({
                         )}
                         <span className="tool-name">{tool.name}</span>
                         <span className="tool-args">
-                          {tool.result ? toolSummary(tool) : "working…"}
+                          {tool.result || tool.label ? toolSummary(tool) : "working…"}
                         </span>
                       </div>
                     ))}

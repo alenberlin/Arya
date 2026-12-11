@@ -75,8 +75,14 @@ export class EventPrivacy {
       return { ...event, args: this.value(event.args), description: this.text(event.description) };
     }
     if (event.kind === "tool-call") {
+      // Learn the arguments' credentials first, so the label is redacted with them.
       this.observe(event.args);
-      return { ...event, args: "[arguments omitted from history]" };
+      const { label, ...rest } = event;
+      return {
+        ...rest,
+        args: "[arguments omitted from history]",
+        ...(label === undefined ? {} : { label: this.text(label) }),
+      };
     }
     if (event.kind === "tool-result") {
       this.observe(event.result);

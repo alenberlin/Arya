@@ -9,9 +9,18 @@ interface MessageViewProps {
   onBranch: (messageId: string) => void;
 }
 
-/** Condenses a tool's result (or args) to a short chip label. */
+/** The sidecar and shell replace full arguments and output with these, so
+ * they never reach the screen or history. */
+const PRIVACY_PLACEHOLDER = /^\[(arguments|output) omitted from history\]$/;
+
+/** The short text beside a tool's name: its label, or for older history its
+ * result or arguments, unless those were withheld. */
 export function toolSummary(tool: ToolInfo): string {
-  if (tool.result) return tool.result.replace(/\s+/g, " ").slice(0, 80);
+  if (tool.label) return tool.label;
+  if (tool.result && !PRIVACY_PLACEHOLDER.test(tool.result)) {
+    return tool.result.replace(/\s+/g, " ").slice(0, 80);
+  }
+  if (typeof tool.args === "string" && PRIVACY_PLACEHOLDER.test(tool.args)) return "";
   const args = JSON.stringify(tool.args ?? {});
   return args === "{}" ? "" : args.slice(0, 80);
 }
