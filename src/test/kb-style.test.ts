@@ -30,3 +30,21 @@ describe("Knowledge source cards", () => {
     expect(quote).toMatch(/min-width: 0;/);
   });
 });
+
+describe("Knowledge documents panel", () => {
+  // Flex items default to `min-width: auto`, i.e. as wide as their content's
+  // unwrapped width. A long filename then stretched the documents column past
+  // its 320px (wide window) and the panel inside the 360px drawer (narrow
+  // window), so cards, delete buttons and the drop hint spilled onto the chat.
+  it("let the column and the panel shrink to the space they are given", () => {
+    expect(rule(".kb-docs-col")).toMatch(/min-width: 0;/);
+    expect(rule(".kb-docs")).toMatch(/min-width: 0;/);
+  });
+
+  // Beside two buttons in a ~330px panel the hint was squeezed into a narrow
+  // column of one or two words per line; it gets its own line instead.
+  it("put the drop hint on its own line under the buttons", () => {
+    expect(rule(".kb-docs-toolbar")).toMatch(/flex-wrap: wrap;/);
+    expect(rule(".kb-docs-hint")).toMatch(/flex: 1 1 100%;/);
+  });
+});

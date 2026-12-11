@@ -2259,6 +2259,8 @@ mark {
 .kb-docs {
   position: relative;
   flex: 1;
+  /* Without this a long filename widens the panel past its column. */
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -2266,11 +2268,14 @@ mark {
 }
 .kb-docs-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-3);
+  gap: var(--sp-2) var(--sp-3);
   margin-bottom: var(--sp-3);
 }
 .kb-docs-hint {
+  /* The panel is too narrow to fit it beside the buttons. */
+  flex: 1 1 100%;
   font-size: var(--fs-sm);
 }
 .kb-docs-warn {
@@ -2388,6 +2393,8 @@ mark {
   z-index: 6;
   width: min(360px, 88%);
   display: flex;
+  /* In the wide layout a long filename would otherwise widen the column. */
+  min-width: 0;
   min-height: 0;
   border-right: 1px solid var(--border);
   background: var(--surface);
