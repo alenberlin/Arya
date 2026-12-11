@@ -89,6 +89,40 @@ Semantic search over everything you've captured.
 
 ---
 
+## Knowledge — chat with your books
+
+Collections of your own documents (PDF, EPUB, Word, Markdown, spreadsheets,
+images, pasted text) that you ask questions of. Answers come from those documents
+only, with a citation on every statement.
+
+- **Add documents** — use **Add documents**, **Paste text**, or drop files anywhere
+  in the window. Each one shows its progress: *Queued → Reading → Indexing n%*.
+  Once it reads *Searchable* you can ask about it. Arya then writes summaries of
+  its chapters and of the whole book in the background (*Summarizing n/m*); **Stop**
+  ends that early, and the document stays searchable. A damaged file shows why it
+  failed and keeps its original, so **Reindex** can try again.
+- **Ask** — type a question. The answer streams in as the model writes it. When it
+  finishes, Arya checks every statement against the passages it cites and removes
+  any that cite nothing or a passage that doesn't exist. Click a citation such as
+  `D2` to see the exact passage, its pages and its section. If your documents don't
+  contain the answer, Arya says so instead of guessing.
+- **Mode** — *Lookup* answers only with what your documents say. *Apply* builds
+  something new from them (a menu, a plan, a routine) and keeps three parts apart:
+  **From your books** (cited facts), **Applied by Arya** (its own choices, each
+  naming the principle it applies; not from your books), and **Not covered by your
+  books** (what the request needs that your documents don't contain). *Auto* lets
+  Arya pick per question.
+- **Model** — the local Ollama model that answers; each collection remembers the last
+  one used. Knowledge needs Ollama running, with an embedding model and a chat model
+  installed (the default chat model is `gemma4:26b-a4b`).
+- **Documents** — in a narrow window, the documents open in a drawer over the chat.
+  Press Escape or click beside the drawer to close it.
+- The index, summaries and chats stay on your Mac. Questions and passages go to the
+  configured Ollama endpoint. The first search downloads a reranking model (about
+  1 GB) once; until it finishes, results use the basic ranking.
+
+---
+
 ## Routines — scheduled agent tasks
 
 Have the agent run something on a repeating schedule.
