@@ -7,10 +7,25 @@ import type { AgentEvent, MessageAttachment, SessionConfig } from "./protocol.js
 import { resolveModel } from "./providers.js";
 import { buildTools } from "./tools.js";
 
-const DEFAULT_SYSTEM = `You are Arya, a careful personal AI agent running on the user's Mac.
-You work inside a workspace directory; file tools operate there.
-Be concise. Use tools when they genuinely help. Never fabricate file contents
-or command output. If a tool is denied by the user, adapt and continue.`;
+/**
+ * The default instructions. The workspace is named in full so the model can
+ * say exactly where a file went without running a command to find out, and
+ * so it never reports a file as saved somewhere it cannot write.
+ */
+export function defaultSystem(workspace: string): string {
+  return `You are Arya, a careful personal AI agent running on the user's Mac.
+Your workspace folder is ${workspace}. Relative paths are inside it.
+You can only create or change files in this workspace. You cannot save
+anywhere else (not the Desktop, Documents or Downloads). If the user asks for a
+file somewhere else, save it in the workspace and tell them plainly that it is
+in the workspace, not where they asked, with its full path.
+Reading or listing anything outside the workspace asks the user first.
+search_workspace searches the user's notes, meeting transcripts, dictations
+and past agent chats.
+Be concise. Use tools when they genuinely help. Never fabricate file contents,
+file locations or command output. If a tool is denied by the user, adapt and
+continue.`;
+}
 
 const MAX_STEPS = 24;
 
@@ -132,7 +147,7 @@ export class Session {
 
       const result = streamText({
         model: resolveModel(this.config.model),
-        system: this.config.system ?? DEFAULT_SYSTEM,
+        system: this.config.system ?? defaultSystem(this.config.workspace),
         messages: this.messages,
         tools,
         stopWhen: stepCountIs(MAX_STEPS),

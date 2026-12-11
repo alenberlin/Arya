@@ -1,5 +1,24 @@
 import { realpathSync } from "node:fs";
-import { dirname, isAbsolute, normalize, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+
+/**
+ * Reads a leading `~` as the user's home folder, as people and models both
+ * write it. Without this, "~/Desktop/a.md" resolved inside the workspace and
+ * created a folder literally named `~` there, while the model reported the
+ * file as saved on the Desktop.
+ */
+function expandHome(requested: string): string {
+  if (requested === "~") return homedir();
+  if (requested.startsWith("~/")) return join(homedir(), requested.slice(2));
+  return requested;
+}
+
+/** The absolute path a tool-supplied path names, relative ones against `base`. */
+function toAbsolute(base: string, requested: string): string {
+  const expanded = expandHome(requested);
+  return isAbsolute(expanded) ? normalize(expanded) : resolve(base, expanded);
+}
 
 /** Lexical containment check (no symlink resolution). */
 function isLexicallyInside(base: string, target: string): boolean {
@@ -15,7 +34,7 @@ function isLexicallyInside(base: string, target: string): boolean {
  */
 export function resolveInWorkspace(workspace: string, requested: string): string {
   const base = realBase(workspace);
-  const target = isAbsolute(requested) ? normalize(requested) : resolve(base, requested);
+  const target = toAbsolute(base, requested);
   // Compare on realpath-normalized forms so OS-level ancestor symlinks (e.g.
   // /tmp -> /private/tmp) and in-workspace symlinks are handled consistently:
   // a lexically-inside path that resolves outside is rejected.
@@ -58,8 +77,7 @@ function realpathOfNearest(target: string): string {
  * system locations the model legitimately needs. Reads outside workspace are
  * allowed (matching the jail, which only blocks writes). */
 export function resolveReadable(workspace: string, requested: string): string {
-  const base = resolve(workspace);
-  return isAbsolute(requested) ? normalize(requested) : resolve(base, requested);
+  return toAbsolute(resolve(workspace), requested);
 }
 
 /**
@@ -74,7 +92,7 @@ export function classifyReadable(
   requested: string,
 ): { target: string; inside: boolean } {
   const base = realBase(workspace);
-  const target = isAbsolute(requested) ? normalize(requested) : resolve(base, requested);
+  const target = toAbsolute(base, requested);
   const realTarget = realpathOfNearest(target);
   return { target, inside: isLexicallyInside(base, realTarget) };
 }

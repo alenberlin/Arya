@@ -125,11 +125,19 @@ export function buildTools(ctx: ToolContext) {
       description: "Write a text file inside the workspace, creating parent directories.",
       inputSchema: z.object({ path: z.string(), content: z.string() }),
       execute: async ({ path, content }) => {
-        const target = resolveInWorkspace(ctx.workspace, path);
+        let target: string;
+        try {
+          target = resolveInWorkspace(ctx.workspace, path);
+        } catch {
+          // A normal result, not an error: the model must be able to tell the
+          // user why, instead of claiming the file was saved where they asked.
+          const outside = sanitizeForDisplay(classifyReadable(ctx.workspace, path).target);
+          return `Not saved: ${outside} is outside the workspace, and files can only be saved in the workspace (${ctx.workspace}).`;
+        }
         await mkdir(dirname(target), { recursive: true });
         ctx.signal?.throwIfAborted();
         await writeFile(target, content, { encoding: "utf8", signal: ctx.signal });
-        return `wrote ${content.length} chars to ${path}`;
+        return `Saved ${content.length} characters to ${target}`;
       },
     }),
 
