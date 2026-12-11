@@ -462,6 +462,9 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             meeting_detect::macos::spawn_poller(app.handle().clone());
             spawn_calendar_poller(app.handle().clone());
+            // Keep Search and Galaxy's "Similar" links current without a manual
+            // reindex (only while Ollama runs and Low-power mode is off).
+            rag::background::spawn(app.state::<sqlx::SqlitePool>().inner().clone());
             // Finish (or cleanly fail) any Knowledge Base documents left
             // mid-ingest by a previous crash or quit.
             {

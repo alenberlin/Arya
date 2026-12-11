@@ -7,6 +7,7 @@
 //! extension. The [`Embedder`] trait keeps the vector store swappable if
 //! scale ever demands an ANN index.
 
+pub mod background;
 pub mod commands;
 pub mod embed;
 

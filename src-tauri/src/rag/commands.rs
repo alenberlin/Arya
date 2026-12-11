@@ -119,7 +119,8 @@ fn reindex_blocking(app: &AppHandle, pool: &SqlitePool) -> crate::error::AryaRes
     Ok(total)
 }
 
-struct Staged {
+/// One embedded passage, waiting to be written to the index.
+pub(super) struct Staged {
     kind: String,
     id: String,
     title: String,
@@ -127,17 +128,15 @@ struct Staged {
     blob: Vec<u8>,
 }
 
-fn replace_index(
-    pool: &SqlitePool,
+/// Chunks and embeds `documents` into memory. Nothing touches the index here,
+/// so an embedding failure leaves the stored index as it was.
+pub(super) fn stage_documents(
     documents: &[Document],
     embedder: &dyn Embedder,
-) -> crate::error::AryaResult<i64> {
-    // Embed everything into memory FIRST. Only once all embedding succeeds do we
-    // touch the live index, and then in a single transaction — so a mid-run
-    // Ollama failure leaves the existing index intact instead of emptying search.
+) -> crate::error::AryaResult<Vec<Staged>> {
     let mut staged: Vec<Staged> = Vec::new();
     for doc in documents {
-        let chunks = chunk_text(&doc.content, super::CHUNK_WORDS, super::CHUNK_OVERLAP);
+        let chunks = doc.chunks();
         if chunks.is_empty() {
             continue;
         }
@@ -159,50 +158,76 @@ fn replace_index(
             });
         }
     }
+    Ok(staged)
+}
+
+/// Inserts the staged passages of every document in `documents` that is
+/// still exactly as it was when it was embedded. Returns the rows written.
+///
+/// Call inside a transaction that has already written (and so holds SQLite's
+/// writer lock): the sources are re-read under that lock, so a page edited or
+/// deleted while it was being embedded can never be republished.
+pub(super) async fn insert_still_current(
+    tx: &mut sqlx::SqliteConnection,
+    documents: &[Document],
+    staged: &[Staged],
+) -> crate::error::AryaResult<i64> {
+    let current: HashMap<_, _> = collect_documents_on(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|doc| ((doc.kind.clone(), doc.id.clone()), doc))
+        .collect();
+    let valid: std::collections::HashSet<_> = documents
+        .iter()
+        .filter(|old| current.get(&(old.kind.clone(), old.id.clone())) == Some(*old))
+        .map(|d| (d.kind.as_str(), d.id.as_str()))
+        .collect();
+    let mut total = 0_i64;
+    for row in staged {
+        if !valid.contains(&(row.kind.as_str(), row.id.as_str())) {
+            continue;
+        }
+        total += 1;
+        sqlx::query(
+            "INSERT INTO rag_chunks
+                 (id, source_kind, source_id, title, content, embedding, model, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&row.kind)
+        .bind(&row.id)
+        .bind(&row.title)
+        .bind(&row.content)
+        .bind(&row.blob)
+        .bind(EMBED_SCHEME)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::AryaError::from_display)?;
+    }
+    Ok(total)
+}
+
+fn replace_index(
+    pool: &SqlitePool,
+    documents: &[Document],
+    embedder: &dyn Embedder,
+) -> crate::error::AryaResult<i64> {
+    // Embed everything into memory FIRST. Only once all embedding succeeds do we
+    // touch the live index, and then in a single transaction — so a mid-run
+    // Ollama failure leaves the existing index intact instead of emptying search.
+    let staged = stage_documents(documents, embedder)?;
 
     let total = tauri::async_runtime::block_on(async {
         let mut tx = pool
             .begin()
             .await
             .map_err(crate::error::AryaError::from_display)?;
+        // The DELETE acquires SQLite's writer lock before the sources are re-read.
         sqlx::query("DELETE FROM rag_chunks")
             .execute(&mut *tx)
             .await
             .map_err(crate::error::AryaError::from_display)?;
-        // The DELETE acquires SQLite's writer lock. Re-read sources under that
-        // same transaction so deletion/editing cannot race validation and insert.
-        let current: HashMap<_, _> = collect_documents_on(&mut tx)
-            .await?
-            .into_iter()
-            .map(|doc| ((doc.kind.clone(), doc.id.clone()), doc))
-            .collect();
-        let valid: std::collections::HashSet<_> = documents
-            .iter()
-            .filter(|old| current.get(&(old.kind.clone(), old.id.clone())) == Some(*old))
-            .map(|d| (d.kind.as_str(), d.id.as_str()))
-            .collect();
-        let mut total = 0_i64;
-        for row in &staged {
-            if !valid.contains(&(row.kind.as_str(), row.id.as_str())) {
-                continue;
-            }
-            total += 1;
-            sqlx::query(
-                "INSERT INTO rag_chunks
-                     (id, source_kind, source_id, title, content, embedding, model, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-            )
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(&row.kind)
-            .bind(&row.id)
-            .bind(&row.title)
-            .bind(&row.content)
-            .bind(&row.blob)
-            .bind(EMBED_SCHEME)
-            .execute(&mut *tx)
-            .await
-            .map_err(crate::error::AryaError::from_display)?;
-        }
+        let total = insert_still_current(&mut tx, documents, &staged).await?;
         tx.commit()
             .await
             .map_err(crate::error::AryaError::from_display)?;
@@ -311,15 +336,26 @@ fn load_chunks(pool: &SqlitePool) -> crate::error::AryaResult<Vec<CachedChunk>> 
     Ok(chunks)
 }
 
+/// One indexable source as it is now: a note, its meeting transcript, a
+/// dictation or an agent chat.
 #[derive(PartialEq, Eq)]
-struct Document {
-    kind: String,
-    id: String,
-    title: String,
-    content: String,
+pub(super) struct Document {
+    pub(super) kind: String,
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) content: String,
 }
 
-async fn collect_documents(pool: &SqlitePool) -> crate::error::AryaResult<Vec<Document>> {
+impl Document {
+    /// The passages this source is indexed as.
+    pub(super) fn chunks(&self) -> Vec<String> {
+        chunk_text(&self.content, super::CHUNK_WORDS, super::CHUNK_OVERLAP)
+    }
+}
+
+pub(super) async fn collect_documents(
+    pool: &SqlitePool,
+) -> crate::error::AryaResult<Vec<Document>> {
     let mut conn = pool
         .acquire()
         .await
