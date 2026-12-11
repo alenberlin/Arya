@@ -182,12 +182,19 @@ function ApiKeyRow({
 
 function OllamaCard() {
   const [status, setStatus] = useState<OllamaStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
 
   const check = useCallback(async () => {
     setChecking(true);
     try {
       setStatus(await ollamaStatus());
+      setError(null);
+    } catch (e) {
+      // A failed check proves nothing about Ollama: drop the last result
+      // rather than keep showing "Connected", and say why.
+      setStatus(null);
+      setError(String(e));
     } finally {
       setChecking(false);
     }
@@ -223,6 +230,12 @@ function OllamaCard() {
           </div>
         ) : null}
       </div>
+
+      {error ? (
+        <p role="alert" style={{ fontSize: 12, margin: "0 0 12px" }}>
+          {error}
+        </p>
+      ) : null}
 
       {!reachable ? (
         <ol
@@ -290,7 +303,7 @@ export function SpeechModelsCard() {
         ...prev,
         [p.id]: p.total > 0 ? Math.round((p.received / p.total) * 100) : (prev[p.id] ?? 0),
       }));
-      if (p.done) void refresh();
+      if (p.done) void refresh().catch((error: unknown) => setError(String(error)));
     });
     return () => {
       void unlisten.then((fn) => fn());

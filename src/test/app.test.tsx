@@ -125,6 +125,11 @@ vi.mock("@tauri-apps/api/webview", () => ({
   }),
 }));
 
+/** The label of the sidebar item marked as the current page. */
+function currentSurface(): string | null {
+  return document.querySelector('.nav-item[aria-current="page"] .nav-label')?.textContent ?? null;
+}
+
 describe("app shell", () => {
   beforeEach(() => {
     backend.notes = [];
@@ -277,6 +282,91 @@ describe("app shell", () => {
     // Other g-prefixed jumps still work after it.
     await user.keyboard("gn");
     expect(screen.getByRole("button", { name: "Notes" })).toHaveAttribute("aria-current", "page");
+  });
+
+  // U6: the sheet and the key handler are two lists; every jump the sheet
+  // promises must land on the surface it names.
+  it("lands on every surface the shortcut sheet lists", async () => {
+    localStorage.setItem("arya-labs-open", "true");
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "record" });
+
+    await user.keyboard("?");
+    const sheet = await screen.findByRole("dialog", { name: "Keyboard shortcuts" });
+    const jumps = Array.from(sheet.querySelectorAll(".cheat-row"))
+      .map((row) => ({
+        keys: row.querySelector(".cheat-keys")?.textContent ?? "",
+        label: row.querySelector(".cheat-label")?.textContent ?? "",
+      }))
+      .filter(({ keys }) => /^g [a-z]$/.test(keys));
+    await user.keyboard("{Escape}");
+    expect(jumps.map((j) => j.label)).toEqual([
+      "Notes",
+      "Dictation",
+      "Agent",
+      "Search",
+      "Knowledge",
+      "Galaxy",
+      "Mind Map",
+    ]);
+
+    // Leave Notes first; the jumps are all different surfaces, so each one in
+    // turn must change the screen.
+    await user.keyboard("gd");
+    expect(currentSurface()).toBe("Dictation");
+    for (const { keys, label } of jumps) {
+      await user.keyboard(keys.replace(" ", ""));
+      await waitFor(() => {
+        expect(currentSurface()).toBe(label);
+      });
+    }
+    localStorage.removeItem("arya-labs-open");
+  });
+
+  it("leaves shortcut letters alone while typing or with a modifier held", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "record" });
+    await user.keyboard("gs");
+    expect(currentSurface()).toBe("Search");
+
+    const query = await screen.findByLabelText("search query");
+    await user.click(query);
+    await user.keyboard("gn");
+    expect(query).toHaveValue("gn");
+    expect(currentSurface()).toBe("Search");
+
+    query.blur();
+    await user.keyboard("{Meta>}g{/Meta}n");
+    await user.keyboard("{Control>}g{/Control}n");
+    await user.keyboard("{Alt>}g{/Alt}n");
+    expect(currentSurface()).toBe("Search");
+  });
+
+  it("forgets a g prefix that is not followed quickly", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "record" });
+    await user.keyboard("gs");
+    expect(currentSurface()).toBe("Search");
+
+    await user.keyboard("g");
+    // The prefix lasts 800 ms (App.tsx); real time keeps the app's own async
+    // work running normally.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 850)));
+    await user.keyboard("n");
+    expect(currentSurface()).toBe("Search");
+  });
+
+  it("toggles the shortcut sheet with ?", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "record" });
+    await user.keyboard("?");
+    expect(await screen.findByRole("dialog", { name: "Keyboard shortcuts" })).toBeInTheDocument();
+    await user.keyboard("?");
+    expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).not.toBeInTheDocument();
   });
 
   // U3: the sheet has no controls, so Tab used to walk out into the app behind it.

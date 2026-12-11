@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { deleteMindmap, updateMindmap } from "../lib/mindmap";
+import { createMindmap, deleteMindmap, updateMindmap } from "../lib/mindmap";
 import { MindMapPanel } from "../mindmap/MindMapPanel";
 
 const maps = [
@@ -45,6 +45,46 @@ describe("MindMapPanel", () => {
     );
     expect(screen.getByRole("button", { name: "Alpha" })).not.toHaveAttribute("aria-current");
     expect(onOpenConsumed).toHaveBeenCalled();
+  });
+
+  // U6: creating a map from the list had no panel test.
+  it("creates a map and opens it", async () => {
+    const user = userEvent.setup();
+    const created = { id: "map-c", title: "New mind map", createdAt: "", updatedAt: "" };
+    vi.mocked(createMindmap).mockImplementationOnce(async () => {
+      maps.push(created);
+      return { ...created, revision: 1, docJson: "" };
+    });
+    try {
+      render(<MindMapPanel />);
+      const list = await screen.findByRole("list", { name: "mind maps" });
+      await within(list).findByRole("button", { name: "Alpha" });
+
+      await user.click(screen.getByRole("button", { name: "new mind map" }));
+
+      expect(await within(list).findByRole("button", { name: "New mind map" })).toHaveAttribute(
+        "aria-current",
+        "true",
+      );
+      expect(within(list).getByRole("button", { name: "Alpha" })).not.toHaveAttribute(
+        "aria-current",
+      );
+    } finally {
+      maps.splice(maps.indexOf(created), 1);
+    }
+  });
+
+  it("says why a map could not be created", async () => {
+    const user = userEvent.setup();
+    vi.mocked(createMindmap).mockRejectedValueOnce("disk full");
+    render(<MindMapPanel />);
+    const list = await screen.findByRole("list", { name: "mind maps" });
+    await within(list).findByRole("button", { name: "Alpha" });
+
+    await user.click(screen.getByRole("button", { name: "new mind map" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
+    expect(within(list).getAllByRole("button", { name: /^(Alpha|Beta)$/ })).toHaveLength(2);
   });
 
   // B9: maps could not be renamed, so every row read "New mind map".
