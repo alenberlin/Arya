@@ -2715,9 +2715,17 @@ mark {
   letter-spacing: 0.05em;
   color: var(--text-muted);
 }
+/* A source card is a <button>: undo the app-wide button sizing (fixed height,
+   no wrapping, centred content), which otherwise turns a long quote into one
+   line that pushes the card's contents off screen. */
 .kb-source {
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: auto minmax(0, 1fr);
+  justify-content: stretch;
+  align-items: start;
+  width: 100%;
+  height: auto;
+  white-space: normal;
   gap: 2px var(--sp-2);
   padding: var(--sp-2);
   border: 1px solid var(--border);
@@ -2744,8 +2752,16 @@ mark {
 }
 .kb-source-quote {
   grid-column: 2;
+  min-width: 0;
+  overflow-wrap: anywhere;
   color: var(--text-secondary);
   line-height: 1.5;
+  /* The full passage is in the preview; the card shows its opening lines. */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
 }
 .kb-chat-error {
   margin: 0 var(--sp-3);
