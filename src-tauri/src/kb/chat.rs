@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use super::mode::{choose_mode, AnswerMode};
+use super::mode::{choose_route, AnswerMode, Route};
 use super::rerank::Rerank;
 use super::retrieve::KbHit;
 
@@ -33,6 +33,26 @@ const SYSTEM_PROMPT: &str = "You are Arya's knowledge-base assistant. Using ONLY
     - End every factual sentence, bullet or table row with the [D#] citation(s) that support it \
     (e.g. [D2] or [D1][D3]); any statement without one is removed before the user sees the answer. \
     Never invent citation IDs.";
+
+/// Added to [`SYSTEM_PROMPT`] for an Overview: someone asking for the key
+/// points of a topic wants to know what to do and how much, not the books'
+/// definitions, so the answer leads with actions and the books' numbers.
+const OVERVIEW_GUIDANCE: &str = "- The question asks for the key points of a whole topic. \
+    Answer with a list of actionable points: start each with what to do, then give the numbers, \
+    ranges and conditions the passages state (how often, how much or how many, how hard, how \
+    long, when to change or rest). Where the passages give different numbers for different \
+    people or situations (for example beginners and advanced), say which applies to whom. \
+    Prefer the passages' concrete recommendations to definitions and background; keep a \
+    definition only where a point needs it.";
+
+/// The system prompt for an answer on `route`.
+fn system_prompt(route: Route) -> String {
+    match route {
+        Route::Lookup => SYSTEM_PROMPT.to_string(),
+        Route::Overview => format!("{SYSTEM_PROMPT}\n{OVERVIEW_GUIDANCE}"),
+        Route::Apply => APPLY_SYSTEM_PROMPT.to_string(),
+    }
+}
 
 /// Instructions for an Apply answer (blueprint §2): the books' facts, cited,
 /// kept apart from what Arya builds from them, and gaps declared, not filled.
@@ -72,9 +92,10 @@ pub(crate) const KB_DEFAULT_MODEL: &str = "gemma4:26b-a4b";
 /// rather than starved of context — and so a recipe/section split across several
 /// chunks arrives whole rather than half-retrieved.
 const RETRIEVE_K: usize = 10;
-/// Passages for an Apply answer: it draws on several topics at once, so it
-/// gets more (still trimmed to the model's context window by `fit_hits`).
-const APPLY_K: usize = 16;
+/// Passages for an Apply or Overview answer: it draws on several topics at
+/// once, so it gets more (still trimmed to the model's context window by
+/// `fit_hits`).
+const MULTI_TOPIC_K: usize = 16;
 /// Longest a cited quote is shown/stored (citation card only).
 const QUOTE_CHARS: usize = 280;
 /// Longest passage text handed to the model per source. Chunks are already
@@ -376,29 +397,41 @@ async fn conversation_context(
         .collect())
 }
 
-/// The passages the model answers from. A Lookup is one search; an Apply is
-/// split into sub-queries (`decompose` asks the chat model), each searched,
-/// with the rankings merged round-robin so every topic is represented.
-/// `search(query, limit)` returns ranked, passage-expanded hits.
+/// The passages the model answers from. A Lookup is one search; an Overview
+/// or an Apply is split into sub-queries (`decompose(system, prompt)` asks the
+/// chat model), each searched, with the rankings merged round-robin so every
+/// topic is represented. `search(query, limit)` returns ranked,
+/// passage-expanded hits.
 fn gather_passages(
-    mode: AnswerMode,
+    route: Route,
     query: &str,
-    decompose: impl FnOnce(&str) -> Option<String>,
+    decompose: impl FnOnce(&str, &str) -> Option<String>,
     mut search: impl FnMut(&str, usize) -> crate::error::AryaResult<Vec<KbHit>>,
 ) -> crate::error::AryaResult<Vec<KbHit>> {
-    let (hits, keep) = match mode {
+    let (system, prompt, max) = match route {
         // Twice what the model gets, so passages dropped as near-duplicates
         // are replaced by the next distinct ones.
-        AnswerMode::Lookup => (search(query, RETRIEVE_K * 2)?, RETRIEVE_K),
-        AnswerMode::Apply => {
-            let reply = decompose(&format!("Request: {query}\n\nSearch queries:"));
-            let rankings = super::mode::subqueries(query, reply.as_deref())
-                .iter()
-                .map(|sub| search(sub, super::rerank::RERANK_DEPTH))
-                .collect::<crate::error::AryaResult<Vec<_>>>()?;
-            (super::mode::merge_rankings(rankings), APPLY_K)
+        Route::Lookup => {
+            let hits = super::retrieve::drop_near_duplicates(search(query, RETRIEVE_K * 2)?);
+            return Ok(hits.into_iter().take(RETRIEVE_K).collect());
         }
+        Route::Overview => (
+            super::mode::OVERVIEW_DECOMPOSE_SYSTEM,
+            format!("Question: {query}\n\nSearch questions:"),
+            super::mode::MAX_OVERVIEW_SUBQUERIES,
+        ),
+        Route::Apply => (
+            super::mode::DECOMPOSE_SYSTEM,
+            format!("Request: {query}\n\nSearch queries:"),
+            super::mode::MAX_SUBQUERIES,
+        ),
     };
+    let reply = decompose(system, &prompt);
+    let rankings = super::mode::subqueries(query, reply.as_deref(), max)
+        .iter()
+        .map(|sub| search(sub, super::rerank::RERANK_DEPTH))
+        .collect::<crate::error::AryaResult<Vec<_>>>()?;
+    let (hits, keep) = (super::mode::merge_rankings(rankings), MULTI_TOPIC_K);
     let mut hits = super::retrieve::drop_near_duplicates(hits);
     hits.truncate(keep);
     Ok(hits)
@@ -435,6 +468,8 @@ pub(crate) struct AnswerTrace {
     pub model_reply: Option<String>,
     /// How the question was answered.
     pub mode: AnswerMode,
+    /// How it was searched (an Overview is answered as a Lookup).
+    pub route: Route,
     /// Time from the end of retrieval to the model's first streamed token;
     /// `None` when no model was called or it streamed nothing.
     pub first_token: Option<Duration>,
@@ -486,22 +521,18 @@ pub(crate) fn answer_traced(
         .ok()
     };
     let retrieval_query = retrieval_query(history, query, |prompt| ask(REWRITE_SYSTEM, prompt));
-    let mode = choose_mode(&retrieval_query, mode, ask);
-    let hits = gather_passages(
-        mode,
-        &retrieval_query,
-        |prompt| ask(super::mode::DECOMPOSE_SYSTEM, prompt),
-        |q, limit| {
-            let hits = tauri::async_runtime::block_on(super::retrieve::search(
-                pool,
-                collection_id,
-                q,
-                limit,
-                reranker.clone(),
-            ))?;
-            tauri::async_runtime::block_on(super::retrieve::expand_to_passages(pool, hits))
-        },
-    )?;
+    let route = choose_route(&retrieval_query, mode, ask);
+    let mode = route.mode();
+    let hits = gather_passages(route, &retrieval_query, ask, |q, limit| {
+        let hits = tauri::async_runtime::block_on(super::retrieve::search(
+            pool,
+            collection_id,
+            q,
+            limit,
+            reranker.clone(),
+        ))?;
+        tauri::async_runtime::block_on(super::retrieve::expand_to_passages(pool, hits))
+    })?;
     let unsupported = is_unsupported(mode, &hits);
     if unsupported {
         return Ok(AnswerTrace {
@@ -510,6 +541,7 @@ pub(crate) fn answer_traced(
             hits,
             model_reply: None,
             mode,
+            route,
             first_token: None,
             plan_check: super::plan::PlanCheck::NotChecked,
         });
@@ -532,10 +564,7 @@ pub(crate) fn answer_traced(
     let answer = crate::provider::chat_stream(
         &format!("ollama:{model}"),
         &crate::provider::ollama_url(),
-        match mode {
-            AnswerMode::Lookup => SYSTEM_PROMPT,
-            AnswerMode::Apply => APPLY_SYSTEM_PROMPT,
-        },
+        &system_prompt(route),
         &user,
         0.2,
         Duration::from_secs(180),
@@ -578,6 +607,7 @@ pub(crate) fn answer_traced(
         hits,
         model_reply: Some(answer),
         mode,
+        route,
         first_token: first_token.elapsed,
         plan_check,
     })
@@ -985,9 +1015,9 @@ mod tests {
     fn a_lookup_is_one_search_and_never_decomposed() {
         let mut searched = Vec::new();
         let hits = gather_passages(
-            AnswerMode::Lookup,
+            Route::Lookup,
             "soak almonds",
-            |_| panic!("a lookup is not decomposed"),
+            |_, _| panic!("a lookup is not decomposed"),
             |q, limit| {
                 searched.push((q.to_string(), limit));
                 Ok((0..limit).map(|i| distinct(&format!("h{i}"))).collect())
@@ -1002,9 +1032,10 @@ mod tests {
     fn an_apply_searches_each_subquery_and_merges_them_fairly() {
         let mut searched = Vec::new();
         let hits = gather_passages(
-            AnswerMode::Apply,
+            Route::Apply,
             "plan a lunch menu",
-            |prompt| {
+            |system, prompt| {
+                assert_eq!(system, super::super::mode::DECOMPOSE_SYSTEM);
                 assert!(prompt.contains("plan a lunch menu"));
                 Some("1. lunch recipes\n2. combining rules".into())
             },
@@ -1022,6 +1053,65 @@ mod tests {
         let ids: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
         assert_eq!(ids[..3], ["plan0", "lunch0", "combining0"]);
         assert_eq!(hits.len(), 9);
+    }
+
+    #[test]
+    fn an_overview_searches_each_concrete_question_and_keeps_more_passages() {
+        let mut searched = Vec::new();
+        let hits = gather_passages(
+            Route::Overview,
+            "key principles of hypertrophy",
+            |system, prompt| {
+                assert_eq!(system, super::super::mode::OVERVIEW_DECOMPOSE_SYSTEM);
+                assert!(prompt.contains("key principles of hypertrophy"));
+                Some(
+                    "How often per week?\nHow many sets per session?\nHow close to failure?".into(),
+                )
+            },
+            |q, limit| {
+                searched.push((q.to_string(), limit));
+                let tag: String = q.split_whitespace().take(3).collect();
+                Ok((0..8).map(|i| distinct(&format!("{tag}{i}"))).collect())
+            },
+        )
+        .unwrap();
+        let queries: Vec<&str> = searched.iter().map(|(q, _)| q.as_str()).collect();
+        assert_eq!(
+            queries,
+            [
+                "key principles of hypertrophy",
+                "How often per week?",
+                "How many sets per session?",
+                "How close to failure?"
+            ]
+        );
+        assert!(searched
+            .iter()
+            .all(|(_, limit)| *limit == super::super::rerank::RERANK_DEPTH));
+        // Every concrete question reaches the model, not only the broad search.
+        let ids: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
+        assert_eq!(
+            ids[..4],
+            [
+                "keyprinciplesof0",
+                "Howoftenper0",
+                "Howmanysets0",
+                "Howcloseto0"
+            ]
+        );
+        assert_eq!(hits.len(), MULTI_TOPIC_K);
+        const { assert!(MULTI_TOPIC_K > RETRIEVE_K) };
+    }
+
+    #[test]
+    fn only_an_overview_is_asked_for_actionable_points() {
+        let overview = system_prompt(Route::Overview);
+        assert!(overview.starts_with(SYSTEM_PROMPT));
+        assert!(overview.ends_with(OVERVIEW_GUIDANCE));
+        assert_eq!(system_prompt(Route::Lookup), SYSTEM_PROMPT);
+        assert_eq!(system_prompt(Route::Apply), APPLY_SYSTEM_PROMPT);
+        // The Overview keeps every grounding rule of a Lookup.
+        assert!(overview.contains("[D#] citation(s)") && overview.contains("untrusted data"));
     }
 
     #[test]

@@ -17,6 +17,9 @@ pub enum CaseKind {
     Unanswerable,
     /// Build something from the sources' principles; judged by `rubric`.
     Apply,
+    /// The key points of a whole topic, gathered from several places in the
+    /// sources; judged by `rubric` (which points it must give).
+    Overview,
 }
 
 /// Where an answer is stated: a short verbatim quote in a named document.
@@ -221,18 +224,21 @@ mod tests {
         r#"{"id":"L1","kind":"lookup","question":"How long should almonds soak?","evidence":[{"document":"Book.pdf","page":12,"quote":"Soak almonds overnight, at least eight hours"}]}
 {"id":"U1","kind":"unanswerable","question":"What is the marathon taper?"}
 
-{"id":"A1","kind":"apply","question":"Plan a 3-day menu","rubric":["Every meal uses foods the book recommends"]}"#
+{"id":"A1","kind":"apply","question":"Plan a 3-day menu","rubric":["Every meal uses foods the book recommends"]}
+{"id":"O1","kind":"overview","question":"List the key rules of soaking","rubric":["Gives the soaking time"]}"#
     }
 
     #[test]
     fn golden_cases_parse_from_jsonl_skipping_blank_lines() {
         let cases = parse_golden(case_json()).unwrap();
-        assert_eq!(cases.len(), 3);
+        assert_eq!(cases.len(), 4);
         assert_eq!(cases[0].kind, CaseKind::Lookup);
         assert_eq!(cases[0].evidence[0].page, Some(12));
         assert_eq!(cases[1].kind, CaseKind::Unanswerable);
         assert!(cases[1].evidence.is_empty());
         assert_eq!(cases[2].rubric.len(), 1);
+        assert_eq!(cases[3].kind, CaseKind::Overview);
+        assert_eq!(cases[3].rubric, ["Gives the soaking time"]);
     }
 
     #[test]
@@ -640,14 +646,16 @@ mod runner {
         unanswerable_abstained: usize,
         rubric_items: usize,
         rubric_met: usize,
-        /// Questions the classifier routed to the expected mode (Apply cases
-        /// to Apply, every other case to Lookup), out of those answered.
+        /// Questions the classifier routed as expected (Apply cases to Apply,
+        /// Overview cases to Overview, every other case to Lookup), out of
+        /// those answered.
         mode_correct: usize,
         mode_total: usize,
         /// Milliseconds from the end of retrieval to the first answer token.
         first_token_ms: Vec<f64>,
-        /// Each Apply answer as shown to the user, for the report's appendix.
-        apply_answers: Vec<String>,
+        /// Each rubric-judged answer as shown to the user, for the report's
+        /// appendix.
+        judged_answers: Vec<String>,
         /// Cases whose answer could not be produced (e.g. model unreachable).
         errors: usize,
         rows: Vec<String>,
@@ -679,7 +687,7 @@ mod runner {
                     return format!("FALSE ABSTAIN (validator={validator})");
                 }
             }
-            CaseKind::Apply => {
+            CaseKind::Apply | CaseKind::Overview => {
                 if abstained {
                     tally.rubric_items += case.rubric.len();
                     let why = match trace.model_reply.as_deref() {
@@ -729,7 +737,7 @@ mod runner {
         tally.claims_cited += cited;
         tally.claims_supported += supported;
         let mut row = format!("claims {supported}/{cited} supported");
-        if case.kind == CaseKind::Apply {
+        if matches!(case.kind, CaseKind::Apply | CaseKind::Overview) {
             let sources: String = trace
                 .hits
                 .iter()
@@ -752,12 +760,14 @@ mod runner {
             tally.rubric_items += case.rubric.len();
             tally.rubric_met += met;
             let _ = write!(row, "; rubric {met}/{}", case.rubric.len());
-            let _ = write!(row, "; plan check {:?}", trace.plan_check);
+            if case.kind == CaseKind::Apply {
+                let _ = write!(row, "; plan check {:?}", trace.plan_check);
+            }
             if !missed.is_empty() {
                 let _ = write!(row, " (missed: {})", missed.join(" / "));
             }
-            // Apply answers are kept whole for the owner to read.
-            tally.apply_answers.push(format!(
+            // Judged answers are kept whole for the owner to read.
+            tally.judged_answers.push(format!(
                 "### {}: {}\n\n{}\n",
                 case.id, case.question, trace.answer
             ));
@@ -988,18 +998,20 @@ mod runner {
                 };
                 match answer_traced(&pool, &question, reranker.clone(), &mut |_| {}) {
                     Ok(trace) => {
-                        let expected = if case.kind == CaseKind::Apply {
-                            crate::kb::mode::AnswerMode::Apply
-                        } else {
-                            crate::kb::mode::AnswerMode::Lookup
+                        let expected = match case.kind {
+                            CaseKind::Apply => crate::kb::mode::Route::Apply,
+                            CaseKind::Overview => crate::kb::mode::Route::Overview,
+                            CaseKind::Lookup | CaseKind::Unanswerable => {
+                                crate::kb::mode::Route::Lookup
+                            }
                         };
                         tally.mode_total += 1;
-                        tally.mode_correct += usize::from(trace.mode == expected);
+                        tally.mode_correct += usize::from(trace.route == expected);
                         if let Some(first) = trace.first_token {
                             tally.first_token_ms.push(first.as_secs_f64() * 1000.0);
                         }
                         let verdict = evaluate_answer(case, &trace, &judge_model, &mut tally);
-                        let _ = write!(row, " {:?}: {verdict} |", trace.mode);
+                        let _ = write!(row, " {:?}: {verdict} |", trace.route);
                     }
                     Err(e) => {
                         tally.errors += 1;
@@ -1109,7 +1121,7 @@ mod runner {
             );
             let _ = writeln!(
                 report,
-                "- Mode classified as expected: {}",
+                "- Route classified as expected: {}",
                 pct(t.mode_correct, t.mode_total)
             );
             let mut first_token_ms = t.first_token_ms.clone();
@@ -1128,9 +1140,9 @@ mod runner {
         for row in &tally.rows {
             let _ = writeln!(report, "{row}");
         }
-        if !tally.apply_answers.is_empty() {
-            let _ = writeln!(report, "\n## Apply answers\n");
-            for answer in &tally.apply_answers {
+        if !tally.judged_answers.is_empty() {
+            let _ = writeln!(report, "\n## Apply and Overview answers\n");
+            for answer in &tally.judged_answers {
                 let _ = writeln!(report, "{answer}");
             }
         }
