@@ -61,8 +61,8 @@ const APPLY_SYSTEM_PROMPT: &str = "You are Arya's knowledge-base assistant. The 
     answer from the provided sources.";
 
 /// The model Knowledge answers and summarises with when the collection has
-/// none chosen.
-pub(crate) const KB_DEFAULT_MODEL: &str = crate::translate::DEFAULT_LOCAL_MODEL;
+/// none chosen: the owner's choice (2026-12-10), measured by `make rag-eval`.
+pub(crate) const KB_DEFAULT_MODEL: &str = "gemma4:26b-a4b";
 
 /// How many chunks feed one answer. Generous so the answer can be comprehensive
 /// rather than starved of context — and so a recipe/section split across several

@@ -764,7 +764,7 @@ mod runner {
         let data = data_dir();
         let eval_dir = data.join("rag-eval");
         let collection = env_or("ARYA_EVAL_COLLECTION", "Health");
-        let model = env_or("ARYA_EVAL_MODEL", crate::translate::DEFAULT_LOCAL_MODEL);
+        let model = env_or("ARYA_EVAL_MODEL", crate::kb::chat::KB_DEFAULT_MODEL);
         let wanted: usize = env_or("ARYA_EVAL_DRAFT_COUNT", "45")
             .parse()
             .expect("draft count");
@@ -864,7 +864,7 @@ mod runner {
         )
         .unwrap();
         let collection = env_or("ARYA_EVAL_COLLECTION", "Health");
-        let model = env_or("ARYA_EVAL_MODEL", crate::translate::DEFAULT_LOCAL_MODEL);
+        let model = env_or("ARYA_EVAL_MODEL", crate::kb::chat::KB_DEFAULT_MODEL);
         let judge_model = env_or("ARYA_EVAL_JUDGE_MODEL", &model);
         let retrieval_only = std::env::var("ARYA_EVAL_RETRIEVAL_ONLY").as_deref() == Ok("1");
         let scratch = std::env::temp_dir().join(format!("arya-rag-eval-{}", uuid::Uuid::new_v4()));
