@@ -85,6 +85,10 @@ describe("AgentSection", () => {
     expect(await screen.findByText(/Sandboxed by default/)).toBeInTheDocument();
     expect(screen.getByText(/asks first/i)).toBeInTheDocument();
     expect(screen.getByText(/On-device by default/)).toBeInTheDocument();
+    // B19: the claim must stay true when Ollama runs on another computer.
+    expect(
+      screen.getByText(/If Ollama runs on another computer, your prompts go to that server/),
+    ).toBeInTheDocument();
     expect(screen.getByText(/MCP servers are opt-in/)).toBeInTheDocument();
 
     // Routines and MCP are reachable as sub-views, not top-level pillars.

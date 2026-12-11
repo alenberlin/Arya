@@ -13,7 +13,8 @@ interface Posture {
  *  - sandbox → the macOS Seatbelt profile in agent/sidecar.rs (writes confined
  *    to the workspace; default write-mode is "sandboxed")
  *  - approvals → the ApprovalBroker (once / session / deny; unanswered → denied)
- *  - on-device → local models never leave the machine; cloud is marked
+ *  - on-device → the agent lists Ollama models first and Ollama defaults to
+ *    this Mac; the chat footer (agent/privacy.ts) names where each prompt goes
  *  - MCP → external tools launch only after confirmation and are gated through
  *    the same broker as built-in tools
  */
@@ -31,7 +32,7 @@ const POSTURE: Posture[] = [
   {
     icon: LockIcon,
     title: "On-device by default",
-    body: "With a local model, nothing leaves your Mac: no prompts, no files, no telemetry. Cloud models are clearly marked before you send, and only what you send goes out.",
+    body: "With Ollama on this Mac, nothing leaves your Mac: no prompts, no files, no telemetry. If Ollama runs on another computer, your prompts go to that server; cloud models send them to the provider. The chat footer says where each prompt goes before you send.",
   },
   {
     icon: McpIcon,

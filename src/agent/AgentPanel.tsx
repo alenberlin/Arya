@@ -16,6 +16,7 @@ import {
 } from "../lib/agent";
 import { agentBranchSession } from "../lib/ecosystem";
 import { TRANSLATE_LANGUAGES, translateInstruction } from "../lib/languages";
+import { ollamaStatus } from "../lib/models";
 import { getNote, updateNote } from "../lib/notes";
 import { aiTransform } from "../lib/transform";
 import { useConfirm } from "../ui/dialogs";
@@ -25,6 +26,7 @@ import { useMenuKeyboard } from "../ui/useMenuKeyboard";
 import { useAgentActivity } from "./AgentActivity";
 import { AgentSessionList } from "./AgentSessionList";
 import { MessageView, toolSummary } from "./MessageView";
+import { promptPrivacyNote } from "./privacy";
 import { SafetyCard } from "./SafetyCard";
 import { type LiveTurn, NO_CHAT_MODEL_MESSAGE } from "./types";
 
@@ -63,6 +65,20 @@ export function AgentPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [sessionMenu, setSessionMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const sessionMenuRef = useRef<HTMLDivElement | null>(null);
+  // The configured Ollama endpoint, for the privacy note; null while unknown,
+  // which the note never treats as "on this Mac".
+  const [ollamaUrl, setOllamaUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    ollamaStatus()
+      .then((status) => {
+        if (live) setOllamaUrl(status.url);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
   const wide = useWideLayout();
   // Below the wide layout the chat list is a drawer over the conversation.
   const [chatsOpen, setChatsOpen] = useState(false);
@@ -361,6 +377,9 @@ export function AgentPanel({
   );
 
   const tier = model ? modelPrivacy(model) : null;
+  // The open chat's own model decides where its prompts go.
+  const chatModel = active?.model ?? model;
+  const privacy = chatModel ? promptPrivacyNote(chatModel, ollamaUrl) : null;
 
   return (
     <div className="screen">
@@ -588,12 +607,12 @@ export function AgentPanel({
                   <SendIcon />
                 </button>
               </form>
-              <div className="privacy-note">
-                {tier === "cloud" ? null : <LockIcon />}
-                {tier === "cloud"
-                  ? "Cloud model — your prompt is sent to the provider via Arya"
-                  : "Running locally — nothing leaves your Mac"}
-              </div>
+              {privacy ? (
+                <div className="privacy-note">
+                  {privacy.onThisMac ? <LockIcon /> : null}
+                  {privacy.text}
+                </div>
+              ) : null}
             </div>
           </>
         )}

@@ -56,6 +56,8 @@ interface Props {
   retranscribingId: string | null;
   /** A row opened from Search or Galaxy: scrolled into view and highlighted. */
   focusId?: string | null;
+  /** How to make the first dictation, naming the configured hotkey. */
+  emptyHint: string;
 }
 
 /** The right-hand column of the Dictation screen: the recent-dictation history
@@ -76,6 +78,7 @@ export function RecentDictations({
   onRetranscribe,
   retranscribingId,
   focusId = null,
+  emptyHint,
 }: Props) {
   const listRef = useRef<HTMLUListElement>(null);
   const focusPresent = focusId !== null && history.some((item) => item.id === focusId);
@@ -202,11 +205,7 @@ export function RecentDictations({
           </button>
         ) : null}
         {history.length === 0 && !loading && !error ? (
-          <PaneState
-            kind="empty"
-            title="No dictations yet"
-            description="Hold the Right Shift key anywhere and speak. Your last dictation shows here so you can copy or translate it."
-          />
+          <PaneState kind="empty" title="No dictations yet" description={emptyHint} />
         ) : null}
       </div>
     </>

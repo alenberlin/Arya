@@ -6,12 +6,14 @@ import { AgentPanel } from "../agent/AgentPanel";
 import type { AgentEvent, AgentSession } from "../lib/agent";
 
 const backend: {
+  ollamaUrl: string;
   sessions: AgentSession[];
   sent: string[];
   deleted: string[];
   failRead: boolean;
   event?: (event: { payload: { sessionId: string; event: AgentEvent } }) => void;
 } = {
+  ollamaUrl: "http://127.0.0.1:11434",
   sessions: [],
   sent: [],
   deleted: [],
@@ -58,6 +60,8 @@ vi.mock("@tauri-apps/api/core", () => ({
         backend.deleted.push(String(args?.sessionId));
         backend.sessions = backend.sessions.filter((s) => s.id !== args?.sessionId);
         return null;
+      case "ollama_status":
+        return { reachable: true, modelCount: 1, url: backend.ollamaUrl };
       default:
         throw new Error(`unexpected command ${cmd}`);
     }
@@ -83,6 +87,7 @@ const renderPanel = () =>
 describe("AgentPanel", () => {
   beforeEach(() => {
     setWindowWidth(1024);
+    backend.ollamaUrl = "http://127.0.0.1:11434";
     backend.sessions = [];
     backend.sent = [];
     backend.deleted = [];
@@ -96,23 +101,42 @@ describe("AgentPanel", () => {
     await screen.findByLabelText("agent model");
     await user.click(screen.getByRole("button", { name: "New chat" }));
 
-    expect(await screen.findByText(/Running locally/)).toBeInTheDocument();
+    // B19: the note now names where the prompt goes (loopback Ollama here) instead of "Running locally".
+    expect(
+      await screen.findByText(/Ollama on this Mac — your prompt stays on this Mac/),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/Cloud model/)).not.toBeInTheDocument();
     expect(document.body.textContent?.match(/Ollama · configured endpoint/g)).toHaveLength(1);
   });
 
+  // B19: agent_send uses the model stored on the session, so the footer follows
+  // the open chat. The model picker only applies to the next new chat; this test
+  // used to pick a cloud model after creating a local chat and expect cloud copy.
   it("switches the footer to cloud privacy copy for cloud models", async () => {
     const user = userEvent.setup();
     renderPanel();
 
     await screen.findByLabelText("agent model");
-    await user.click(screen.getByRole("button", { name: "New chat" }));
     await user.selectOptions(screen.getByLabelText("agent model"), "openai:gpt-5-mini");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
 
     await waitFor(() => {
       expect(screen.getByText(/Cloud model/)).toBeInTheDocument();
     });
-    expect(screen.queryByText(/Running locally/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Ollama on this Mac/)).not.toBeInTheDocument();
+  });
+
+  it("keeps describing the open chat's model when the new-chat picker changes", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+
+    await screen.findByLabelText("agent model");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    expect(await screen.findByText(/Ollama on this Mac/)).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("agent model"), "openai:gpt-5-mini");
+    expect(screen.getByText(/Ollama on this Mac/)).toBeInTheDocument();
+    expect(screen.queryByText(/Cloud model/)).not.toBeInTheDocument();
   });
 
   it("has a multi-line composer: Shift+Enter adds a newline, Enter sends", async () => {
@@ -317,6 +341,19 @@ describe("AgentPanel", () => {
     await screen.findByLabelText("agent model");
     expect(screen.queryByRole("button", { name: "Chats" })).not.toBeInTheDocument();
     expect(document.getElementById("agent-chats-panel")).not.toHaveClass("side-drawer");
+  });
+
+  // B19: an Ollama endpoint on another machine was labelled "nothing leaves your Mac".
+  it("says where the prompt goes for the configured Ollama endpoint", async () => {
+    const user = userEvent.setup();
+    backend.ollamaUrl = "http://192.168.1.2:11434";
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    expect(
+      await screen.findByText("Ollama at 192.168.1.2 — your prompt is sent to that server"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/nothing leaves your Mac/)).not.toBeInTheDocument();
   });
 
   // U3: the chat actions menu could not be used from the keyboard.

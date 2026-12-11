@@ -28,14 +28,14 @@ const state = {
     mode: "push-to-talk",
     style: "standard",
     polish: "clean",
-    language: "en",
+    language: "en" as string | null,
     microphone: null,
     speechModel: "whisper-large-v3-turbo-q5_0",
     tone: "neutral",
     streaming: false,
     cleanupModel: null,
     ollamaUrl: "http://127.0.0.1:11434",
-    translate: null,
+    translate: null as string | null,
     translateProvider: "local",
     translateModel: null,
     lowPower: false,
@@ -144,6 +144,10 @@ describe("dictation panel", () => {
     state.deletedIds = [];
     state.rejectSave = null;
     state.history = null;
+    state.settings.translate = null;
+    state.settings.language = "en";
+    state.settings.shortcut = "ctrl+alt+d";
+    state.settings.mode = "push-to-talk";
     state.recoveryWarning = null;
     state.status = {
       accessibilityTrusted: false,
@@ -385,6 +389,29 @@ describe("dictation panel", () => {
     await screen.findByRole("list", { name: "dictation history" });
     expect(screen.queryByRole("button", { name: "Recent dictations" })).not.toBeInTheDocument();
     expect(document.getElementById("dictation-history-panel")).not.toHaveClass("side-drawer");
+  });
+
+  // B19: the copy named Right Shift and English whatever the settings said.
+  it("names the configured hotkey when there are no dictations yet", async () => {
+    state.history = async () => [];
+    render(<DictationPanel />);
+    expect(await screen.findByText(/Hold Ctrl\+Alt\+D anywhere and speak/)).toBeInTheDocument();
+    expect(screen.queryByText(/Right Shift/)).not.toBeInTheDocument();
+  });
+
+  it("describes translation from the configured speech language", async () => {
+    state.settings.translate = "German";
+    state.settings.language = "fr";
+    const { unmount } = render(<DictationPanel />);
+    expect(
+      await screen.findByText(/You dictate in French; the text lands in German\./),
+    ).toBeInTheDocument();
+    unmount();
+    state.settings.language = null;
+    render(<DictationPanel />);
+    expect(
+      await screen.findByText(/Dictate in any language; the text lands in German\./),
+    ).toBeInTheDocument();
   });
 
   it("says so when the requested dictation is gone", async () => {

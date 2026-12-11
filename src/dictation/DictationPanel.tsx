@@ -35,6 +35,7 @@ import { TypeToConfirmDialog, useConfirm } from "../ui/dialogs";
 import { useKeepInViewport } from "../ui/menuPosition";
 import { SidePanel, SidePanelToggle, useWideLayout } from "../ui/SidePanel";
 import { useMenuKeyboard } from "../ui/useMenuKeyboard";
+import { firstDictationHint, translateHint } from "./copy";
 import { POLISH_LEVELS, SPEECH_LANGUAGES, SPEECH_MODELS, STYLES, TONES } from "./options";
 import { RecentDictations } from "./RecentDictations";
 
@@ -381,6 +382,7 @@ export function DictationPanel({
         onOpenMenu={openMenu}
         onCopy={copyText}
         focusId={focusId}
+        emptyHint={firstDictationHint(settings)}
         onRetranscribe={(id) => void retranscribe(id)}
         retranscribingId={retranscribingId}
       />
@@ -668,7 +670,7 @@ export function DictationPanel({
                 <>
                   <div className="spread hstack" style={{ marginTop: 12 }}>
                     <div className="muted" style={{ fontSize: 12.5, maxWidth: 320 }}>
-                      You dictate in English; the text lands translated. History keeps both.
+                      {translateHint(settings.language, settings.translate)}
                     </div>
                     <select
                       aria-label="translation engine"
