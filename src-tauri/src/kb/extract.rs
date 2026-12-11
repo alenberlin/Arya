@@ -530,10 +530,13 @@ fn extract_epub(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
     let package_path = package_path.ok_or("this EPUB names no package document")?;
     let package = read_member(&mut archive, &package_path, &mut budget)?;
     let base = package_path.rsplit_once('/').map_or("", |(dir, _)| dir);
-    let chapters = epub_spine(&package)?;
+    let EpubPackage { chapters, toc } = epub_package(&package)?;
     if chapters.is_empty() {
         return Err("this EPUB lists no chapters".into());
     }
+    let titles = toc
+        .map(|toc| epub_toc_titles(&mut archive, base, &toc, &mut budget))
+        .unwrap_or_default();
     let mut blocks = Vec::new();
     for href in chapters {
         let path = resolve_href(base, &href);
@@ -542,23 +545,161 @@ fn extract_epub(bytes: &[u8]) -> crate::error::AryaResult<Extracted> {
         if archive.index_for_name(&path).is_none() {
             continue;
         }
-        blocks.extend(html_blocks(&read_member(&mut archive, &path, &mut budget)?));
+        let mut chapter = html_blocks(&read_member(&mut archive, &path, &mut budget)?);
+        // EPUBs have no pages, so headings are a passage's only location. Many
+        // style chapter titles as plain paragraphs; the table of contents
+        // still names the chapter.
+        let has_heading = chapter
+            .iter()
+            .any(|b| matches!(b.kind, BlockKind::Heading { .. }));
+        if let (false, Some(title)) = (has_heading, titles.get(&path)) {
+            chapter.insert(0, block(BlockKind::Heading { level: 1 }, title.clone()));
+        }
+        blocks.extend(chapter);
     }
     Ok(structured(blocks))
 }
 
-/// The package's linear XHTML chapters, as manifest hrefs in spine order.
-fn epub_spine(package: &str) -> crate::error::AryaResult<Vec<String>> {
+/// An EPUB table of contents: the EPUB 3 navigation document or the EPUB 2
+/// NCX, as a manifest href.
+enum EpubToc {
+    Nav(String),
+    Ncx(String),
+}
+
+/// What the package document says about reading order and contents.
+struct EpubPackage {
+    /// Linear XHTML chapters, as manifest hrefs in spine order.
+    chapters: Vec<String>,
+    toc: Option<EpubToc>,
+}
+
+/// Each chapter's title from the table of contents, keyed by archive path;
+/// the first entry pointing into a chapter names it. Best effort: a missing
+/// or damaged table of contents yields no titles rather than failing the book.
+fn epub_toc_titles(
+    archive: &mut ZipReader<'_>,
+    base: &str,
+    toc: &EpubToc,
+    budget: &mut u64,
+) -> std::collections::HashMap<String, String> {
+    let (href, ncx) = match toc {
+        EpubToc::Nav(href) => (href, false),
+        EpubToc::Ncx(href) => (href, true),
+    };
+    let path = resolve_href(base, href);
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    read_member(archive, &path, budget)
+        .and_then(|xml| toc_entries(&xml, ncx))
+        .map(|entries| {
+            let mut titles = std::collections::HashMap::new();
+            for (target, title) in entries {
+                titles.entry(resolve_href(dir, &target)).or_insert(title);
+            }
+            titles
+        })
+        .unwrap_or_default()
+}
+
+/// `(href, title)` pairs in document order: the links of a navigation
+/// document's `epub:type="toc"` nav, or an NCX's navPoint labels and targets.
+fn toc_entries(xml: &str, ncx: bool) -> crate::error::AryaResult<Vec<(String, String)>> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::reader::Reader::from_str(xml);
+    let mut entries = Vec::new();
+    let mut in_toc_nav = false;
+    // The text being collected: a nav link's (with its href) or an NCX label's.
+    let mut link: Option<(String, String)> = None;
+    let mut label: Option<String> = None;
+    let mut last_label = String::new();
+    let tidy = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(crate::error::AryaError::from_display)?;
+        let text = match &event {
+            Event::Text(text) => Some(
+                text.xml10_content()
+                    .map_err(crate::error::AryaError::from_display)?
+                    .into_owned(),
+            ),
+            Event::GeneralRef(reference) => {
+                let name = reference
+                    .decode()
+                    .map_err(crate::error::AryaError::from_display)?;
+                reference
+                    .resolve_char_ref()
+                    .map_err(crate::error::AryaError::from_display)?
+                    .or_else(|| {
+                        quick_xml::escape::resolve_xml_entity(&name).and_then(|s| s.chars().next())
+                    })
+                    .or_else(|| entity(&name))
+                    .map(String::from)
+            }
+            _ => None,
+        };
+        if let Some(text) = text {
+            if let Some((_, title)) = link.as_mut() {
+                title.push_str(&text);
+            } else if let Some(title) = label.as_mut() {
+                title.push_str(&text);
+            }
+            continue;
+        }
+        match event {
+            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                b"nav" if !ncx => {
+                    in_toc_nav = xml_attr(&e, "type")?
+                        .is_some_and(|t| t.split_whitespace().any(|t| t == "toc"));
+                }
+                b"a" if in_toc_nav => {
+                    link = xml_attr(&e, "href")?.map(|href| (href, String::new()));
+                }
+                b"navLabel" if ncx => label = Some(String::new()),
+                b"content" if ncx => {
+                    if let Some(src) = xml_attr(&e, "src")? {
+                        entries.push((src, std::mem::take(&mut last_label)));
+                    }
+                }
+                _ => {}
+            },
+            Event::End(e) => match e.local_name().as_ref() {
+                b"nav" => in_toc_nav = false,
+                b"a" => {
+                    if let Some((href, title)) = link.take() {
+                        entries.push((href, tidy(&title)));
+                    }
+                }
+                b"navLabel" => last_label = tidy(&label.take().unwrap_or_default()),
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    entries.retain(|(_, title)| !title.is_empty());
+    Ok(entries)
+}
+
+/// The package's chapters and table of contents.
+fn epub_package(package: &str) -> crate::error::AryaResult<EpubPackage> {
     let mut manifest = std::collections::HashMap::new();
     let mut spine = Vec::new();
+    let mut nav = None;
+    let mut ncx_id = None;
     xml_elements(package, |e| {
         match e.local_name().as_ref() {
             b"item" => {
                 if let (Some(id), Some(href)) = (xml_attr(e, "id")?, xml_attr(e, "href")?) {
                     let media = xml_attr(e, "media-type")?.unwrap_or_default();
+                    let properties = xml_attr(e, "properties")?.unwrap_or_default();
+                    if nav.is_none() && properties.split_whitespace().any(|p| p == "nav") {
+                        nav = Some(href.clone());
+                    }
                     manifest.insert(id, (href, media));
                 }
             }
+            b"spine" => ncx_id = xml_attr(e, "toc")?,
             b"itemref" => {
                 let linear = xml_attr(e, "linear")?.is_none_or(|v| v != "no");
                 if let (Some(idref), true) = (xml_attr(e, "idref")?, linear) {
@@ -569,12 +710,23 @@ fn epub_spine(package: &str) -> crate::error::AryaResult<Vec<String>> {
         }
         Ok(())
     })?;
-    Ok(spine
+    let chapters = spine
         .iter()
         .filter_map(|id| manifest.get(id))
         .filter(|(_, media)| matches!(media.as_str(), "application/xhtml+xml" | "text/html"))
         .map(|(href, _)| href.clone())
-        .collect())
+        .collect();
+    let ncx = ncx_id
+        .and_then(|id| manifest.get(&id))
+        .or_else(|| {
+            manifest
+                .values()
+                .find(|(_, media)| media == "application/x-dtbncx+xml")
+        })
+        .map(|(href, _)| href.clone());
+    // The EPUB 3 navigation document is the richer source when both exist.
+    let toc = nav.map(EpubToc::Nav).or(ncx.map(EpubToc::Ncx));
+    Ok(EpubPackage { chapters, toc })
 }
 
 /// The archive path of `href` (percent-encoded, relative to the package
@@ -1375,6 +1527,136 @@ mod tests {
             "OEBPS/text/a b.xhtml"
         );
         assert_eq!(resolve_href("", "../../a.xhtml"), "a.xhtml");
+    }
+
+    /// Chapters whose titles are styled paragraphs rather than `<h1>`s.
+    const UNHEADED_CHAPTERS: [(&str, &str); 3] = [
+        (
+            "OEBPS/text/ch1.xhtml",
+            r#"<html><body><p class="title">Breakfast</p><p>Oats.</p></body></html>"#,
+        ),
+        (
+            "OEBPS/text/ch2.xhtml",
+            "<html><body><h2>Dal</h2><p>Lentils.</p></body></html>",
+        ),
+        (
+            "OEBPS/text/ch3.xhtml",
+            "<html><body><p>Water.</p></body></html>",
+        ),
+    ];
+
+    fn unheaded_opf(toc_item: &str, spine_attrs: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+              <manifest>
+                {toc_item}
+                <item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c3" href="text/ch3.xhtml" media-type="application/xhtml+xml"/>
+              </manifest>
+              <spine {spine_attrs}><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine>
+            </package>"#
+        )
+    }
+
+    fn unheaded_epub(opf: &str, toc: (&str, &str)) -> Vec<u8> {
+        let mut members = vec![
+            ("mimetype", "application/epub+zip"),
+            ("META-INF/container.xml", CONTAINER),
+            ("OEBPS/content.opf", opf),
+            toc,
+        ];
+        members.extend(UNHEADED_CHAPTERS);
+        epub_fixture(&members)
+    }
+
+    #[test]
+    fn epub_chapters_without_headings_take_their_title_from_the_nav() {
+        let opf = unheaded_opf(
+            r#"<item id="nav" href="nav/toc.xhtml" media-type="application/xhtml+xml" properties="nav"/>"#,
+            "",
+        );
+        // Hrefs are relative to the nav document; the landmarks nav is ignored.
+        let nav = r#"<?xml version="1.0"?>
+            <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+              <nav epub:type="landmarks"><ol><li><a href="../text/ch3.xhtml">Start here</a></li></ol></nav>
+              <nav epub:type="toc"><ol>
+                <li><a href="../text/ch1.xhtml">Break<em>fast</em> &amp; more</a>
+                  <ol><li><a href="../text/ch1.xhtml#oats">Oats section</a></li></ol></li>
+                <li><a href="../text/ch2.xhtml">Lunch</a></li>
+              </ol></nav>
+            </body></html>"#;
+        let extracted =
+            extract("epub", &unheaded_epub(&opf, ("OEBPS/nav/toc.xhtml", nav))).unwrap();
+        assert_eq!(
+            kinds(&extracted),
+            [
+                // No heading of its own: the nav's title (first entry wins).
+                h(1, "Breakfast & more"),
+                t("Breakfast"),
+                t("Oats."),
+                // Its own headings are kept as they are.
+                h(2, "Dal"),
+                t("Lentils."),
+                // Not in the table of contents: unchanged.
+                t("Water."),
+            ]
+        );
+    }
+
+    #[test]
+    fn epub2_chapters_without_headings_take_their_title_from_the_ncx() {
+        let opf = unheaded_opf(
+            r#"<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>"#,
+            r#"toc="ncx""#,
+        );
+        let ncx = r#"<?xml version="1.0"?>
+            <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><navMap>
+              <navPoint id="p1"><navLabel><text>Breakfast</text></navLabel><content src="text/ch1.xhtml"/>
+                <navPoint id="p1a"><navLabel><text>Oats</text></navLabel><content src="text/ch1.xhtml#oats"/></navPoint>
+              </navPoint>
+              <navPoint id="p3"><navLabel><text>Drinks</text></navLabel><content src="text/ch3.xhtml"/></navPoint>
+            </navMap></ncx>"#;
+        let extracted = extract("epub", &unheaded_epub(&opf, ("OEBPS/toc.ncx", ncx))).unwrap();
+        assert_eq!(
+            kinds(&extracted),
+            [
+                h(1, "Breakfast"),
+                t("Breakfast"),
+                t("Oats."),
+                h(2, "Dal"),
+                t("Lentils."),
+                h(1, "Drinks"),
+                t("Water."),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_damaged_epub_table_of_contents_does_not_fail_the_book() {
+        let opf = unheaded_opf(
+            r#"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>"#,
+            "",
+        );
+        let extracted = extract(
+            "epub",
+            &unheaded_epub(
+                &opf,
+                ("OEBPS/nav.xhtml", "<html><nav epub:type=\"toc\"><a href="),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            kinds(&extracted),
+            [
+                t("Breakfast"),
+                t("Oats."),
+                h(2, "Dal"),
+                t("Lentils."),
+                t("Water.")
+            ]
+        );
     }
 
     #[test]
