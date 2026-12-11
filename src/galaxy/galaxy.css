@@ -70,6 +70,20 @@
   opacity: 0.55;
 }
 
+/* Star list: the keyboard-reachable twin of the canvas. */
+.galaxy-stars {
+  max-height: 32vh;
+  overflow-y: auto;
+}
+.galaxy-row[aria-current="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.galaxy-stars-empty {
+  padding: 5px 8px;
+  font-size: 12.5px;
+}
+
 /* Connections legend (edge kinds). */
 .galaxy-legend-row {
   display: flex;

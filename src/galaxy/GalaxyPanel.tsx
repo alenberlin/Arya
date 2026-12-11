@@ -266,6 +266,15 @@ export function GalaxyPanel({
 
   const showGraph = graph && data.nodes.length > 0;
 
+  // The keyboard's way to the stars: the canvas cannot take focus, so the rail
+  // lists the stars the canvas shows (same kind filters and search).
+  const listedStars = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return data.nodes
+      .filter((n) => !q || n.label.toLowerCase().includes(q))
+      .sort((a, b) => (a.label || "Untitled").localeCompare(b.label || "Untitled"));
+  }, [data, query]);
+
   return (
     <div className="screen">
       <aside className="panel galaxy-rail">
@@ -301,6 +310,36 @@ export function GalaxyPanel({
                   <span className="galaxy-row-count">{count}</span>
                 </button>
               ))}
+            </div>
+          ) : null}
+
+          {data.nodes.length > 0 ? (
+            <div className="galaxy-section">
+              <div className="section-label" id="galaxy-stars-label">
+                Stars
+              </div>
+              <ul className="plain galaxy-stars" aria-labelledby="galaxy-stars-label">
+                {listedStars.map((n) => (
+                  <li key={n.id}>
+                    <button
+                      type="button"
+                      className="galaxy-row"
+                      aria-current={n.id === selectedId ? "true" : undefined}
+                      onClick={() => onNodeClick(n)}
+                    >
+                      <span
+                        className="galaxy-dot"
+                        style={{ background: categoryColor(n.kind) }}
+                        aria-hidden="true"
+                      />
+                      <span className="galaxy-row-label">{n.label || "Untitled"}</span>
+                    </button>
+                  </li>
+                ))}
+                {listedStars.length === 0 ? (
+                  <li className="muted galaxy-stars-empty">No stars match.</li>
+                ) : null}
+              </ul>
             </div>
           ) : null}
 
