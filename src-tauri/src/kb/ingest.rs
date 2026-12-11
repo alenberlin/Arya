@@ -44,6 +44,46 @@ fn active(pool: &SqlitePool, id: &str, generation: i64) -> bool {
     tauri::async_runtime::block_on(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM kb_documents WHERE id = ?1 AND status IN ('pending', 'processing') AND ingest_generation = ?2)").bind(id).bind(generation).fetch_one(pool)).unwrap_or(false)
 }
 
+/// What an ingest is doing, reported with its percentage while `processing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Extracting text (and OCR); no percentage is known.
+    Reading,
+    /// Embedding the passages, `percent` done.
+    Embedding,
+}
+
+impl Stage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Stage::Reading => "reading",
+            Stage::Embedding => "embedding",
+        }
+    }
+}
+
+/// Percentage of `done` out of `total`, 0–100.
+fn percent(done: usize, total: usize) -> u8 {
+    if total == 0 {
+        return 100;
+    }
+    u8::try_from((done.min(total) * 100) / total).unwrap_or(100)
+}
+
+fn emit_stage(app: &AppHandle, doc_id: &str, coll_id: &str, stage: Stage, percent: u8) {
+    let _ = app.emit(
+        "kb:progress",
+        serde_json::json!({
+            "documentId": doc_id,
+            "collectionId": coll_id,
+            "status": "processing",
+            "error": null,
+            "stage": stage.as_str(),
+            "percent": percent,
+        }),
+    );
+}
+
 fn emit_progress(app: &AppHandle, doc_id: &str, coll_id: &str, status: &str, error: Option<&str>) {
     let _ = app.emit(
         "kb:progress",
@@ -133,6 +173,7 @@ pub fn ingest_blocking(
             mode: WriteMode::Ingest {
                 generation: Some(generation),
             },
+            on_stage: &|stage, done| emit_stage(app, document_id, &collection_id, stage, done),
         };
         index_document(&job, &|| active(pool, document_id, generation))
     } else {
@@ -197,6 +238,8 @@ struct IndexJob<'a> {
     stored_path: &'a str,
     app_data_dir: &'a std::path::Path,
     mode: WriteMode,
+    /// Told what the job is doing and how far along it is.
+    on_stage: &'a dyn Fn(Stage, u8),
 }
 
 /// The title a document's chunks are indexed under: its filename without the
@@ -217,6 +260,7 @@ fn index_document(
     keep_going: &dyn Fn() -> bool,
 ) -> crate::error::AryaResult<()> {
     let started = std::time::Instant::now();
+    (job.on_stage)(Stage::Reading, 0);
     let extracted = (job.extract)(
         job.ext,
         std::path::Path::new(job.stored_path),
@@ -248,6 +292,7 @@ fn index_document(
             job.collection_id,
         ))?;
         let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        (job.on_stage)(Stage::Embedding, 0);
         for batch in texts.chunks(EMBED_BATCH) {
             if !keep_going() {
                 return Err("ingestion cancelled or document removed".into());
@@ -261,6 +306,7 @@ fn index_document(
                 batch,
                 super::embedding::Purpose::Document,
             )?);
+            (job.on_stage)(Stage::Embedding, percent(embeddings.len(), texts.len()));
         }
         if embeddings.len() != texts.len() {
             return Err(crate::error::AryaError::message(format!(
@@ -545,6 +591,8 @@ pub(crate) fn refresh_document(
         stored_path: &stored_path,
         app_data_dir,
         mode: WriteMode::Refresh { generation },
+        // A background refresh of a searchable document reports nothing.
+        on_stage: &|_, _| {},
     };
     index_document(&job, &still_ready)
 }
@@ -996,6 +1044,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(model, crate::rag::embed::GEMMA_300M.id);
+    }
+
+    #[test]
+    fn an_ingest_reports_reading_then_embedding_up_to_100_percent() {
+        let pool = tauri::async_runtime::block_on(test_pool());
+        tauri::async_runtime::block_on(seed_library(&pool));
+        let stages = std::sync::Mutex::new(Vec::new());
+        let embedder = crate::rag::embed::tests::RecordingEmbedder::default();
+        let job = IndexJob {
+            pool: &pool,
+            embedder: &embedder,
+            extract: &structured,
+            document_id: "old",
+            collection_id: "c",
+            title: "Book 2",
+            ext: "pdf",
+            stored_path: "/nonexistent",
+            app_data_dir: std::path::Path::new("/tmp"),
+            mode: WriteMode::Ingest { generation: None },
+            on_stage: &|stage, done| stages.lock().unwrap().push((stage, done)),
+        };
+        index_document(&job, &|| true).unwrap();
+        assert_eq!(
+            *stages.lock().unwrap(),
+            [
+                (Stage::Reading, 0),
+                (Stage::Embedding, 0),
+                (Stage::Embedding, 100)
+            ]
+        );
+        assert_eq!(percent(1, 3), 33);
+        assert_eq!(percent(0, 0), 100);
     }
 
     #[test]

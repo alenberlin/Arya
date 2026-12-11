@@ -60,6 +60,8 @@ const docsPanel = () => document.getElementById("kb-docs-panel");
 describe("documents panel collapse", () => {
   beforeEach(() => {
     localStorage.clear();
+    // A wide window, where the documents sit beside the chat and start open.
+    window.innerWidth = 1440;
   });
 
   it("collapses and restores the documents panel", async () => {
@@ -100,6 +102,41 @@ describe("documents panel collapse", () => {
     });
 
     await waitFor(() => expect(docsPanel()).not.toHaveClass("collapsed"));
+  });
+});
+
+describe("documents drawer at the minimum window width", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.innerWidth = 800;
+  });
+
+  it("starts closed so the chat has the full width, and opens over it", async () => {
+    const { toggle } = await openCollection();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(docsPanel()).toHaveClass("collapsed");
+    expect(toggle).toHaveTextContent("1");
+    await userEvent.click(toggle);
+    expect(docsPanel()).not.toHaveClass("collapsed");
+    // Escape or a click beside the drawer closes it again.
+    await userEvent.keyboard("{Escape}");
+    expect(docsPanel()).toHaveClass("collapsed");
+    await userEvent.click(toggle);
+    await userEvent.click(screen.getByRole("button", { name: "Close documents" }));
+    expect(docsPanel()).toHaveClass("collapsed");
+  });
+
+  it("keeps the drawer an overlay in the stylesheet below the wide layout", async () => {
+    const css = await import("node:fs").then((fs) =>
+      fs.readFileSync(`${process.cwd()}/src/styles/app.css`, "utf8"),
+    );
+    // The drawer is positioned over the chat column, not a flex sibling that
+    // would squeeze it; only the wide layout puts it back in the flow.
+    const drawer = /\.kb-docs-col \{[^}]*position: absolute;[^}]*\}/.exec(css);
+    expect(drawer).not.toBeNull();
+    expect(css).toMatch(
+      /@media \(min-width: 1280px\) \{[^@]*\.kb-docs-col \{[^}]*position: static;/,
+    );
   });
 });
 

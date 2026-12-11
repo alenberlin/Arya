@@ -75,6 +75,36 @@ pub fn chat_ex(
     })
 }
 
+/// Like [`chat_ex`] without `format`, streaming: `on_delta` receives each
+/// piece of the reply as the local model writes it. Local Ollama models only.
+#[allow(clippy::too_many_arguments)]
+pub fn chat_stream(
+    qualified_model: &str,
+    ollama_url: &str,
+    system: &str,
+    user: &str,
+    temperature: f32,
+    timeout: Duration,
+    num_ctx: Option<u32>,
+    on_delta: &mut dyn FnMut(&str),
+) -> crate::error::AryaResult<String> {
+    let Some(model) = qualified_model.strip_prefix("ollama:") else {
+        return Err("streaming is only supported for local Ollama models".into());
+    };
+    crate::http::ollama_chat_stream(
+        &crate::http::blocking_client(),
+        ollama_url,
+        model,
+        system,
+        user,
+        temperature,
+        timeout,
+        num_ctx,
+        on_delta,
+    )
+    .map_err(crate::error::AryaError::message)
+}
+
 fn url_holder() -> &'static RwLock<String> {
     static URL: OnceLock<RwLock<String>> = OnceLock::new();
     URL.get_or_init(|| RwLock::new(env_ollama_url()))

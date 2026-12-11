@@ -83,6 +83,10 @@ export interface KbProgress {
   collectionId: string;
   status: KbDocStatus;
   error: string | null;
+  /** While processing: what the ingest is doing. */
+  stage?: "reading" | "embedding";
+  /** While embedding: how far along, 0–100. */
+  percent?: number;
 }
 
 /** Extensions the ingestion pipeline can read (used for the file-picker filter). */
@@ -185,6 +189,12 @@ export interface KbCitation {
   filename: string;
   page: number | null;
   quote: string;
+  /** Last page the passage spans, when it continues past `page`. */
+  pageEnd: number | null;
+  /** "MAIN COURSE › LAUKI CURRY"; empty when unknown. */
+  headingPath: string;
+  /** The whole passage the answer was written from; empty in older answers. */
+  passage: string;
 }
 
 /** A chat session scoped to one collection. */

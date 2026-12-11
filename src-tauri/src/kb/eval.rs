@@ -410,6 +410,64 @@ mod runner {
         }
     }
 
+    /// Writes the summary tree of every ready document in the collection with
+    /// the answer model, through the app's own job, as the app does in the
+    /// background after indexing. Strict: a failed summary fails the run.
+    /// Returns a line for the report.
+    fn build_summaries(pool: &sqlx::SqlitePool, collection_id: &str, model: &str) -> String {
+        let embedder = crate::rag::embed::OllamaEmbedder::new(crate::provider::ollama_url());
+        let num_ctx = crate::kb::chat::model_context_window(model);
+        let summarize = |system: &str, prompt: &str| {
+            crate::provider::chat_ex(
+                &format!("ollama:{model}"),
+                &crate::provider::ollama_url(),
+                system,
+                prompt,
+                0.1,
+                std::time::Duration::from_secs(300),
+                Some(num_ctx),
+                None,
+            )
+        };
+        let documents: Vec<String> = tauri::async_runtime::block_on(
+            sqlx::query_scalar(
+                "SELECT id FROM kb_documents WHERE collection_id = ?1 AND status = 'ready'",
+            )
+            .bind(collection_id)
+            .fetch_all(pool),
+        )
+        .unwrap();
+        tauri::async_runtime::block_on(
+            sqlx::query(
+                "UPDATE kb_documents SET summary_status = 'pending' \
+                 WHERE collection_id = ?1 AND summary_status != 'ready'",
+            )
+            .bind(collection_id)
+            .execute(pool),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        for id in &documents {
+            crate::kb::summary::run_document(pool, id, &embedder, &summarize, &|| true, &|d, t| {
+                eprintln!("summaries {id}: {d}/{t}")
+            })
+            .unwrap_or_else(|e| panic!("summaries of {id} failed: {e}"));
+        }
+        let written: i64 = tauri::async_runtime::block_on(
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM kb_passages WHERE collection_id = ?1 AND kind = 'summary'",
+            )
+            .bind(collection_id)
+            .fetch_one(pool),
+        )
+        .unwrap();
+        format!(
+            "{written} for {} documents ({:.0?})",
+            documents.len(),
+            started.elapsed()
+        )
+    }
+
     /// Moves the scratch collection to `ARYA_EVAL_SCHEME` (a scheme id) when
     /// set, through the app's own staged switch, and returns the scheme scored.
     fn switch_scheme(
@@ -814,6 +872,11 @@ mod runner {
         let collection_id = collection_id(&pool, &collection);
         bring_index_up_to_date(&pool, &scratch);
         let scheme = switch_scheme(&pool, &collection_id);
+        let summaries = if retrieval_only {
+            "not built".to_string()
+        } else {
+            build_summaries(&pool, &collection_id, &model)
+        };
         let (reranker, reranker_label) = reranker(&data);
 
         let mut tally = Tally::default();
@@ -882,15 +945,14 @@ mod runner {
                 row.push_str(" — |");
             }
             if !retrieval_only {
-                match answer_traced(
-                    &pool,
-                    &collection_id,
-                    &case.question,
-                    &[],
-                    Some(model.clone()),
-                    None,
-                    reranker.clone(),
-                ) {
+                let question = crate::kb::chat::Question {
+                    collection_id: &collection_id,
+                    query: &case.question,
+                    history: &[],
+                    model: Some(model.clone()),
+                    mode: None,
+                };
+                match answer_traced(&pool, &question, reranker.clone(), &mut |_| {}) {
                     Ok(trace) => {
                         let expected = if case.kind == CaseKind::Apply {
                             crate::kb::mode::AnswerMode::Apply
@@ -926,6 +988,7 @@ mod runner {
             "- Collection: {collection}; embedding: {}; reranker: {reranker_label}; answer model: {model}; judge: {judge_model}",
             scheme.id
         );
+        let _ = writeln!(report, "- Summaries: {summaries}");
         let _ = writeln!(
             report,
             "- Revision: {}\n",

@@ -389,6 +389,18 @@ export type Citation = {
 	filename: string,
 	page: number | null,
 	quote: string,
+	/**  Last page the passage spans, when it continues past `page`. */
+	pageEnd?: number | null,
+	/**
+	 *  "MAIN COURSE › LAUKI CURRY"; empty when unknown (and in answers saved
+	 *  before passages were kept).
+	 */
+	headingPath?: string,
+	/**
+	 *  The whole passage the model read, shown when the citation is opened;
+	 *  empty in answers saved before it was kept.
+	 */
+	passage?: string,
 };
 
 /**

@@ -1,6 +1,9 @@
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { agentListModels } from "../lib/agent";
 import {
+  type AnswerMode,
+  type KbCitation,
   type KbMessage,
   type KbSession,
   kbAsk,
@@ -10,6 +13,20 @@ import {
   kbListSessions,
 } from "../lib/kb";
 import { PlusIcon, SendIcon, TrashIcon } from "../ui/icons";
+import { AnswerMarkdown } from "./markdown";
+
+/** Payload of the `kb:answer-delta` event: a piece of an answer being written. */
+interface AnswerDelta {
+  sessionId: string;
+  delta: string;
+}
+
+/** "book.pdf · pp. 4–6" for a citation. */
+function citationLocation(c: KbCitation): string {
+  if (c.page == null) return c.filename;
+  if (c.pageEnd != null && c.pageEnd > c.page) return `${c.filename} · pp. ${c.page}–${c.pageEnd}`;
+  return `${c.filename} · p. ${c.page}`;
+}
 
 /**
  * Grounded chat for one collection. Questions are answered only from the
@@ -48,6 +65,12 @@ export function KbChat({
   const busy = activeId ? pendingIds.has(activeId) : creating;
   const [input, setInput] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // "auto" lets the backend's classifier choose per question.
+  const [mode, setMode] = useState<AnswerMode | "auto">("auto");
+  // The answer being written, per session, as it streams in.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  // The citation open in the preview pane.
+  const [preview, setPreview] = useState<KbCitation | null>(null);
   // Mirror the AgentPanel's model list so KB chat picks an Ollama model that
   // actually exists on this Mac, instead of the Rust default fallback
   // (SuperGemma4-26b) which is rarely installed. The user can pick a different
@@ -73,6 +96,28 @@ export function KbChat({
     setActiveId(id);
     setInput("");
     setError(null);
+    setPreview(null);
+  }, []);
+
+  // Show each answer as the model writes it; the saved answer replaces it.
+  useEffect(() => {
+    const unlisten = listen<AnswerDelta>("kb:answer-delta", (event) => {
+      const { sessionId, delta } = event.payload;
+      if (!pending.current.has(sessionId)) return;
+      setDrafts((previous) => ({ ...previous, [sessionId]: (previous[sessionId] ?? "") + delta }));
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  const clearDraft = useCallback((sessionId: string) => {
+    setDrafts((previous) => {
+      if (!(sessionId in previous)) return previous;
+      const next = { ...previous };
+      delete next[sessionId];
+      return next;
+    });
   }, []);
 
   /**
@@ -260,7 +305,13 @@ export function KbChat({
         ...previous,
         [sessionId]: [...(previous[sessionId] ?? []), optimistic],
       }));
-      const answer = await kbAsk(sessionId, q, model ? stripProvider(model) : undefined);
+      clearDraft(sessionId);
+      const answer = await kbAsk(
+        sessionId,
+        q,
+        model ? stripProvider(model) : undefined,
+        mode === "auto" ? undefined : mode,
+      );
       onAnswered?.();
       if (collectionRef.current !== collectionId || deleted.current.has(sessionId)) return;
       // Returning to a collection can start an older database snapshot while
@@ -296,7 +347,10 @@ export function KbChat({
         setInput(q);
       }
     } finally {
-      if (sid) pending.current.delete(sid);
+      if (sid) {
+        pending.current.delete(sid);
+        clearDraft(sid);
+      }
       setPendingIds(new Set(pending.current));
       setCreating(false);
     }
@@ -332,20 +386,36 @@ export function KbChat({
             </option>
           ))}
         </select>
-        {models.length > 1 ? (
+        <label className="kb-chat-control">
+          <span>Mode</span>
           <select
-            aria-label="Model"
-            className="kb-chat-model"
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            title="Model used to answer questions"
+            aria-label="Answer mode"
+            value={mode}
+            onChange={(e) => setMode(e.target.value as AnswerMode | "auto")}
+            title="Lookup answers only with what your books say; Apply also builds something new from them (a plan, a menu), kept apart from what the books say"
           >
-            {models.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
+            <option value="auto">Auto</option>
+            <option value="lookup">Lookup</option>
+            <option value="apply">Apply</option>
           </select>
+        </label>
+        {models.length > 1 ? (
+          <label className="kb-chat-control">
+            <span>Model</span>
+            <select
+              aria-label="Model"
+              className="kb-chat-model"
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              title="Model used to answer questions"
+            >
+              {models.map((m) => (
+                <option key={m} value={m}>
+                  {stripProvider(m)}
+                </option>
+              ))}
+            </select>
+          </label>
         ) : null}
         <button
           type="button"
@@ -369,39 +439,81 @@ export function KbChat({
         ) : null}
       </div>
 
-      <div className="kb-chat-thread" ref={threadRef}>
-        {messages.length === 0 && !busy ? (
-          <div className="kb-chat-empty">
-            <h3>Ask your documents</h3>
-            <p className="muted">
-              Answers come only from this collection, with citations to the exact source.
-            </p>
-          </div>
-        ) : null}
-        {messages.map((m) => (
-          <div key={m.id} className={`kb-msg ${m.role}`}>
-            <div className="kb-msg-body">{m.content}</div>
-            {m.citations.length > 0 ? (
-              <div className="kb-sources">
-                <div className="kb-sources-label">Sources</div>
-                {m.citations.map((c) => (
-                  <div key={c.key} className="kb-source">
-                    <span className="kb-source-ref">{c.key}</span>
-                    <span className="kb-source-doc">
-                      {c.filename}
-                      {c.page ? ` · p.${c.page}` : ""}
-                    </span>
-                    <span className="kb-source-quote">{c.quote}</span>
-                  </div>
-                ))}
-              </div>
+      <div className="kb-chat-main">
+        <div className="kb-chat-thread" ref={threadRef}>
+          {messages.length === 0 && !busy ? (
+            <div className="kb-chat-empty">
+              <h3>Ask your documents</h3>
+              <p className="muted">
+                Answers come only from this collection, with citations to the exact source.
+              </p>
+            </div>
+          ) : null}
+          {messages.map((m) => (
+            <div key={m.id} className={`kb-msg ${m.role}`}>
+              {m.role === "assistant" ? (
+                <div className="kb-msg-body">
+                  <AnswerMarkdown
+                    text={m.content}
+                    onCite={(key) => setPreview(m.citations.find((c) => c.key === key) ?? null)}
+                  />
+                </div>
+              ) : (
+                <div className="kb-msg-body">{m.content}</div>
+              )}
+              {m.citations.length > 0 ? (
+                <div className="kb-sources">
+                  <div className="kb-sources-label">Sources</div>
+                  {m.citations.map((c) => (
+                    <button
+                      key={c.key}
+                      type="button"
+                      className={`kb-source${preview === c ? " active" : ""}`}
+                      onClick={() => setPreview(c)}
+                    >
+                      <span className="kb-source-ref">{c.key}</span>
+                      <span className="kb-source-doc">{citationLocation(c)}</span>
+                      <span className="kb-source-quote">{c.quote}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ))}
+          {busy ? (
+            <div className="kb-msg assistant">
+              {activeId && drafts[activeId] ? (
+                <div className="kb-msg-body kb-draft" aria-live="polite" aria-busy="true">
+                  <AnswerMarkdown text={drafts[activeId] ?? ""} onCite={() => {}} />
+                  <p className="kb-draft-note muted">
+                    Writing… sources are checked when it finishes.
+                  </p>
+                </div>
+              ) : (
+                <div className="kb-msg-body kb-thinking">Searching your documents…</div>
+              )}
+            </div>
+          ) : null}
+        </div>
+        {preview ? (
+          <aside className="kb-cite-preview" aria-label={`Source ${preview.key}`}>
+            <div className="kb-cite-preview-head">
+              <span className="kb-source-ref">{preview.key}</span>
+              <span className="kb-cite-preview-doc">{citationLocation(preview)}</span>
+              <button
+                type="button"
+                className="btn-icon"
+                aria-label="Close source"
+                onClick={() => setPreview(null)}
+              >
+                ×
+              </button>
+            </div>
+            {preview.headingPath ? (
+              <div className="kb-cite-preview-path muted">{preview.headingPath}</div>
             ) : null}
-          </div>
-        ))}
-        {busy ? (
-          <div className="kb-msg assistant">
-            <div className="kb-msg-body kb-thinking">Searching your documents…</div>
-          </div>
+            <div className="kb-cite-preview-text">{preview.passage || preview.quote}</div>
+          </aside>
         ) : null}
       </div>
 

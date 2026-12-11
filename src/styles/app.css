@@ -2317,24 +2317,62 @@ mark {
   pointer-events: none;
 }
 
-/* --- KB detail split: documents | grounded chat --------------------- */
+/* --- KB detail: chat first, documents in a drawer -------------------- */
+/* Below the wide layout the documents are a drawer over the chat, so the
+ * chat keeps the full width at the 800 px minimum window; from 1280 px they
+ * sit beside it. KB_WIDE_LAYOUT_PX in KnowledgeBasePanel.tsx matches. */
 .kb-detail-body.kb-split {
   flex-direction: row;
+  position: relative;
 }
 .kb-docs-col {
-  flex: 0 0 320px;
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 6;
+  width: min(360px, 88%);
   display: flex;
   min-height: 0;
   border-right: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.18));
 }
 /* Hidden, not unmounted — KbDocuments keeps listening for window file drops
  * while the panel is away, and reveals itself when one lands. */
 .kb-docs-col.collapsed {
   display: none;
 }
+.kb-docs-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  border: 0;
+  padding: 0;
+  background: rgba(0, 0, 0, 0.18);
+  cursor: default;
+}
+@media (min-width: 1280px) {
+  .kb-docs-col {
+    position: static;
+    flex: 0 0 320px;
+    width: auto;
+    box-shadow: none;
+  }
+  .kb-docs-backdrop {
+    display: none;
+  }
+}
 .kb-docs-toggle {
   flex: 0 0 auto;
   white-space: nowrap;
+}
+.kb-docs-count {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-raise);
+  border: 1px solid var(--border);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
 }
 .kb-docs-col .kb-docs {
   padding: var(--sp-3) var(--sp-3) var(--sp-4);
@@ -2371,6 +2409,69 @@ mark {
   max-width: 220px;
   height: 32px;
   font-size: var(--fs-sm);
+}
+.kb-chat-control {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.kb-chat-control select {
+  min-width: 0;
+  height: 32px;
+  font-size: var(--fs-sm);
+}
+/* Thread and the citation preview side by side; the preview overlays the
+ * thread when the column is narrow. */
+.kb-chat-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+}
+.kb-cite-preview {
+  flex: 0 0 min(340px, 45%);
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+}
+@media (max-width: 1100px) {
+  .kb-cite-preview {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(340px, 90%);
+    z-index: 4;
+    box-shadow: var(--shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.18));
+  }
+}
+.kb-cite-preview-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.kb-cite-preview-doc {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.kb-cite-preview-path {
+  font-size: var(--fs-xs);
+}
+.kb-cite-preview-text {
+  white-space: pre-wrap;
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  color: var(--text);
 }
 .kb-chat-thread {
   flex: 1;
@@ -2424,6 +2525,114 @@ mark {
   color: var(--text);
   border-bottom-left-radius: 4px;
 }
+/* Assistant answers are rendered markdown, not preformatted text. */
+.kb-msg.assistant .kb-msg-body {
+  white-space: normal;
+}
+.kb-md > :first-child,
+.kb-answer-section > :first-child {
+  margin-top: 0;
+}
+.kb-md > :last-child,
+.kb-answer-section > :last-child {
+  margin-bottom: 0;
+}
+.kb-md p,
+.kb-md ul,
+.kb-md ol {
+  margin: 0 0 var(--sp-2);
+}
+.kb-md ul,
+.kb-md ol {
+  padding-left: 1.3em;
+}
+.kb-md-heading {
+  margin: var(--sp-3) 0 var(--sp-1, 4px);
+  font-size: var(--fs-md);
+  font-weight: 600;
+}
+.kb-md code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--surface-sunken);
+}
+.kb-md-table-wrap {
+  overflow-x: auto;
+  margin: 0 0 var(--sp-2);
+}
+.kb-md-table {
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+.kb-md-table th,
+.kb-md-table td {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+.kb-md-table th {
+  background: var(--surface-sunken);
+  font-weight: 600;
+}
+.kb-cite {
+  display: inline;
+  margin: 0 1px;
+  padding: 0 4px;
+  border: 1px solid var(--accent-ghost, var(--border));
+  border-radius: 4px;
+  background: var(--accent-ghost);
+  color: var(--accent);
+  font-size: 0.78em;
+  font-weight: 600;
+  line-height: 1.4;
+  vertical-align: 1px;
+  cursor: pointer;
+}
+.kb-cite:hover,
+.kb-cite:focus-visible {
+  background: var(--accent);
+  color: var(--accent-contrast, #fff);
+}
+/* What the books say, and what Arya made of it, never look alike. */
+.kb-answer-section {
+  margin: 0 0 var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  border-left: 3px solid transparent;
+}
+.kb-answer-section.books {
+  border-left-color: var(--accent);
+}
+.kb-answer-section.applied {
+  border-left-color: var(--warning);
+  background: var(--surface-sunken);
+}
+.kb-answer-section.gaps {
+  border-left-color: var(--text-muted);
+  color: var(--text-secondary);
+}
+.kb-draft {
+  opacity: 0.85;
+}
+.kb-draft-note {
+  margin: var(--sp-2) 0 0;
+  font-size: var(--fs-xs);
+}
+.kb-progress {
+  height: 3px;
+  margin-top: 4px;
+  border-radius: 2px;
+  background: var(--surface-sunken);
+  overflow: hidden;
+}
+.kb-progress > div {
+  height: 100%;
+  background: var(--accent);
+  transition: width 200ms ease-out;
+}
 .kb-thinking {
   color: var(--text-muted);
   animation: ar-pulse 1.4s ease-in-out infinite;
@@ -2449,7 +2658,14 @@ mark {
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
   background: var(--surface);
+  font: inherit;
   font-size: var(--fs-xs);
+  text-align: left;
+  cursor: pointer;
+}
+.kb-source:hover,
+.kb-source.active {
+  border-color: var(--accent);
 }
 .kb-source-ref {
   grid-row: span 2;

@@ -6,6 +6,7 @@ import {
   KB_ACCEPT_EXTENSIONS,
   type KbDocument,
   type KbProgress,
+  type KbSummaryEvent,
   kbAccepts,
   kbAddDocuments,
   kbAddDroppedDocument,
@@ -46,6 +47,8 @@ export function KbDocuments({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [pasting, setPasting] = useState(false);
+  // The latest stage and percentage reported for each document being indexed.
+  const [live, setLive] = useState<Record<string, Pick<KbProgress, "stage" | "percent">>>({});
   // Read the current collection inside stable event callbacks without
   // resubscribing on every change.
   const collectionRef = useRef(collectionId);
@@ -72,13 +75,29 @@ export function KbDocuments({
   // Refresh as documents transition pending → processing → ready/failed.
   useEffect(() => {
     const unlisten = listen<KbProgress>("kb:progress", (event) => {
-      if (event.payload.collectionId === collectionRef.current) {
-        void load();
-        onChanged();
+      const { collectionId: collection, documentId, stage, percent, status } = event.payload;
+      if (collection !== collectionRef.current) return;
+      if (stage) {
+        // A stage report only moves the progress bar; the row is already processing.
+        setLive((previous) => ({ ...previous, [documentId]: { stage, percent } }));
+        return;
       }
+      if (status !== "processing") {
+        setLive((previous) => {
+          const next = { ...previous };
+          delete next[documentId];
+          return next;
+        });
+      }
+      void load();
+      onChanged();
+    });
+    const unlistenSummary = listen<KbSummaryEvent>("kb:summary", (event) => {
+      if (event.payload.collectionId === collectionRef.current) void load();
     });
     return () => {
       void unlisten.then((fn) => fn());
+      void unlistenSummary.then((fn) => fn());
     };
   }, [load, onChanged]);
 
@@ -242,8 +261,23 @@ export function KbDocuments({
                   {doc.filename}
                 </div>
                 <div className="kb-doc-meta">
-                  <DocStatus doc={doc} />
+                  <DocStatus doc={doc} progress={live[doc.id]} />
                 </div>
+                {doc.status === "processing" && live[doc.id]?.stage === "embedding" ? (
+                  <div
+                    className="kb-progress"
+                    role="progressbar"
+                    aria-label={`Indexing ${doc.filename}`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={live[doc.id]?.percent ?? 0}
+                  >
+                    <div style={{ width: `${live[doc.id]?.percent ?? 0}%` }} />
+                  </div>
+                ) : null}
+                {doc.status === "ready" && doc.summaryStatus === "failed" && doc.summaryError ? (
+                  <div className="kb-doc-error">Summaries: {doc.summaryError}</div>
+                ) : null}
                 {(doc.status === "failed" || doc.status === "cancelled") && doc.error ? (
                   <div className="kb-doc-error">{doc.error}</div>
                 ) : null}
@@ -257,6 +291,18 @@ export function KbDocuments({
                     aria-label={`Cancel indexing ${doc.filename}`}
                   >
                     Cancel
+                  </button>
+                ) : null}
+                {doc.status === "ready" &&
+                (doc.summaryStatus === "pending" || doc.summaryStatus === "running") ? (
+                  <button
+                    type="button"
+                    className="btn-sm btn-ghost"
+                    onClick={() => void cancel(doc.id)}
+                    aria-label={`Stop summarizing ${doc.filename}`}
+                    title="Stop writing summaries; the document stays searchable"
+                  >
+                    Stop
                   </button>
                 ) : null}
                 {doc.status === "failed" || doc.status === "cancelled" ? (
@@ -292,12 +338,43 @@ export function KbDocuments({
   );
 }
 
+/** What an indexing document is doing: queued, reading, or indexing n%. */
+function indexingLabel(doc: KbDocument, progress?: Pick<KbProgress, "stage" | "percent">): string {
+  if (doc.status === "pending") return "Queued";
+  if (progress?.stage === "embedding") return `Indexing ${progress.percent ?? 0}%`;
+  return "Reading…";
+}
+
+/** The summaries' state for a searchable document; nothing once they are written. */
+function summaryLabel(doc: KbDocument): string | null {
+  switch (doc.summaryStatus) {
+    case "pending":
+      return "Summaries queued";
+    case "running":
+      return doc.summaryTotal > 0
+        ? `Summarizing ${doc.summaryDone}/${doc.summaryTotal}`
+        : "Summarizing…";
+    case "failed":
+      return "Summaries failed";
+    case "cancelled":
+      return "Summaries stopped";
+    default:
+      return null;
+  }
+}
+
 /** The status line for one document: a badge plus a short summary. */
-function DocStatus({ doc }: { doc: KbDocument }) {
+function DocStatus({
+  doc,
+  progress,
+}: {
+  doc: KbDocument;
+  progress?: Pick<KbProgress, "stage" | "percent">;
+}) {
   if (doc.status === "pending" || doc.status === "processing") {
     return (
       <>
-        <span className="badge badge-warning kb-badge-pulse">Indexing…</span>
+        <span className="badge badge-warning kb-badge-pulse">{indexingLabel(doc, progress)}</span>
         <span className="muted">{formatSize(doc.byteSize)}</span>
       </>
     );
@@ -308,9 +385,17 @@ function DocStatus({ doc }: { doc: KbDocument }) {
     return <span className="badge badge-danger">Failed</span>;
   }
   const kind = doc.extractor === "ocr" ? "OCR" : "Text";
+  const summaries = summaryLabel(doc);
   return (
     <>
-      <span className="badge badge-success">Ready</span>
+      <span className="badge badge-success">{summaries ? "Searchable" : "Ready"}</span>
+      {summaries ? (
+        <span
+          className={`badge ${doc.summaryStatus === "failed" ? "badge-danger" : "badge-warning"}${doc.summaryStatus === "running" ? " kb-badge-pulse" : ""}`}
+        >
+          {summaries}
+        </span>
+      ) : null}
       <span className="badge badge-accent">{kind}</span>
       <span className="muted">
         {doc.chunkCount} chunk{doc.chunkCount === 1 ? "" : "s"}

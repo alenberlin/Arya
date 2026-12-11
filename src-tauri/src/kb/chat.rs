@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::mode::{choose_mode, AnswerMode};
 use super::rerank::Rerank;
@@ -87,6 +87,17 @@ pub struct Citation {
     pub filename: String,
     pub page: Option<i64>,
     pub quote: String,
+    /// Last page the passage spans, when it continues past `page`.
+    #[serde(default)]
+    pub page_end: Option<i64>,
+    /// "MAIN COURSE › LAUKI CURRY"; empty when unknown (and in answers saved
+    /// before passages were kept).
+    #[serde(default)]
+    pub heading_path: String,
+    /// The whole passage the model read, shown when the citation is opened;
+    /// empty in answers saved before it was kept.
+    #[serde(default)]
+    pub passage: String,
 }
 
 /// A chat session scoped to one collection.
@@ -248,17 +259,27 @@ pub async fn kb_ask(
         let pool = pool.inner().clone();
         let collection_id = collection_id.clone();
         let query = query.clone();
+        let stream_session = session_id.clone();
+        let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let _answering = super::summary::Answering::start();
-            answer_with_context(
-                &pool,
-                &collection_id,
-                &query,
-                &history,
+            let question = Question {
+                collection_id: &collection_id,
+                query: &query,
+                history: &history,
                 model,
                 mode,
-                reranker,
-            )
+            };
+            // The draft streams to the UI as the model writes it; the
+            // validated answer replaces it when it is saved.
+            let mut on_delta = |delta: &str| {
+                let _ = app.emit(
+                    "kb:answer-delta",
+                    serde_json::json!({ "sessionId": stream_session, "delta": delta }),
+                );
+            };
+            answer_traced(&pool, &question, reranker, &mut on_delta)
+                .map(|trace| (trace.answer, trace.citations))
         })
         .await
         .map_err(crate::error::AryaError::from_display)??
@@ -326,15 +347,15 @@ fn answer_blocking(
     query: &str,
     model: Option<String>,
 ) -> crate::error::AryaResult<(String, Vec<Citation>)> {
-    answer_with_context(
-        pool,
+    let question = Question {
         collection_id,
         query,
-        &[],
+        history: &[],
         model,
-        None,
-        super::rerank::tests::off(),
-    )
+        mode: None,
+    };
+    answer_traced(pool, &question, super::rerank::tests::off(), &mut |_| {})
+        .map(|trace| (trace.answer, trace.citations))
 }
 
 /// Recent conversation is context, never a substitute for retrieved evidence.
@@ -349,19 +370,6 @@ async fn conversation_context(
         .into_iter()
         .map(|(role, text)| (role, cap(&text, 1000)))
         .collect())
-}
-
-fn answer_with_context(
-    pool: &SqlitePool,
-    collection_id: &str,
-    query: &str,
-    history: &[(String, String)],
-    model: Option<String>,
-    mode: Option<AnswerMode>,
-    reranker: std::sync::Arc<dyn Rerank>,
-) -> crate::error::AryaResult<(String, Vec<Citation>)> {
-    answer_traced(pool, collection_id, query, history, model, mode, reranker)
-        .map(|trace| (trace.answer, trace.citations))
 }
 
 /// The passages the model answers from. A Lookup is one search; an Apply is
@@ -425,16 +433,34 @@ pub(crate) struct AnswerTrace {
     pub mode: AnswerMode,
 }
 
-/// The production answer path, returning its full trace.
+/// A question to answer from one collection.
+pub(crate) struct Question<'a> {
+    pub collection_id: &'a str,
+    pub query: &'a str,
+    /// Recent (role, text) turns of the conversation, oldest first.
+    pub history: &'a [(String, String)],
+    /// The Ollama model (unprefixed); the Knowledge default when `None`.
+    pub model: Option<String>,
+    /// The user's choice of mode; the classifier decides when `None`.
+    pub mode: Option<AnswerMode>,
+}
+
+/// The production answer path, returning its full trace. `on_delta`
+/// receives the model's reply as it is written (before validation).
 pub(crate) fn answer_traced(
     pool: &SqlitePool,
-    collection_id: &str,
-    query: &str,
-    history: &[(String, String)],
-    model: Option<String>,
-    mode: Option<AnswerMode>,
+    question: &Question<'_>,
     reranker: std::sync::Arc<dyn Rerank>,
+    on_delta: &mut dyn FnMut(&str),
 ) -> crate::error::AryaResult<AnswerTrace> {
+    let Question {
+        collection_id,
+        query,
+        history,
+        ..
+    } = *question;
+    let mode = question.mode;
+    let model = question.model.clone();
     let model = model.unwrap_or_else(|| KB_DEFAULT_MODEL.to_string());
     let num_ctx = model_context_window(&model);
     let ask = |system: &str, prompt: &str| {
@@ -494,7 +520,7 @@ pub(crate) fn answer_traced(
     );
     // num_ctx gives headroom for the retrieved passages plus a comprehensive
     // answer; a longer timeout suits the fuller responses this prompt asks for.
-    let answer = crate::provider::chat_ex(
+    let answer = crate::provider::chat_stream(
         &format!("ollama:{model}"),
         &crate::provider::ollama_url(),
         match mode {
@@ -505,7 +531,7 @@ pub(crate) fn answer_traced(
         0.2,
         Duration::from_secs(180),
         Some(num_ctx),
-        None,
+        on_delta,
     )?;
     let (validated, citations) = validate_answer(answer.clone(), citations, mode)?;
     Ok(AnswerTrace {
@@ -722,6 +748,11 @@ fn build_context(hits: &[KbHit]) -> (String, Vec<Citation>) {
             filename: hit.filename.clone(),
             page: hit.page,
             quote,
+            page_end: hit
+                .page_end
+                .filter(|end| hit.page.is_some_and(|p| *end > p)),
+            heading_path: hit.heading_path.clone(),
+            passage,
         });
     }
     (context, citations)
@@ -1308,6 +1339,26 @@ mod tests {
             "the citation quote stays short (does not reach the tail)"
         );
         assert!(citations[0].quote.chars().count() <= QUOTE_CHARS + 1);
+        // Opening the citation shows the whole passage the model read.
+        assert!(citations[0].passage.contains(tail));
+    }
+
+    #[test]
+    fn a_citation_carries_its_heading_and_page_range_for_the_preview() {
+        let mut h = hit("c1", "book.pdf", Some(4), "Soak the almonds.");
+        h.page_end = Some(6);
+        h.heading_path = "BREAKFAST › ALMONDS".into();
+        let (_, citations) = build_context(&[h.clone()]);
+        assert_eq!(citations[0].page_end, Some(6));
+        assert_eq!(citations[0].heading_path, "BREAKFAST › ALMONDS");
+        h.page_end = Some(4);
+        assert_eq!(build_context(&[h]).1[0].page_end, None);
+        // Answers saved before these fields existed still load.
+        let old: Citation = serde_json::from_str(
+            r#"{"key":"D1","documentId":"d","filename":"f","page":1,"quote":"q"}"#,
+        )
+        .unwrap();
+        assert!(old.passage.is_empty() && old.heading_path.is_empty());
     }
 
     #[test]
@@ -1338,6 +1389,9 @@ mod tests {
                 filename: "a.pdf".into(),
                 page: Some(2),
                 quote: "hello".into(),
+                page_end: None,
+                heading_path: String::new(),
+                passage: "hello world".into(),
             }];
             let cj = serde_json::to_string(&citations).unwrap();
             insert_message(&pool, "m1", "s1", "user", "What is the revenue?", "[]")

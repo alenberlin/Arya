@@ -4,6 +4,7 @@ import { KbChat } from "../knowledge/KbChat";
 import type { KbAnswer, KbMessage } from "../lib/kb";
 
 HTMLElement.prototype.scrollTo = vi.fn();
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), ask: vi.fn(), models: vi.fn() }));
 vi.mock("../lib/agent", () => ({ agentListModels: mocks.models }));

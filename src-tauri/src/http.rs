@@ -110,6 +110,93 @@ pub fn ollama_chat_ex(
     }
 }
 
+/// One line of Ollama's streamed `/api/chat` reply.
+#[derive(serde::Deserialize)]
+struct OllamaStreamLine {
+    #[serde(default)]
+    message: Option<OllamaChatMessage>,
+    #[serde(default)]
+    done: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Streaming Ollama chat completion: `on_delta` receives each piece of the
+/// reply as the model writes it, and the whole reply (trimmed) is returned.
+/// Same request as [`ollama_chat_ex`] without `format`; `timeout` bounds the
+/// whole exchange. Errors say what failed (unreachable, model error, empty).
+#[allow(clippy::too_many_arguments)]
+pub fn ollama_chat_stream(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    temperature: f32,
+    timeout: Duration,
+    num_ctx: Option<u32>,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    use std::io::BufRead;
+    let mut options = serde_json::json!({ "temperature": temperature });
+    if let Some(n) = num_ctx {
+        options["num_ctx"] = serde_json::Value::from(n);
+    }
+    let body = serde_json::json!({
+        "model": model,
+        "stream": true,
+        // See ollama_chat_ex: hidden reasoning would delay the first token.
+        "think": false,
+        "options": options,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user },
+        ],
+    });
+    let response = client
+        .post(format!("{base_url}/api/chat"))
+        .timeout(timeout)
+        .json(&body)
+        .send()
+        .map_err(|_| "the local model did not respond — is Ollama running?".to_string())?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail = response
+            .json::<OllamaStreamLine>()
+            .ok()
+            .and_then(|l| l.error)
+            .unwrap_or_else(|| status.to_string());
+        return Err(format!("the local model failed: {detail}"));
+    }
+    let mut reply = String::new();
+    for line in std::io::BufReader::new(response).lines() {
+        let line = line.map_err(|e| format!("the local model's reply was cut off: {e}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed: OllamaStreamLine = serde_json::from_str(&line)
+            .map_err(|e| format!("the local model sent an unreadable reply: {e}"))?;
+        if let Some(error) = parsed.error {
+            return Err(format!("the local model failed: {error}"));
+        }
+        if let Some(message) = parsed.message {
+            if !message.content.is_empty() {
+                on_delta(&message.content);
+                reply.push_str(&message.content);
+            }
+        }
+        if parsed.done {
+            break;
+        }
+    }
+    let reply = reply.trim();
+    if reply.is_empty() {
+        Err("the local model returned an empty reply".into())
+    } else {
+        Ok(reply.to_string())
+    }
+}
+
 /// The model's maximum context length as Ollama reports it (`/api/show`), or
 /// `None` when Ollama is unreachable or the model does not say.
 pub fn ollama_context_length(
@@ -156,5 +243,92 @@ mod context_length_tests {
         let no_arch = serde_json::json!({ "model_info": { "qwen35.context_length": 4096 } });
         assert_eq!(context_length_from_show(&no_arch), None);
         assert_eq!(context_length_from_show(&serde_json::json!({})), None);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Serves one HTTP response with `status` and `body`, returning the URL.
+    fn serve(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut request = vec![0; 16384];
+            let n = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8_lossy(&request[..n]).into_owned()
+        });
+        (url, thread)
+    }
+
+    #[test]
+    fn deltas_arrive_in_order_and_make_up_the_reply() {
+        let (url, server) = serve(
+            "200 OK",
+            "{\"message\":{\"content\":\"Soak \"},\"done\":false}\n\
+             {\"message\":{\"content\":\"almonds [D1].\"},\"done\":false}\n\
+             {\"message\":{\"content\":\"\"},\"done\":true}\n",
+        );
+        let mut deltas = Vec::new();
+        let reply = ollama_chat_stream(
+            &blocking_client(),
+            &url,
+            "m",
+            "sys",
+            "q",
+            0.2,
+            Duration::from_secs(5),
+            Some(8192),
+            &mut |d| deltas.push(d.to_string()),
+        )
+        .unwrap();
+        assert_eq!(deltas, ["Soak ", "almonds [D1]."]);
+        assert_eq!(reply, "Soak almonds [D1].");
+        let request = server.join().unwrap();
+        assert!(request.contains("\"stream\":true") && request.contains("\"num_ctx\":8192"));
+    }
+
+    #[test]
+    fn a_model_error_is_reported_with_ollama_s_reason() {
+        let (url, _server) = serve("404 Not Found", "{\"error\":\"model \\\"x\\\" not found\"}");
+        let err = ollama_chat_stream(
+            &blocking_client(),
+            &url,
+            "x",
+            "s",
+            "q",
+            0.0,
+            Duration::from_secs(5),
+            None,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("model \"x\" not found"), "{err}");
+        let (url, _server) = serve("200 OK", "{\"error\":\"out of memory\"}\n");
+        let err = ollama_chat_stream(
+            &blocking_client(),
+            &url,
+            "x",
+            "s",
+            "q",
+            0.0,
+            Duration::from_secs(5),
+            None,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("out of memory"), "{err}");
     }
 }

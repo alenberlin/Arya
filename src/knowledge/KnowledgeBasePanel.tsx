@@ -14,6 +14,17 @@ import { KbDocuments } from "./KbDocuments";
 
 /** Remembers the documents panel's collapsed state across sessions. */
 const DOCS_COLLAPSED_KEY = "arya-kb-docs-collapsed";
+/** From this window width the documents sit beside the chat; below it they
+ * are a drawer over it, so the chat keeps the full width (matches app.css). */
+export const KB_WIDE_LAYOUT_PX = 1280;
+
+/** Whether the documents start hidden: the stored choice, else open only for an
+ * empty collection (adding documents is all there is to do) or a wide window. */
+function initiallyCollapsed(documentCount: number): boolean {
+  const stored = localStorage.getItem(DOCS_COLLAPSED_KEY);
+  if (stored !== null) return stored === "true";
+  return documentCount > 0 && window.innerWidth < KB_WIDE_LAYOUT_PX;
+}
 
 /**
  * Knowledge Base surface (top-level, between Galaxy and Mind Map): a left rail
@@ -278,8 +289,8 @@ function CollectionDetail({
   onChanged: () => void;
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const [docsCollapsed, setDocsCollapsed] = useState(
-    () => localStorage.getItem(DOCS_COLLAPSED_KEY) === "true",
+  const [docsCollapsed, setDocsCollapsed] = useState(() =>
+    initiallyCollapsed(collection.documentCount),
   );
   // Refocus the heading when the selection changes, for screen-reader context.
   useEffect(() => {
@@ -290,6 +301,16 @@ function CollectionDetail({
     localStorage.setItem(DOCS_COLLAPSED_KEY, String(next));
     setDocsCollapsed(next);
   }, []);
+
+  // Escape closes the drawer when it covers the chat.
+  useEffect(() => {
+    if (docsCollapsed) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && window.innerWidth < KB_WIDE_LAYOUT_PX) collapseDocs(true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [docsCollapsed, collapseDocs]);
 
   return (
     <div className="kb-collection-detail">
@@ -310,11 +331,23 @@ function CollectionDetail({
         >
           <PanelLeftIcon />
           {docsCollapsed ? "Show documents" : "Hide documents"}
+          {collection.documentCount > 0 ? (
+            <span className="kb-docs-count">{collection.documentCount}</span>
+          ) : null}
         </button>
       </header>
       <div className="kb-detail-body kb-split">
         {/* Hidden rather than unmounted: KbDocuments owns the window-wide file
             drop listener, which has to keep working while the panel is away. */}
+        {docsCollapsed ? null : (
+          <button
+            type="button"
+            className="kb-docs-backdrop"
+            aria-label="Close documents"
+            tabIndex={-1}
+            onClick={() => collapseDocs(true)}
+          />
+        )}
         <div id="kb-docs-panel" className={`kb-docs-col${docsCollapsed ? " collapsed" : ""}`}>
           <KbDocuments
             key={collection.id}
