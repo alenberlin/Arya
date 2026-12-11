@@ -356,3 +356,32 @@ describe("file drops while the Knowledge tab is hidden", () => {
     await waitFor(() => expect(docsPanel()).not.toHaveClass("collapsed"));
   });
 });
+
+describe("collections pane collapse", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.innerWidth = 1440;
+  });
+
+  it("folds the collections pane away for the chat, remembers it, and brings it back", async () => {
+    const user = userEvent.setup();
+    const { unmount } = await openCollection();
+    const fitness = () => screen.queryByRole("button", { name: /^Fitness/ });
+    expect(fitness()).toBeInTheDocument();
+
+    const collapse = screen.getByRole("button", { name: "Collapse collections" });
+    expect(collapse).toHaveAttribute("aria-expanded", "true");
+    await user.click(collapse);
+    expect(fitness()).not.toBeInTheDocument();
+    expect(document.querySelector(".kb-rail")).toHaveClass("collapsed");
+
+    unmount();
+    await openCollection();
+    expect(fitness()).not.toBeInTheDocument();
+    const expand = screen.getByRole("button", { name: "Expand collections" });
+    expect(expand).toHaveAttribute("aria-expanded", "false");
+    await user.click(expand);
+    expect(fitness()).toBeInTheDocument();
+    expect(localStorage.getItem("arya-kb-rail-collapsed")).toBe("false");
+  });
+});

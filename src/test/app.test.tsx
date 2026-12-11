@@ -418,4 +418,32 @@ describe("app shell", () => {
       }),
     );
   });
+  it("collapses the sidebar to icons, remembers it, and expands again", async () => {
+    localStorage.removeItem("arya-sidebar-collapsed");
+    const user = userEvent.setup();
+    const { unmount } = render(<App />);
+    await screen.findByRole("button", { name: "record" });
+    const app = document.querySelector(".app");
+    expect(app).not.toHaveClass("sidebar-collapsed");
+
+    const collapse = screen.getByRole("button", { name: "Collapse sidebar" });
+    expect(collapse).toHaveAttribute("aria-expanded", "true");
+    await user.click(collapse);
+    expect(app).toHaveClass("sidebar-collapsed");
+    // Labels are hidden visually when collapsed, so every item keeps its name
+    // for assistive technology and shows it as a tooltip.
+    const notes = screen.getByRole("button", { name: "Notes" });
+    expect(notes).toHaveAttribute("title", "Notes");
+    expect(notes).toHaveAttribute("aria-label", "Notes");
+
+    unmount();
+    render(<App />);
+    await screen.findByRole("button", { name: "record" });
+    expect(document.querySelector(".app")).toHaveClass("sidebar-collapsed");
+    const expand = screen.getByRole("button", { name: "Expand sidebar" });
+    expect(expand).toHaveAttribute("aria-expanded", "false");
+    await user.click(expand);
+    expect(document.querySelector(".app")).not.toHaveClass("sidebar-collapsed");
+    expect(localStorage.getItem("arya-sidebar-collapsed")).toBe("false");
+  });
 });

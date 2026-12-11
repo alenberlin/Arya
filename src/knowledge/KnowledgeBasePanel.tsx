@@ -15,6 +15,8 @@ import { KbDocuments } from "./KbDocuments";
 
 /** Remembers the documents panel's collapsed state across sessions. */
 const DOCS_COLLAPSED_KEY = "arya-kb-docs-collapsed";
+/** Remembers whether the collections pane is folded away for the chat. */
+const RAIL_COLLAPSED_KEY = "arya-kb-rail-collapsed";
 /** From this window width the documents sit beside the chat; below it they
  * are a drawer over it, so the chat keeps the full width (matches app.css). */
 export const KB_WIDE_LAYOUT_PX = 1280;
@@ -77,6 +79,14 @@ export function KnowledgeBasePanel({
   const [error, setError] = useState<string | null>(null);
 
   const [creating, setCreating] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(
+    () => localStorage.getItem(RAIL_COLLAPSED_KEY) === "true",
+  );
+  const toggleRail = () => {
+    const next = !railCollapsed;
+    setRailCollapsed(next);
+    localStorage.setItem(RAIL_COLLAPSED_KEY, String(next));
+  };
   const [renaming, setRenaming] = useState<KbCollection | null>(null);
   const [deleting, setDeleting] = useState<KbCollection | null>(null);
   const [menuFor, setMenuFor] = useState<{ id: string; x: number; y: number } | null>(null);
@@ -174,80 +184,98 @@ export function KnowledgeBasePanel({
 
   return (
     <div className="kb" ref={rootRef}>
-      <aside className="kb-rail">
+      <aside className={`kb-rail${railCollapsed ? " collapsed" : ""}`}>
         <div className="kb-rail-head">
-          <h1 className="kb-rail-title">
+          {/* Kept for screen readers when folded: it is the screen's heading. */}
+          <h1 className={railCollapsed ? "sr-only" : "kb-rail-title"}>
             <KnowledgeIcon className="kb-rail-title-icon" />
             Knowledge
           </h1>
-          <button
-            type="button"
-            className="btn-icon"
-            aria-label="New collection"
-            title="New collection"
-            onClick={() => setCreating(true)}
-          >
-            <PlusIcon />
-          </button>
-        </div>
-
-        <div className="kb-collections">
-          {collections.map((c) => (
-            <div key={c.id} className={`kb-collection${c.id === activeId ? " active" : ""}`}>
+          <span className="kb-rail-actions">
+            {railCollapsed ? null : (
               <button
                 type="button"
-                className="kb-collection-main"
-                onClick={() => setActiveId(c.id)}
+                className="btn-icon"
+                aria-label="New collection"
+                title="New collection"
+                onClick={() => setCreating(true)}
               >
-                <span className="kb-collection-name">{c.name}</span>
-                <span className="kb-collection-meta">
-                  {c.documentCount === 0
-                    ? "empty"
-                    : `${c.documentCount} doc${c.documentCount === 1 ? "" : "s"}`}
-                  {c.documentCount > c.readyCount ? " · indexing…" : ""}
-                </span>
+                <PlusIcon />
               </button>
-              <button
-                type="button"
-                className="btn-icon kb-collection-more"
-                aria-label={`Options for ${c.name}`}
-                onClick={(e) => setMenuFor({ id: c.id, x: e.clientX, y: e.clientY })}
-              >
-                <MoreIcon />
-              </button>
-            </div>
-          ))}
-          {loaded && collections.length === 0 ? (
-            <button type="button" className="kb-empty-create" onClick={() => setCreating(true)}>
-              <PlusIcon />
-              <span>Create your first collection</span>
-              <span className="muted">
-                Drop in PDFs, docs, spreadsheets, or images and chat grounded in them.
-              </span>
+            )}
+            <button
+              type="button"
+              className="btn-icon"
+              aria-expanded={!railCollapsed}
+              aria-label={railCollapsed ? "Expand collections" : "Collapse collections"}
+              title={railCollapsed ? "Expand collections" : "Collapse collections"}
+              onClick={toggleRail}
+            >
+              <PanelLeftIcon />
             </button>
-          ) : null}
-        </div>
-
-        <div className="kb-rail-foot">
-          <span
-            className="tier-dot"
-            style={{
-              background:
-                embedderAvailable == null
-                  ? "var(--text-muted)"
-                  : embedderAvailable
-                    ? "var(--success)"
-                    : "var(--warning)",
-            }}
-          />
-          <span className="muted">
-            {embedderAvailable == null
-              ? "checking configured model…"
-              : embedderAvailable
-                ? "Configured Ollama endpoint"
-                : "Start Ollama to ingest & search"}
           </span>
         </div>
+        {railCollapsed ? null : (
+          <>
+            <div className="kb-collections">
+              {collections.map((c) => (
+                <div key={c.id} className={`kb-collection${c.id === activeId ? " active" : ""}`}>
+                  <button
+                    type="button"
+                    className="kb-collection-main"
+                    onClick={() => setActiveId(c.id)}
+                  >
+                    <span className="kb-collection-name">{c.name}</span>
+                    <span className="kb-collection-meta">
+                      {c.documentCount === 0
+                        ? "empty"
+                        : `${c.documentCount} doc${c.documentCount === 1 ? "" : "s"}`}
+                      {c.documentCount > c.readyCount ? " · indexing…" : ""}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-icon kb-collection-more"
+                    aria-label={`Options for ${c.name}`}
+                    onClick={(e) => setMenuFor({ id: c.id, x: e.clientX, y: e.clientY })}
+                  >
+                    <MoreIcon />
+                  </button>
+                </div>
+              ))}
+              {loaded && collections.length === 0 ? (
+                <button type="button" className="kb-empty-create" onClick={() => setCreating(true)}>
+                  <PlusIcon />
+                  <span>Create your first collection</span>
+                  <span className="muted">
+                    Drop in PDFs, docs, spreadsheets, or images and chat grounded in them.
+                  </span>
+                </button>
+              ) : null}
+            </div>
+
+            <div className="kb-rail-foot">
+              <span
+                className="tier-dot"
+                style={{
+                  background:
+                    embedderAvailable == null
+                      ? "var(--text-muted)"
+                      : embedderAvailable
+                        ? "var(--success)"
+                        : "var(--warning)",
+                }}
+              />
+              <span className="muted">
+                {embedderAvailable == null
+                  ? "checking configured model…"
+                  : embedderAvailable
+                    ? "Configured Ollama endpoint"
+                    : "Start Ollama to ingest & search"}
+              </span>
+            </div>
+          </>
+        )}
       </aside>
 
       <section className="kb-detail">

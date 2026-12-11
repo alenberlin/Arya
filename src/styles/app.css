@@ -412,6 +412,10 @@ legend {
 .sidebar-account:hover {
   background: var(--surface-2);
 }
+.sidebar-account-text {
+  flex: 1;
+  min-width: 0;
+}
 .sidebar-account[aria-current="page"] {
   background: var(--surface-2);
 }
@@ -516,6 +520,51 @@ legend {
 /* --- User menu (account / theme / start-at-login) --------------------- */
 .sidebar-account-wrap {
   position: relative;
+}
+
+/* --- Sidebar collapsed to icons ---------------------------------------- */
+.sidebar-toggle {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.app.sidebar-collapsed {
+  grid-template-columns: 64px 1fr;
+}
+.app.sidebar-collapsed .sidebar {
+  padding-left: var(--sp-2);
+  padding-right: var(--sp-2);
+}
+.app.sidebar-collapsed .sidebar-brand {
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: 6px 0 14px;
+}
+.app.sidebar-collapsed .sidebar-toggle {
+  margin-left: 0;
+}
+.app.sidebar-collapsed .brand-name,
+.app.sidebar-collapsed .nav-label,
+.app.sidebar-collapsed .labs-chevron,
+.app.sidebar-collapsed .sidebar-privacy-text,
+.app.sidebar-collapsed .sidebar-account-text {
+  display: none;
+}
+.app.sidebar-collapsed .nav-item,
+.app.sidebar-collapsed .sidebar-account,
+.app.sidebar-collapsed .sidebar-privacy {
+  justify-content: center;
+}
+.app.sidebar-collapsed .nav-item {
+  position: relative;
+  padding-left: 0;
+  padding-right: 0;
+}
+/* The pending-approvals count rides on the icon's corner instead of the
+ * hidden label's end. */
+.app.sidebar-collapsed .nav-count {
+  position: absolute;
+  top: 2px;
+  right: 6px;
 }
 .user-menu {
   position: fixed;
@@ -2144,6 +2193,20 @@ mark {
   justify-content: space-between;
   padding: var(--sp-3) var(--sp-3) var(--sp-2);
 }
+.kb-rail-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+/* Folded away for the chat: a thin strip holding only the button that
+ * brings the collections back. */
+.kb-rail.collapsed {
+  flex-basis: 48px;
+}
+.kb-rail.collapsed .kb-rail-head {
+  justify-content: center;
+  padding: var(--sp-3) 0 var(--sp-2);
+}
 .kb-rail-title {
   display: flex;
   align-items: center;
@@ -2527,15 +2590,22 @@ mark {
 }
 .kb-chat-head {
   display: flex;
+  /* In a narrow column the controls wrap to a second row rather than
+   * squeezing the chat picker until no title shows. */
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-3);
   border-bottom: 1px solid var(--border);
 }
 .kb-chat-sessions {
-  flex: 1;
+  flex: 1 1 160px;
   min-width: 0;
   height: 32px;
+}
+.kb-new-chat {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .kb-chat-model {
   /* Matches the session dropdown but sized to its label (e.g. "ollama:ornith-1.5:35b"). */
@@ -2671,6 +2741,40 @@ mark {
 /* Assistant answers are rendered markdown, not preformatted text. */
 .kb-msg.assistant .kb-msg-body {
   white-space: normal;
+}
+/* The copy button sits in the bubble's bottom-right corner, quiet until the
+ * pointer or keyboard reaches it; it takes the bubble's own text colour so it
+ * reads on both the accent question and the neutral answer. */
+.kb-msg-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin: 2px -6px -6px 0;
+}
+.kb-msg-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.55;
+  cursor: pointer;
+  transition:
+    opacity 140ms ease,
+    background 140ms ease;
+}
+.kb-msg-copy:hover,
+.kb-msg-copy:focus-visible {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+.kb-msg-copy svg {
+  width: 14px;
+  height: 14px;
 }
 .kb-md > :first-child,
 .kb-answer-section > :first-child {

@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { agentListModels } from "../lib/agent";
+import { copyToClipboard } from "../lib/dictation";
 import {
   type AnswerMode,
   type KbCitation,
@@ -13,13 +14,56 @@ import {
   kbListSessions,
   kbStatus,
 } from "../lib/kb";
-import { PlusIcon, SendIcon, TrashIcon } from "../ui/icons";
+import { CheckIcon, CopyIcon, PlusIcon, SendIcon, TrashIcon } from "../ui/icons";
 import { AnswerMarkdown } from "./markdown";
 
 /** Payload of the `kb:answer-delta` event: a piece of an answer being written. */
 interface AnswerDelta {
   sessionId: string;
   delta: string;
+}
+
+/** How long a copy button shows its tick once the text is on the clipboard. */
+const COPIED_MS = 1500;
+
+/**
+ * Copies one message to the clipboard: a question as typed, an answer as
+ * written (markdown), so its lists and headings survive a paste into a note.
+ * Uses the app's native clipboard command, which works in the app window
+ * without a browser clipboard permission.
+ */
+function CopyButton({
+  text,
+  what,
+  onError,
+}: {
+  text: string;
+  what: "question" | "answer";
+  onError: (message: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), COPIED_MS);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  const label = copied ? "Copied" : `Copy ${what}`;
+  return (
+    <button
+      type="button"
+      className="kb-msg-copy bare"
+      aria-label={label}
+      title={label}
+      onClick={() => {
+        copyToClipboard(text).then(
+          () => setCopied(true),
+          (e) => onError(`Couldn't copy the ${what}: ${String(e)}`),
+        );
+      }}
+    >
+      {copied ? <CheckIcon /> : <CopyIcon />}
+    </button>
+  );
 }
 
 /** "book.pdf · pp. 4–6" for a citation. */
@@ -441,12 +485,12 @@ export function KbChat({
         ) : null}
         <button
           type="button"
-          className="btn-icon"
-          aria-label="New chat"
-          title="New chat"
+          className="btn-sm kb-new-chat"
+          title="Start a new chat with this collection"
           onClick={() => void newChat()}
         >
           <PlusIcon />
+          New chat
         </button>
         {activeId ? (
           <button
@@ -484,9 +528,17 @@ export function KbChat({
                     text={m.content}
                     onCite={(key) => setPreview(m.citations.find((c) => c.key === key) ?? null)}
                   />
+                  <div className="kb-msg-actions">
+                    <CopyButton text={m.content} what="answer" onError={setError} />
+                  </div>
                 </div>
               ) : (
-                <div className="kb-msg-body">{m.content}</div>
+                <div className="kb-msg-body">
+                  {m.content}
+                  <div className="kb-msg-actions">
+                    <CopyButton text={m.content} what="question" onError={setError} />
+                  </div>
+                </div>
               )}
               {m.citations.length > 0 ? (
                 <div className="kb-sources">

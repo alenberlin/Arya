@@ -36,6 +36,7 @@ import {
   LockIcon,
   MindMapIcon,
   NotesIcon,
+  PanelLeftIcon,
   SearchIcon,
   ThemeIcon,
 } from "./ui/icons";
@@ -62,6 +63,16 @@ type OpenRequest = { kind: OpenKind; id: string };
 const OPEN_KINDS: readonly OpenKind[] = ["dictation", "mindmap", "agent", "knowledge"];
 
 type NavItem = { id: Tab; label: string; icon: (p: { className?: string }) => React.JSX.Element };
+
+/** Remembers whether the sidebar is narrowed to icons, across launches. */
+const SIDEBAR_COLLAPSED_KEY = "arya-sidebar-collapsed";
+
+/**
+ * Props that name a nav control when the sidebar shows icons only: its label
+ * is hidden then, so the name comes from `aria-label` and shows as a tooltip.
+ */
+const iconOnlyName = (collapsed: boolean, label: string) =>
+  collapsed ? { "aria-label": label, title: label } : {};
 
 // The default surface is the five everyday pillars; the experimental visual
 // surfaces (Galaxy, Mind Map) live behind "Labs" so a first-time user sees a
@@ -97,6 +108,9 @@ export function App() {
   const [pendingOpen, setPendingOpen] = useState<OpenRequest | null>(null);
   const [newChatRequested, setNewChatRequested] = useState(false);
   const [labsOpen, setLabsOpen] = useState(() => localStorage.getItem("arya-labs-open") === "true");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "true",
+  );
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const userMenuRef = useRef<HTMLDivElement>(null);
   useMenuKeyboard(userMenuRef, userMenuOpen, () => setUserMenuOpen(false), USER_MENU_CONTROLS);
@@ -107,6 +121,12 @@ export function App() {
   const clearPendingOpen = useCallback(() => setPendingOpen(null), []);
   const clearNewChat = useCallback(() => setNewChatRequested(false), []);
   const openIdFor = (kind: OpenKind) => (pendingOpen?.kind === kind ? pendingOpen.id : null);
+
+  const toggleSidebar = () => {
+    const next = !sidebarCollapsed;
+    setSidebarCollapsed(next);
+    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
+  };
 
   const toggleLabs = () => {
     const next = !labsOpen;
@@ -299,13 +319,23 @@ export function App() {
 
   return (
     <AgentActivityProvider>
-      <div className="app">
+      <div className={`app${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
         <aside className="sidebar">
           <div className="sidebar-brand">
             <span className="brand-logo" aria-hidden="true">
               <Logo size={24} />
             </span>
             <span className="brand-name">{brand.name}</span>
+            <button
+              type="button"
+              className="btn-icon sidebar-toggle"
+              aria-expanded={!sidebarCollapsed}
+              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              onClick={toggleSidebar}
+            >
+              <PanelLeftIcon />
+            </button>
           </div>
 
           {MAIN_NAV.map(({ id, label, icon: Icon }) => (
@@ -315,6 +345,7 @@ export function App() {
               className="nav-item"
               aria-current={tab === id ? "page" : undefined}
               onClick={() => setTab(id)}
+              {...iconOnlyName(sidebarCollapsed, label)}
             >
               <Icon />
               <span className="nav-label">{label}</span>
@@ -327,6 +358,7 @@ export function App() {
             className="nav-item labs-toggle"
             aria-expanded={labsOpen}
             onClick={toggleLabs}
+            {...iconOnlyName(sidebarCollapsed, "Labs")}
           >
             <LabsIcon />
             <span className="nav-label">Labs</span>
@@ -340,6 +372,7 @@ export function App() {
                   className="nav-item nav-item-nested"
                   aria-current={tab === id ? "page" : undefined}
                   onClick={() => setTab(id)}
+                  {...iconOnlyName(sidebarCollapsed, label)}
                 >
                   <Icon />
                   <span className="nav-label">{label}</span>
@@ -349,9 +382,12 @@ export function App() {
 
           <div className="sidebar-spacer" />
 
-          <div className="sidebar-privacy">
+          <div
+            className="sidebar-privacy"
+            title={sidebarCollapsed ? "Local-first · cloud optional" : undefined}
+          >
             <LockIcon />
-            <span>Local-first · cloud optional</span>
+            <span className="sidebar-privacy-text">Local-first · cloud optional</span>
           </div>
 
           <div className="sidebar-account-wrap">
@@ -361,11 +397,12 @@ export function App() {
               aria-current={tab === "account" ? "page" : undefined}
               aria-expanded={userMenuOpen}
               onClick={() => setUserMenuOpen((v) => !v)}
+              {...iconOnlyName(sidebarCollapsed, "Account")}
             >
               <span className="avatar">
                 <AccountIcon />
               </span>
-              <span style={{ flex: 1, minWidth: 0 }}>
+              <span className="sidebar-account-text">
                 <span className="account-name">Account</span>
                 <span className="account-sub">Local-first · your keys</span>
               </span>
