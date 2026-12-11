@@ -496,14 +496,21 @@ export function AgentPanel({
                     type="button"
                     onClick={() => {
                       if (active && steerText.trim()) {
-                        void agentSteer(active.id, steerText.trim());
+                        void agentSteer(active.id, steerText.trim()).catch((e) =>
+                          setError(String(e)),
+                        );
                         setSteerText("");
                       }
                     }}
                   >
                     Steer
                   </button>
-                  <button type="button" onClick={() => active && void agentCancel(active.id)}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (active) void agentCancel(active.id).catch((e) => setError(String(e)));
+                    }}
+                  >
                     Stop
                   </button>
                 </div>

@@ -171,7 +171,9 @@ export function RoutinesPanel() {
                     aria-label={`${enabled ? "Pause" : "Resume"} ${routine.title}`}
                     className="switch bare"
                     onClick={() =>
-                      void routineSetEnabled(routine.id, routine.enabled === 0).then(refresh)
+                      void routineSetEnabled(routine.id, routine.enabled === 0)
+                        .then(refresh)
+                        .catch((e) => setError(String(e)))
                     }
                   />
                 </div>

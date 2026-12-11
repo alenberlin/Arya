@@ -90,13 +90,18 @@ function ApiKeyRow({
 }) {
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
+  // A failure keeps what was typed so the user can retry without re-pasting.
   const save = async () => {
     if (!value.trim()) return;
     setBusy(true);
+    setError(null);
     try {
       onChange(await keysSet(provider.id, value.trim()));
       setValue("");
+    } catch (e) {
+      setError(String(e));
     } finally {
       setBusy(false);
     }
@@ -104,9 +109,12 @@ function ApiKeyRow({
 
   const remove = async () => {
     setBusy(true);
+    setError(null);
     try {
       onChange(await keysClear(provider.id));
       setValue("");
+    } catch (e) {
+      setError(String(e));
     } finally {
       setBusy(false);
     }
@@ -154,6 +162,11 @@ function ApiKeyRow({
           </button>
         ) : null}
       </div>
+      {error ? (
+        <p role="alert" style={{ fontSize: 12, margin: "6px 0 0" }}>
+          {error}
+        </p>
+      ) : null}
       <a
         className="muted"
         style={{ fontSize: 11 }}

@@ -41,6 +41,7 @@ const state = {
   retranscribe: null as null | (() => Promise<string>),
   retranscribed: [] as string[],
   deletedIds: [] as string[],
+  rejectSave: null as string | null,
   history: null as null | ((offset: number) => Promise<unknown[]>),
   status: {
     accessibilityTrusted: false,
@@ -60,6 +61,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         if (state.failSettings) throw new Error("settings unavailable");
         return state.settings;
       case "set_dictation_settings":
+        if (state.rejectSave) throw new Error(state.rejectSave);
         state.saved.push(args?.settings);
         state.recovery.push(args?.replaceCorrupt === true);
         if (args?.replaceCorrupt) state.settings.loadWarning = null;
@@ -124,6 +126,7 @@ describe("dictation panel", () => {
     state.retranscribe = null;
     state.retranscribed = [];
     state.deletedIds = [];
+    state.rejectSave = null;
     state.history = null;
     state.recoveryWarning = null;
     state.status = {
@@ -361,5 +364,20 @@ describe("dictation panel", () => {
     await userEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
     await confirmIn(/Delete this dictation/, "Delete");
     await waitFor(() => expect(state.deletedIds).toEqual(["h1"]));
+  });
+
+  // B12: the hotkey field wrote straight into the settings, so a rejected save
+  // "rolled back" to the rejected hotkey and kept showing it.
+  it("restores the last saved hotkey when a save is rejected", async () => {
+    const user = userEvent.setup();
+    render(<DictationPanel />);
+    const field = await screen.findByLabelText<HTMLInputElement>("dictation hotkey");
+    const saved = field.value;
+    state.rejectSave = "Unknown key: Hyper+Q";
+    await user.clear(field);
+    await user.type(field, "Hyper+Q");
+    await user.tab();
+    expect(await screen.findByText(/Unknown key: Hyper\+Q/)).toBeInTheDocument();
+    expect(field).toHaveValue(saved);
   });
 });

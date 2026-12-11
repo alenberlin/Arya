@@ -861,6 +861,25 @@ legend {
   border-color: color-mix(in oklab, var(--danger) 35%, transparent);
   color: var(--danger);
 }
+/* Shared error notices (ui/Notices.tsx): bottom-right, above the panes and
+   below modal dialogs, so a failure never hides the dialog that caused it. */
+.notice-stack {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 940;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  max-width: min(420px, calc(100vw - 32px));
+}
+.notice {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  box-shadow: var(--shadow-lg);
+  background: var(--surface-raise);
+}
 .banner-info {
   background: var(--accent-ghost);
   border-color: var(--accent-soft);

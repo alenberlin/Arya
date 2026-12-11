@@ -29,6 +29,8 @@ vi.mock("@tauri-apps/api/core", () => ({
             createdAt: "2026-12-11T00:00:00Z",
           },
         ];
+      case "routine_set_enabled":
+        throw "The scheduler is not running.";
       case "mcp_list_servers":
         return [
           {
@@ -96,5 +98,13 @@ describe("destructive agent actions", () => {
     await waitFor(() =>
       expect(calls("mcp_remove_server")).toEqual([["mcp_remove_server", { id: "m1" }]]),
     );
+  });
+
+  // B11: pausing a routine dropped its failure, so the switch looked stuck.
+  it("says why a routine could not be paused", async () => {
+    const user = userEvent.setup();
+    render(<RoutinesPanel />);
+    await user.click(await screen.findByRole("switch", { name: "Pause Morning brief" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The scheduler is not running.");
   });
 });

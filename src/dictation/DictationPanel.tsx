@@ -66,6 +66,8 @@ export function DictationPanel({
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
+  // The settings as last loaded from or written to disk: the rollback target.
+  const lastSaved = useRef<DictationSettings | null>(null);
   const [confirm, confirmDialog] = useConfirm();
   const [notice, setNotice] = useState<string | null>(null);
   const [menuFor, setMenuFor] = useState<{ id: string; x: number; y: number } | null>(null);
@@ -195,7 +197,10 @@ export function DictationPanel({
           if (generation === refreshGeneration.current) setError(String(e));
         });
     await Promise.all([
-      apply(getDictationSettings(), setSettings),
+      apply(getDictationSettings(), (loaded) => {
+        lastSaved.current = loaded;
+        setSettings(loaded);
+      }),
       apply(getDictationStatus(), setStatus),
       apply(listDictionaryEntries(), setDictionary),
       apply(listSpeakerProfiles(), setProfiles),
@@ -318,16 +323,18 @@ export function DictationPanel({
   }, []);
 
   const save = async (next: DictationSettings) => {
-    const previous = settings;
     setSettings(next);
     setSaved(false);
     try {
       await setDictationSettings(next);
+      lastSaved.current = next;
       setError(null);
       setSaved(true);
     } catch (e) {
-      // Roll back the optimistic update so the UI matches what's on disk.
-      setSettings(previous);
+      // Roll back to what is on disk. Not the state before this call: the
+      // hotkey field edits that state directly, so it may already hold the
+      // rejected value.
+      if (lastSaved.current) setSettings(lastSaved.current);
       setError(String(e));
     }
   };
@@ -399,6 +406,7 @@ export function DictationPanel({
                   void setDictationSettings(settings, true)
                     .then(() => getDictationSettings())
                     .then((restored) => {
+                      lastSaved.current = restored;
                       setSettings(restored);
                       setError(null);
                       setSaved(true);

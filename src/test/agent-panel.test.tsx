@@ -50,6 +50,10 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "agent_send":
         backend.sent.push(String(args?.text));
         return null;
+      case "agent_cancel":
+        throw new Error("The agent did not answer the stop request.");
+      case "agent_steer":
+        throw new Error("The agent did not take the new direction.");
       case "agent_delete_session":
         backend.deleted.push(String(args?.sessionId));
         backend.sessions = backend.sessions.filter((s) => s.id !== args?.sessionId);
@@ -296,5 +300,20 @@ describe("AgentPanel", () => {
       }),
     );
     await waitFor(() => expect(backend.deleted).toEqual(["session-1"]));
+  });
+
+  // B11: Steer and Stop dropped their failures, so a dead agent looked obedient.
+  it("says when Stop or Steer fails", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await screen.findByLabelText("agent composer");
+    emit("session-1", { kind: "turn-started" });
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    expect(await screen.findByText(/did not answer the stop request/)).toBeInTheDocument();
+    await user.type(screen.getByLabelText("steer"), "shorter");
+    await user.click(screen.getByRole("button", { name: "Steer" }));
+    expect(await screen.findByText(/did not take the new direction/)).toBeInTheDocument();
   });
 });

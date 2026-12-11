@@ -7,6 +7,7 @@ import { HudApp } from "./hud/HudApp";
 import { installFileDropGuard } from "./lib/fileDrop";
 import { initTheme } from "./lib/theme";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
+import { NoticeProvider } from "./ui/Notices";
 
 // One bundle serves every window; the label decides what renders.
 const isHud = getCurrentWebviewWindow().label === "hud";
@@ -20,6 +21,15 @@ if (!isHud) {
 // biome-ignore lint/style/noNonNullAssertion: #root is guaranteed by index.html
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <ErrorBoundary>{isHud ? <HudApp /> : <App />}</ErrorBoundary>
+    <ErrorBoundary>
+      {isHud ? (
+        <HudApp />
+      ) : (
+        // Every failed action in the main window ends up in one visible place.
+        <NoticeProvider>
+          <App />
+        </NoticeProvider>
+      )}
+    </ErrorBoundary>
   </React.StrictMode>,
 );
