@@ -45,14 +45,60 @@ function Harness() {
 const panel = () => document.getElementById("things") as HTMLElement;
 
 describe("SidePanel", () => {
-  afterEach(() => setWindowWidth(1024));
+  afterEach(() => {
+    setWindowWidth(1024);
+    localStorage.clear();
+  });
 
-  it("sits beside the main column from the wide layout, with no toggle", () => {
+  it("sits beside the main column from the wide layout", () => {
     setWindowWidth(SIDE_PANEL_WIDE_PX);
     render(<Harness />);
     expect(panel()).not.toHaveClass("side-drawer");
     expect(panel().style.flex).toBe("0 0 300px");
-    expect(screen.queryByRole("button", { name: /Things/ })).not.toBeInTheDocument();
+    expect(panel()).toBeVisible();
+  });
+
+  it("hides and shows again from its toggle in the wide layout, keeping its contents", async () => {
+    const user = userEvent.setup();
+    setWindowWidth(SIDE_PANEL_WIDE_PX);
+    render(<Harness />);
+    const hide = screen.getByRole("button", { name: "Hide things" });
+    expect(hide).toHaveAttribute("aria-expanded", "true");
+    expect(hide).toHaveAttribute("aria-controls", "things");
+
+    await user.click(hide);
+    expect(panel()).not.toBeVisible();
+    expect(panel()).toContainElement(screen.getByText("Pick a thing", { selector: "button" }));
+    const show = screen.getByRole("button", { name: "Show things" });
+    expect(show).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(show);
+    expect(panel()).toBeVisible();
+  });
+
+  it("remembers a hidden panel across visits", async () => {
+    const user = userEvent.setup();
+    setWindowWidth(SIDE_PANEL_WIDE_PX);
+    const first = render(<Harness />);
+    await user.click(screen.getByRole("button", { name: "Hide things" }));
+    first.unmount();
+
+    render(<Harness />);
+    expect(panel()).not.toBeVisible();
+    expect(screen.getByRole("button", { name: "Show things" })).toBeInTheDocument();
+  });
+
+  it("is a drawer again below the wide layout even when hidden beside the main column", async () => {
+    const user = userEvent.setup();
+    setWindowWidth(SIDE_PANEL_WIDE_PX);
+    render(<Harness />);
+    await user.click(screen.getByRole("button", { name: "Hide things" }));
+
+    setWindowWidth(SIDE_PANEL_WIDE_PX - 1);
+    expect(panel()).toHaveClass("side-drawer", "collapsed");
+    expect(panel()).not.toHaveAttribute("hidden");
+    await user.click(screen.getByRole("button", { name: "Things", expanded: false }));
+    expect(panel()).not.toHaveClass("collapsed");
   });
 
   it("is a closed drawer below the wide layout, opened by its toggle", async () => {

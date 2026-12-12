@@ -329,6 +329,19 @@ describe("NotesWorkspace", () => {
     expect(document.getElementById("notes-list-panel")).not.toHaveClass("side-drawer");
   });
 
+  it("hides the notes list in the wide layout to give the editor the room", async () => {
+    const user = userEvent.setup();
+    setWindowWidth(1280);
+    render(<NotesWorkspace />);
+    await screen.findByRole("list", { name: "notes" });
+    const listPanel = document.getElementById("notes-list-panel") as HTMLElement;
+    await user.click(screen.getByRole("button", { name: "Hide note list" }));
+    expect(listPanel).not.toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Show note list" }));
+    expect(listPanel).toBeVisible();
+    localStorage.clear();
+  });
+
   it("shows the Sort preview as a modal dialog that Escape discards", async () => {
     const user = userEvent.setup();
     render(<NotesWorkspace />);

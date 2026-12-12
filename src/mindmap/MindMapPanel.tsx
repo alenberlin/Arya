@@ -729,7 +729,7 @@ function MindMapCanvas({
 
   return (
     <div className="mind-canvas" ref={canvasRef}>
-      <div style={{ position: "absolute", top: 8, left: 8, zIndex: 10 }}>
+      <div className="mind-save-status">
         <span role="status">
           {saveStatus.state === "saving"
             ? "Saving…"

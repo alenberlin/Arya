@@ -134,6 +134,17 @@
   outline: none;
 }
 
+/* Save state, top-centre: the top-left corner holds the list toggle and the
+ * top-right the toolbar. */
+.mind-save-status {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  z-index: 10;
+  transform: translateX(-50%);
+  text-align: center;
+}
+
 /* Floating "Add node" / "Add note" buttons, top-right of the canvas. */
 .mind-toolbar {
   position: absolute;

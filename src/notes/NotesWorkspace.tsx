@@ -1173,63 +1173,61 @@ export function NotesWorkspace({
 
       {/* EDITOR PANEL */}
       <div className="panel panel-grow">
-        {openTabs.length > 0 || !wide ? (
-          <div className="panel-head hstack" style={{ paddingBottom: 8, gap: 8 }}>
-            <SidePanelToggle
-              controls="notes-list-panel"
-              label="Note list"
-              wide={wide}
-              open={listOpen}
-              onToggle={() => setListOpen((o) => !o)}
-            />
-            <div
-              role="tablist"
-              aria-label="open notes"
-              className="tabstrip"
-              style={{ margin: 0, border: "none", padding: 0, flex: 1, minWidth: 0 }}
-            >
-              {openTabs.map((id) => {
-                const tab = noteTabs.tabProps(id);
-                return (
-                  <span key={id} className={id === activeNoteId ? "tab tab-current" : "tab"}>
-                    <button
-                      type="button"
-                      className="tab bare"
-                      {...tab}
-                      aria-keyshortcuts="Delete"
-                      onClick={() => void openNote(id)}
-                      onKeyDown={(e) => {
-                        // The × is out of the Tab order (one stop per tab list),
-                        // so the key the Mac labels Delete closes the tab instead.
-                        if (e.key === "Delete" || e.key === "Backspace") {
-                          e.preventDefault();
-                          closeTab(id);
-                          return;
-                        }
-                        tab.onKeyDown(e);
-                      }}
-                    >
-                      {tabTitle(id)}
-                    </button>
-                    {/* A tab list may hold only tabs, so the × is a pointer
+        <div className="panel-head hstack" style={{ paddingBottom: 8, gap: 8 }}>
+          <SidePanelToggle
+            controls="notes-list-panel"
+            label="Note list"
+            wide={wide}
+            open={listOpen}
+            onToggle={() => setListOpen((o) => !o)}
+          />
+          <div
+            role="tablist"
+            aria-label="open notes"
+            className="tabstrip"
+            style={{ margin: 0, border: "none", padding: 0, flex: 1, minWidth: 0 }}
+          >
+            {openTabs.map((id) => {
+              const tab = noteTabs.tabProps(id);
+              return (
+                <span key={id} className={id === activeNoteId ? "tab tab-current" : "tab"}>
+                  <button
+                    type="button"
+                    className="tab bare"
+                    {...tab}
+                    aria-keyshortcuts="Delete"
+                    onClick={() => void openNote(id)}
+                    onKeyDown={(e) => {
+                      // The × is out of the Tab order (one stop per tab list),
+                      // so the key the Mac labels Delete closes the tab instead.
+                      if (e.key === "Delete" || e.key === "Backspace") {
+                        e.preventDefault();
+                        closeTab(id);
+                        return;
+                      }
+                      tab.onKeyDown(e);
+                    }}
+                  >
+                    {tabTitle(id)}
+                  </button>
+                  {/* A tab list may hold only tabs, so the × is a pointer
                         shortcut hidden from assistive tech; Delete on the tab
                         does the same. */}
-                    <button
-                      type="button"
-                      className="tab-close bare"
-                      tabIndex={-1}
-                      aria-hidden="true"
-                      aria-label={`close ${tabTitle(id)}`}
-                      onClick={() => closeTab(id)}
-                    >
-                      ×
-                    </button>
-                  </span>
-                );
-              })}
-            </div>
+                  <button
+                    type="button"
+                    className="tab-close bare"
+                    tabIndex={-1}
+                    aria-hidden="true"
+                    aria-label={`close ${tabTitle(id)}`}
+                    onClick={() => closeTab(id)}
+                  >
+                    ×
+                  </button>
+                </span>
+              );
+            })}
           </div>
-        ) : null}
+        </div>
 
         {corruptNote ? (
           <div className="panel-body" {...noteTabs.panelProps}>

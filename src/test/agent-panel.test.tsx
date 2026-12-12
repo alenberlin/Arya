@@ -370,6 +370,19 @@ describe("AgentPanel", () => {
     expect(within(log).getByRole("listitem")).toHaveTextContent("push");
   });
 
+  it("hides the chat list in the wide layout, even before a chat is open", async () => {
+    const user = userEvent.setup();
+    setWindowWidth(1280);
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    const chats = document.getElementById("agent-chats-panel") as HTMLElement;
+    await user.click(screen.getByRole("button", { name: "Hide chats" }));
+    expect(chats).not.toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Show chats" }));
+    expect(chats).toBeVisible();
+    localStorage.clear();
+  });
+
   // U4: at the 800 px minimum window the 270 px chat list left the
   // conversation 266 px.
   it("puts the chat list in a drawer below the wide layout", async () => {

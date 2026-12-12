@@ -696,6 +696,11 @@ legend {
   flex: 0 0 auto;
   white-space: nowrap;
 }
+/* A side panel the user hid in the wide layout; `.panel` sets a display
+ * that would otherwise override the `hidden` attribute. */
+.panel[hidden] {
+  display: none;
+}
 /* The toggle floating over a canvas (Galaxy, Mind Map), opposite the
  * canvas's own top-right controls. */
 .stage-drawer-toggle {

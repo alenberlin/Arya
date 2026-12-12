@@ -487,27 +487,25 @@ export function AgentPanel({
 
       {/* CONVERSATION PANEL */}
       <div className="panel panel-grow">
-        {active || !wide ? (
-          <div className="panel-head hstack spread">
-            <SidePanelToggle
-              controls="agent-chats-panel"
-              label="Chats"
-              wide={wide}
-              open={chatsOpen}
-              onToggle={() => setChatsOpen((o) => !o)}
-            />
-            {active ? (
-              <>
-                <div className="panel-title truncate" style={{ flex: 1, minWidth: 0 }}>
-                  {active.title}
-                </div>
-                <span className="mono muted" style={{ fontSize: 11 }}>
-                  {active.model} · {active.mode}
-                </span>
-              </>
-            ) : null}
-          </div>
-        ) : null}
+        <div className="panel-head hstack spread">
+          <SidePanelToggle
+            controls="agent-chats-panel"
+            label="Chats"
+            wide={wide}
+            open={chatsOpen}
+            onToggle={() => setChatsOpen((o) => !o)}
+          />
+          {active ? (
+            <>
+              <div className="panel-title truncate" style={{ flex: 1, minWidth: 0 }}>
+                {active.title}
+              </div>
+              <span className="mono muted" style={{ fontSize: 11 }}>
+                {active.model} · {active.mode}
+              </span>
+            </>
+          ) : null}
+        </div>
 
         {error ? (
           <div className="banner banner-danger" role="alert" style={{ margin: "12px 22px 0" }}>

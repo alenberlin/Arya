@@ -1,4 +1,12 @@
-import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { PanelLeftIcon } from "./icons";
 
 /**
@@ -22,10 +30,40 @@ export function useWideLayout(minWidth: number = SIDE_PANEL_WIDE_PX): boolean {
   return wide;
 }
 
+const hiddenKey = (id: string) => `arya-side-panel-hidden:${id}`;
+const hiddenListeners = new Set<() => void>();
+function subscribeHidden(listener: () => void) {
+  hiddenListeners.add(listener);
+  return () => {
+    hiddenListeners.delete(listener);
+  };
+}
+
 /**
- * A screen's side panel: a fixed-width column in the wide layout, a drawer
- * over the main column below it. The contents stay mounted in both layouts and
- * while the drawer is closed, so their state and listeners survive.
+ * Whether the user hid the side panel `id` from beside its main column, and
+ * a setter. The choice is remembered across visits and restarts, and the
+ * panel and its toggle (rendered apart) stay in step through one store.
+ */
+export function useSidePanelHidden(id: string): [boolean, (hidden: boolean) => void] {
+  const hidden = useSyncExternalStore(
+    subscribeHidden,
+    () => localStorage.getItem(hiddenKey(id)) === "true",
+  );
+  const setHidden = useCallback(
+    (next: boolean) => {
+      localStorage.setItem(hiddenKey(id), String(next));
+      for (const listener of hiddenListeners) listener();
+    },
+    [id],
+  );
+  return [hidden, setHidden];
+}
+
+/**
+ * A screen's side panel: a fixed-width column in the wide layout, which the
+ * user can hide to give the main column the room, and a drawer over the main
+ * column below it. The contents stay mounted in both layouts, while hidden
+ * and while the drawer is closed, so their state and listeners survive.
  *
  * Opening the drawer moves focus into it; Escape inside it, a click on the
  * backdrop, or the owner closing it (e.g. after a pick) returns focus to
@@ -65,6 +103,9 @@ export function SidePanel({
 }) {
   const panelRef = useRef<HTMLElement>(null);
   const opener = useRef<HTMLElement | null>(null);
+  const [hidden] = useSidePanelHidden(id);
+  // Hiding is a wide-layout choice; below it the drawer is already out of the way.
+  const hiddenBeside = wide && hidden;
   const showing = !wide && open;
   // Read the opener while rendering the open drawer, before focus moves in.
   // WebKit does not focus a button on mouse click, so a mouse-opened drawer
@@ -118,6 +159,7 @@ export function SidePanel({
         ref={panelRef as RefObject<HTMLDivElement>}
         id={id}
         className={classes}
+        hidden={hiddenBeside}
         style={wide ? { width, flex: `0 0 ${width}px` } : { width: `min(${width}px, 88%)` }}
         role={wide ? undefined : "region"}
         aria-label={wide ? undefined : label}
@@ -139,9 +181,9 @@ export function SidePanel({
 }
 
 /**
- * The button that opens and closes a {@link SidePanel} drawer. Renders
- * nothing in the wide layout, where the panel is always beside the main
- * column.
+ * The button for a {@link SidePanel}: below the wide layout it opens and
+ * closes the drawer; in the wide layout it hides and shows the column, as
+ * an icon button named for what it will do.
  */
 export function SidePanelToggle({
   controls,
@@ -159,7 +201,23 @@ export function SidePanelToggle({
   /** Look of the button; the default suits a panel header. */
   className?: string;
 }) {
-  if (wide) return null;
+  const [hidden, setHidden] = useSidePanelHidden(controls);
+  if (wide) {
+    const name = `${hidden ? "Show" : "Hide"} ${label.toLowerCase()}`;
+    return (
+      <button
+        type="button"
+        className={`btn-icon side-panel-hide ${className}`}
+        aria-expanded={!hidden}
+        aria-controls={controls}
+        aria-label={name}
+        title={name}
+        onClick={() => setHidden(!hidden)}
+      >
+        <PanelLeftIcon />
+      </button>
+    );
+  }
   return (
     <button
       type="button"
