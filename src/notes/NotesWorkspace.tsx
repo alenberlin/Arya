@@ -67,6 +67,7 @@ import { BrainDumpDialog } from "./BrainDumpDialog";
 import { type MentionTarget, parseInitialContent } from "./blockDocument";
 import { NoteBanners } from "./NoteBanners";
 import "./notes-chrome.css";
+import { Markdown } from "../ui/Markdown";
 import { useKeepInViewport } from "../ui/menuPosition";
 import { SidePanel, SidePanelToggle, useWideLayout } from "../ui/SidePanel";
 import { useMenuKeyboard } from "../ui/useMenuKeyboard";
@@ -1597,7 +1598,7 @@ export function NotesWorkspace({
                     {!result.applied ? (
                       <p>Your note was preserved. This summary is saved separately.</p>
                     ) : null}
-                    <pre style={{ whiteSpace: "pre-wrap" }}>{result.bodyMd}</pre>
+                    <Markdown text={result.bodyMd} />
                     <button
                       type="button"
                       onClick={() => {
@@ -1797,7 +1798,9 @@ export function NotesWorkspace({
           A reorganized version of your notes, grouped into coherent sections. Accept to replace the
           note, or discard.
         </p>
-        <pre className="sort-preview">{sortPreview}</pre>
+        <div className="sort-preview">
+          <Markdown text={sortPreview ?? ""} />
+        </div>
         <div className="hstack spread" style={{ marginTop: 14 }}>
           <button type="button" className="btn-sm btn-ghost" onClick={() => setSortPreview(null)}>
             Discard

@@ -357,6 +357,19 @@ describe("AgentPanel", () => {
     expect(top).toBe(1800);
   });
 
+  it("formats a reply's markdown while it streams in", async () => {
+    const user = userEvent.setup();
+    backend.sessions = [chat(1)];
+    renderPanel();
+    await screen.findByLabelText("agent model");
+    await openChat(user, "Chat 1");
+    const log = await screen.findByRole("log", { name: "agent conversation" });
+    emit("session-1", { kind: "turn-started" });
+    emit("session-1", { kind: "text-delta", delta: "**Plan**\n\n- push" });
+    expect(within(log).getByText("Plan").tagName).toBe("STRONG");
+    expect(within(log).getByRole("listitem")).toHaveTextContent("push");
+  });
+
   // U4: at the 800 px minimum window the 270 px chat list left the
   // conversation 266 px.
   it("puts the chat list in a drawer below the wide layout", async () => {

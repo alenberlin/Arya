@@ -2784,53 +2784,192 @@ mark {
   width: 14px;
   height: 14px;
 }
-.kb-md > :first-child,
+/* Shared markdown rendering (src/ui/Markdown.tsx): agent replies, Knowledge
+ * answers, note summaries. */
+.md {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.md > :first-child,
 .kb-answer-section > :first-child {
   margin-top: 0;
 }
-.kb-md > :last-child,
+.md > :last-child,
 .kb-answer-section > :last-child {
   margin-bottom: 0;
 }
-.kb-md p,
-.kb-md ul,
-.kb-md ol {
-  margin: 0 0 var(--sp-2);
+.md p,
+.md ul,
+.md ol,
+.md blockquote {
+  margin: 0 0 var(--sp-3);
 }
-.kb-md ul,
-.kb-md ol {
-  padding-left: 1.3em;
+.md ul,
+.md ol {
+  padding-left: 1.4em;
 }
-.kb-md-heading {
-  margin: var(--sp-3) 0 var(--sp-1, 4px);
+.md li + li,
+.md li > ul,
+.md li > ol {
+  margin-top: 3px;
+}
+.md li > ul,
+.md li > ol {
+  margin-bottom: 0;
+}
+.md li::marker {
+  color: var(--text-muted);
+}
+.md .contains-task-list {
+  padding-left: 0.2em;
+  list-style: none;
+}
+.md .task-list-item input {
+  margin: 0 6px 0 0;
+  vertical-align: -1px;
+}
+.md-heading {
+  margin: var(--sp-4) 0 var(--sp-2);
+  font-weight: 600;
+  line-height: 1.35;
+}
+h2.md-heading {
+  font-size: var(--fs-lg);
+}
+h3.md-heading {
   font-size: var(--fs-md);
+}
+h4.md-heading,
+h5.md-heading,
+h6.md-heading {
+  font-size: var(--fs-base);
+}
+.md strong {
   font-weight: 600;
 }
-.kb-md code {
+.md blockquote {
+  padding: 2px 0 2px var(--sp-3);
+  border-left: 3px solid var(--border);
+  color: var(--text-secondary);
+}
+.md hr {
+  margin: var(--sp-4) 0;
+  border: none;
+  border-top: 1px solid var(--border);
+}
+.md a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-link-text {
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+.md code {
   font-family: var(--font-mono);
-  font-size: 0.92em;
-  padding: 0 3px;
-  border-radius: 3px;
+  font-size: 0.9em;
+  padding: 1px 4px;
+  border-radius: 4px;
   background: var(--surface-sunken);
 }
-.kb-md-table-wrap {
-  overflow-x: auto;
-  margin: 0 0 var(--sp-2);
+.md-code {
+  margin: 0 0 var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-sunken);
+  overflow: hidden;
 }
-.kb-md-table {
-  border-collapse: collapse;
+.md-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px 2px var(--sp-3);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.md-code-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.md-code-copy:hover,
+.md-code-copy:focus-visible {
+  color: var(--text);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.md-code-copy svg {
+  width: 14px;
+  height: 14px;
+}
+.md pre {
+  margin: 0;
+  padding: var(--sp-3);
+  overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+  line-height: 1.5;
+}
+.md pre code {
+  padding: 0;
+  border-radius: 0;
+  background: none;
   font-size: var(--fs-sm);
 }
-.kb-md-table th,
-.kb-md-table td {
-  padding: 4px 8px;
+.md-table-wrap {
+  overflow-x: auto;
+  margin: 0 0 var(--sp-3);
   border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+  overflow-wrap: normal;
+}
+.md-table th,
+.md-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
   text-align: left;
   vertical-align: top;
 }
-.kb-md-table th {
+.md-table th {
   background: var(--surface-sunken);
   font-weight: 600;
+  white-space: nowrap;
+}
+.md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.md-table tbody tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--surface-sunken) 45%, transparent);
+}
+.agent-reply {
+  font-size: 14px;
+}
+/* The streaming caret sits at the end of the text written so far. */
+.md.streaming > :last-child::after {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 16px;
+  margin-left: 2px;
+  background: var(--accent);
+  vertical-align: -3px;
+  animation: ar-blink 1s step-end infinite;
 }
 .kb-cite {
   display: inline;

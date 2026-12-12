@@ -54,3 +54,31 @@ it("shows no placeholder for older calls saved without a label", () => {
   expect(screen.queryByText(/omitted from history/)).toBeNull();
   expect(screen.getByText("Read report.md")).toBeInTheDocument();
 });
+
+it("renders a reply's markdown instead of showing its raw syntax", () => {
+  const message: AgentMessage = {
+    id: "m2",
+    role: "assistant",
+    contentJson: JSON.stringify({
+      text: "**Weekly totals:**\n\n| Muscle | Sets/week |\n|---|---|\n| Chest | 18 |",
+    }),
+    createdAt: "2026-12-11T00:00:00Z",
+  };
+  const { container } = render(
+    <MessageView message={message} branchable={false} onBranch={() => {}} />,
+  );
+  expect(screen.getByText("Weekly totals:").tagName).toBe("STRONG");
+  expect(screen.getByRole("cell", { name: "Chest" })).toBeInTheDocument();
+  expect(container.textContent).not.toMatch(/\*\*|\|---/);
+});
+
+it("keeps a user's own message as typed", () => {
+  const message: AgentMessage = {
+    id: "m3",
+    role: "user",
+    contentJson: JSON.stringify({ text: "**not bold** # not a heading" }),
+    createdAt: "2026-12-11T00:00:00Z",
+  };
+  render(<MessageView message={message} branchable={false} onBranch={() => {}} />);
+  expect(screen.getByText("**not bold** # not a heading")).toBeInTheDocument();
+});

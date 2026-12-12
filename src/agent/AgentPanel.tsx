@@ -22,6 +22,7 @@ import { aiTransform } from "../lib/transform";
 import { AttachButton, AttachmentTray, summarize, useComposerAttachments } from "../ui/attachments";
 import { useConfirm } from "../ui/dialogs";
 import { AgentIcon, CheckIcon, LockIcon, SendIcon } from "../ui/icons";
+import { Markdown } from "../ui/Markdown";
 import { SidePanel, SidePanelToggle, useWideLayout } from "../ui/SidePanel";
 import { useMenuKeyboard } from "../ui/useMenuKeyboard";
 import { useAgentActivity } from "./AgentActivity";
@@ -598,10 +599,11 @@ export function AgentPanel({
                     ))}
                   </div>
                 ) : null}
-                <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.65 }}>
-                  {live.text}
+                {live.text ? (
+                  <Markdown text={live.text} className="agent-reply streaming" />
+                ) : (
                   <span className="caret" />
-                </div>
+                )}
               </div>
             </div>
           ) : null}

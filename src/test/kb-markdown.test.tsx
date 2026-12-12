@@ -1,16 +1,26 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { AnswerMarkdown, parseBlocks, sectionKind } from "../knowledge/markdown";
+import { AnswerMarkdown, sectionKind } from "../knowledge/markdown";
 
 describe("answer markdown", () => {
-  it("splits headings, lists, tables and paragraphs", () => {
-    const blocks = parseBlocks(
-      "## Plan\n- one [D1]\n- two\n\n1. first\n2) second\n\n| A | B |\n|---|:-:|\n| x | y |\nLine one\nline two",
+  it("renders headings, lists, tables and paragraphs", () => {
+    const { container } = render(
+      <AnswerMarkdown
+        text={
+          "## Plan\n- one [D1]\n- two\n\n1. first\n2) second\n\n| A | B |\n|---|:-:|\n| x | y |\n\nLine one\nline two"
+        }
+        onCite={() => {}}
+      />,
     );
-    expect(blocks.map((b) => b.kind)).toEqual(["heading", "list", "list", "table", "paragraph"]);
-    expect(blocks[2]).toMatchObject({ ordered: true, items: ["first", "second"] });
-    expect(blocks[3]).toMatchObject({ header: ["A", "B"], rows: [["x", "y"]] });
-    expect(blocks[4]).toMatchObject({ lines: ["Line one", "line two"] });
+    expect(screen.getByRole("heading", { name: "Plan" }).tagName).toBe("H3");
+    expect(container.querySelectorAll("ul > li")).toHaveLength(2);
+    expect([...container.querySelectorAll("ol li")].map((li) => li.textContent)).toEqual([
+      "first",
+      "second",
+    ]);
+    expect(screen.getByRole("columnheader", { name: "B" })).toBeInTheDocument();
+    expect(screen.getByRole("cell", { name: "y" })).toBeInTheDocument();
+    expect(container.querySelector("p br")).not.toBeNull();
   });
 
   it("recognises the answer sections by their headings", () => {

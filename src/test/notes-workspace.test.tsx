@@ -64,7 +64,7 @@ vi.mock("@tauri-apps/api/core", () => ({
               {
                 sessionId: "session-2",
                 title: "Second recording",
-                bodyMd: "Preserved generation",
+                bodyMd: "## Highlights\n\nPreserved generation",
                 applied: false,
                 summaryNoteId: null,
                 createdAt: "2026-10-24T12:00:00Z",
@@ -92,7 +92,7 @@ vi.mock("@tauri-apps/api/core", () => ({
           ? { ...noteDetail, id: "note-b", title: "Second note" }
           : { ...noteDetail };
       case "ai_transform":
-        return "Sorted body";
+        return "## Work\n\n- **Ship** it";
       case "update_note":
         state.writes.push(args ?? {});
         if (state.fail) throw new Error("disk full");
@@ -169,6 +169,8 @@ describe("NotesWorkspace", () => {
     const list = await screen.findByRole("list", { name: "notes" });
     fireEvent.click(within(list).getAllByRole("button", { name: /Saved note/ })[0]);
     expect(await screen.findByText("Preserved generation")).toBeInTheDocument();
+    // The summary is markdown: it renders formatted, not as raw `##` text.
+    expect(screen.getByRole("heading", { name: "Highlights" })).toBeInTheDocument();
     expect(screen.getByLabelText("note title")).toHaveValue("Saved note");
     fireEvent.click(screen.getByText(/Second recording ·/));
     fireEvent.click(screen.getByRole("button", { name: "Create summary note" }));
@@ -336,6 +338,9 @@ describe("NotesWorkspace", () => {
     await user.click(sort);
     const dialog = await screen.findByRole("dialog", { name: "Sorted note" });
     expect(dialog).toHaveAttribute("aria-modal", "true");
+    // The sorted note is markdown: it previews formatted, not as raw text.
+    expect(within(dialog).getByRole("heading", { name: "Work" })).toBeInTheDocument();
+    expect(within(dialog).getByText("Ship").tagName).toBe("STRONG");
     expect(dialog).toContainElement(document.activeElement as HTMLElement);
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Sorted note" })).not.toBeInTheDocument();

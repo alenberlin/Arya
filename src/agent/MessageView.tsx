@@ -2,6 +2,7 @@ import { memo, useMemo } from "react";
 import type { AgentMessage, ToolInfo } from "../lib/agent";
 import { type AttachmentSummary, SentAttachments } from "../ui/attachments";
 import { AgentIcon, CheckIcon } from "../ui/icons";
+import { Markdown } from "../ui/Markdown";
 
 interface MessageViewProps {
   message: AgentMessage;
@@ -94,11 +95,7 @@ export const MessageView = memo(function MessageView({
             ))}
           </div>
         ) : null}
-        {content.text ? (
-          <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.65 }}>
-            {content.text}
-          </div>
-        ) : null}
+        {content.text ? <Markdown text={content.text} className="agent-reply" /> : null}
         {branchable ? (
           <button
             type="button"
